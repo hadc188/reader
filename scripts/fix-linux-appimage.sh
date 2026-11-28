@@ -155,6 +155,7 @@ for pattern in \
   'libgthread-2.0.so*' \
   'libgst*.so*' \
   'libmount.so*' \
+  'libsystemd.so*' \
   'libblkid.so*' \
   'libselinux.so*' \
   'libpcre2-8.so*' \

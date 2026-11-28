@@ -155,7 +155,6 @@ for pattern in \
   'libgthread-2.0.so*' \
   'libgst*.so*' \
   'libmount.so*' \
-  'libsystemd.so*' \
   'libblkid.so*' \
   'libselinux.so*' \
   'libpcre2-8.so*' \
@@ -164,6 +163,28 @@ for pattern in \
   'libffi.so*'; do
   find "$ROOT/usr" "$ROOT/lib" -name "$pattern" -delete 2>/dev/null || true
 done
+
+mv "$ROOT/AppRun" "$ROOT/AppRun.original"
+cat > "$ROOT/AppRun" <<'SHIM'
+#!/bin/bash
+set -e
+
+APPDIR=${APPDIR:-${0%/*}}
+for host_systemd in \
+  /usr/lib/x86_64-linux-gnu/libsystemd.so.0 \
+  /lib/x86_64-linux-gnu/libsystemd.so.0 \
+  /usr/lib64/libsystemd.so.0 \
+  /usr/lib/libsystemd.so.0 \
+  /lib64/libsystemd.so.0 \
+  /lib/libsystemd.so.0; do
+  if [[ -f "$host_systemd" ]]; then
+    export LD_PRELOAD="$host_systemd${LD_PRELOAD:+ $LD_PRELOAD}"
+    break
+  fi
+done
+exec "$APPDIR/AppRun.original" "$@"
+SHIM
+chmod +x "$ROOT/AppRun"
 
 APP_BINARY="$ROOT/usr/bin/reader-desktop"
 if [[ ! -x "$APP_BINARY" ]]; then

@@ -56,7 +56,7 @@ jobs:
 
       - name: Post-process AppImage
         run: |
-          appimage=$(find target/release/bundle/appimage -name '*.AppImage' -print -quit)
+          appimage=$(find target/x86_64-unknown-linux-gnu/release/bundle/appimage -name '*.AppImage' -print -quit)
           test -n "$appimage"
           bash scripts/fix-linux-appimage.sh "$appimage"
           mkdir -p dist

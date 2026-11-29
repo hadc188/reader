@@ -129,10 +129,8 @@ jobs:
       - name: Smoke test on Ubuntu 24.04
         run: |
           set -euo pipefail
-          set -x
-          find artifact -maxdepth 3 -print
-          chmod +x artifact/Reader-fixed.AppImage
-          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a -s '-screen 0 1280x800x24' timeout 30s artifact/Reader-fixed.AppImage --no-sandbox > appimage-2404.log 2>&1 || status=$?
+          chmod +x artifact/dist/Reader-fixed.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a -s '-screen 0 1280x800x24' timeout 30s artifact/dist/Reader-fixed.AppImage --no-sandbox > appimage-2404.log 2>&1 || status=$?
           status=${status:-0}
           cat appimage-2404.log
           if grep -q 'LIBSYSTEMD_' appimage-2404.log; then
@@ -147,8 +145,8 @@ jobs:
       - name: Check loaded libsystemd
         run: |
           set -euo pipefail
-          chmod +x artifact/Reader-fixed.AppImage
-          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a -s '-screen 0 1280x800x24' artifact/Reader-fixed.AppImage --no-sandbox > appimage-2404-run.log 2>&1 &
+          chmod +x artifact/dist/Reader-fixed.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a -s '-screen 0 1280x800x24' artifact/dist/Reader-fixed.AppImage --no-sandbox > appimage-2404-run.log 2>&1 &
           app_pid=$!
           sleep 15
           for pid in $(pgrep -f 'reader-desktop' || true); do

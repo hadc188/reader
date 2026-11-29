@@ -129,6 +129,8 @@ jobs:
       - name: Smoke test on Ubuntu 24.04
         run: |
           set -euo pipefail
+          set -x
+          find artifact -maxdepth 3 -print
           chmod +x artifact/Reader-fixed.AppImage
           APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a -s '-screen 0 1280x800x24' timeout 30s artifact/Reader-fixed.AppImage --no-sandbox > appimage-2404.log 2>&1 || status=$?
           status=${status:-0}

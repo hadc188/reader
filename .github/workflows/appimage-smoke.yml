@@ -1,0 +1,174 @@
+name: AppImage Smoke Test
+
+on:
+  push:
+    branches:
+      - fix/appimage-library-isolation
+
+jobs:
+  build:
+    name: Build AppImage (Ubuntu 22.04)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            xvfb \
+            file
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            desktop/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Build frontend
+        working-directory: frontend
+        run: npm run build
+
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Build AppImage
+        working-directory: desktop
+        env:
+          CARGO_BUILD_JOBS: 4
+        run: npx tauri build --ci --target x86_64-unknown-linux-gnu --bundles appimage -- --locked
+
+      - name: Post-process AppImage
+        run: |
+          appimage=$(find target/release/bundle/appimage -name '*.AppImage' -print -quit)
+          test -n "$appimage"
+          bash scripts/fix-linux-appimage.sh "$appimage"
+          mkdir -p dist
+          cp "$appimage" dist/Reader-fixed.AppImage
+
+      - name: Smoke test AppImage
+        run: |
+          set -euo pipefail
+          chmod +x dist/Reader-fixed.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a -s '-screen 0 1280x800x24' timeout 30s dist/Reader-fixed.AppImage --no-sandbox > appimage.log 2>&1 || status=$?
+          status=${status:-0}
+          cat appimage.log
+          if grep -q 'LIBSYSTEMD_' appimage.log; then
+            echo 'libsystemd symbol version conflict detected' >&2
+            exit 1
+          fi
+          if [[ "$status" -ne 0 && "$status" -ne 124 ]]; then
+            echo "AppImage exited with status $status" >&2
+            exit "$status"
+          fi
+
+      - name: Check loaded libsystemd
+        run: |
+          set -euo pipefail
+          chmod +x dist/Reader-fixed.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a -s '-screen 0 1280x800x24' dist/Reader-fixed.AppImage --no-sandbox > appimage-run.log 2>&1 &
+          app_pid=$!
+          sleep 15
+          for pid in $(pgrep -f 'reader-desktop' || true); do
+            echo "--- pid $pid"
+            grep 'libsystemd' "/proc/$pid/maps" || true
+          done | tee maps.log
+          kill "$app_pid" 2>/dev/null || true
+          pkill -f reader-desktop 2>/dev/null || true
+          if ! grep -q '/usr/lib/x86_64-linux-gnu/libsystemd.so.0' maps.log; then
+            echo 'host libsystemd.so.0 was not loaded' >&2
+            exit 1
+          fi
+          if grep 'libsystemd' maps.log | grep -v '/usr/lib/x86_64-linux-gnu/libsystemd.so.0' | grep -v '/lib/x86_64-linux-gnu/libsystemd.so.0' | grep -q .; then
+            echo 'bundled libsystemd.so.0 was loaded' >&2
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Reader-AppImage-smoke-2204
+          path: |
+            dist/Reader-fixed.AppImage
+            appimage.log
+            appimage-run.log
+            maps.log
+          if-no-files-found: error
+
+  test-2404:
+    name: Launch AppImage (Ubuntu 24.04)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Reader-AppImage-smoke-2204
+          path: .
+
+      - name: Install runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0 libfuse2 xvfb
+
+      - name: Smoke test on Ubuntu 24.04
+        run: |
+          set -euo pipefail
+          chmod +x Reader-fixed.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a -s '-screen 0 1280x800x24' timeout 30s ./Reader-fixed.AppImage --no-sandbox > appimage-2404.log 2>&1 || status=$?
+          status=${status:-0}
+          cat appimage-2404.log
+          if grep -q 'LIBSYSTEMD_' appimage-2404.log; then
+            echo 'libsystemd symbol version conflict detected' >&2
+            exit 1
+          fi
+          if [[ "$status" -ne 0 && "$status" -ne 124 ]]; then
+            echo "AppImage exited with status $status" >&2
+            exit "$status"
+          fi
+
+      - name: Check loaded libsystemd
+        run: |
+          set -euo pipefail
+          chmod +x Reader-fixed.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a -s '-screen 0 1280x800x24' ./Reader-fixed.AppImage --no-sandbox > appimage-2404-run.log 2>&1 &
+          app_pid=$!
+          sleep 15
+          for pid in $(pgrep -f 'reader-desktop' || true); do
+            echo "--- pid $pid"
+            grep 'libsystemd' "/proc/$pid/maps" || true
+          done | tee maps-2404.log
+          kill "$app_pid" 2>/dev/null || true
+          pkill -f reader-desktop 2>/dev/null || true
+          if ! grep -q '/usr/lib/x86_64-linux-gnu/libsystemd.so.0' maps-2404.log; then
+            echo 'host libsystemd.so.0 was not loaded' >&2
+            exit 1
+          fi
+          if grep 'libsystemd' maps-2404.log | grep -v '/usr/lib/x86_64-linux-gnu/libsystemd.so.0' | grep -v '/lib/x86_64-linux-gnu/libsystemd.so.0' | grep -q .; then
+            echo 'bundled libsystemd.so.0 was loaded' >&2
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Reader-AppImage-smoke-2404
+          path: |
+            appimage-2404.log
+            appimage-2404-run.log
+            maps-2404.log
+          if-no-files-found: error

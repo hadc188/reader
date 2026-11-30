@@ -36,15 +36,24 @@ export function stripInvisibleMarkup(html: string): string {
  * 纯文本（不含标签）按行切；HTML 则先把块级标签换成换行再去标签、解常见实体。
  * 与 `ReaderView.formatChapterHtml` 的纯文本分支保持一致的切分方式。
  *
- * 块级标签名单刻意沿用修复前的 `p/div/li/h*​/tr`：加标签会改变段落序号，而
- * `prefetchNextChapterUnits` 生成的 `paragraphIndex` 要和切章后的 DOM 段落一一对应。
+ * 段落边界必须与 `speechParagraphs.ts` 的 `SPEECH_BLOCK_TAGS` 完全一致：
+ * 当前章按 DOM 块取段，跨章预取按这里的结束标签切段，两边不一致会让
+ * `paragraphIndex` 错位，表现为高亮跑到别的段或别的表格格子上（issue #57）。
  */
 export function splitChapterContentIntoParagraphs(content: string): string[] {
   let text = content
   if (/<[a-z][\s\S]*>/i.test(content)) {
+    // 正文内的小标题先整块换成换行，再走下面的块级切分：既不参与朗读，
+    // 也不会粘到后一段开头。章节大标题由调用方显式插到第 0 段（对齐 legado）。
     text = stripInvisibleMarkup(content)
+      .replace(/<h[1-6]\b[^>]*>[\s\S]*?<\/h[1-6]\s*>/gi, '\n')
       .replace(/<br\s*\/?>/gi, '\n')
-      .replace(/<\/(p|div|li|h\d|tr)>/gi, '\n')
+      // 单元格之间补一个空格：浏览器 `innerText` 会把同一行的 td/th 用空白分开，
+      // 直接去掉标签会粘成「姓名身份」，与 DOM 取到的文本对不上。
+      .replace(/<\/(td|th)>/gi, ' ')
+      // 正文内的小标题同样换行，避免标题文字粘到后一段开头。
+      // 标题本身不在段落名单内，不参与朗读。
+      .replace(/<\/(p|div|section|article|blockquote|li|dl|dt|dd|tr|caption|figcaption|pre|h\d)>/gi, '\n')
       .replace(/<[^>]+>/g, '')
       .replace(/&nbsp;/gi, ' ')
       .replace(/&lt;/gi, '<')

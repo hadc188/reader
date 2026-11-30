@@ -5,6 +5,7 @@ import { cancelPageScrollAnimation } from '../utils/readerPaging'
 import { buildSpeechChunkPieces, buildSpeechChunksFromText } from '../utils/speechChunks'
 import { splitChapterContentIntoParagraphs } from '../utils/chapterSpeechText'
 import { SpeechStream, type SpeechChunk, type SpeechChunkType } from '../utils/speechStream'
+import { isDuplicateTitleText, normalizeSpeechBlockText, normalizeSpeechTitle, pickSpeechBlocks, SPEECH_BLOCK_SELECTOR, withChapterTitleText } from '../utils/speechParagraphs'
 
 type ReaderStore = ReturnType<typeof useReaderStore>
 const OPENAI_PRELOAD_CHUNK_LIMIT = 5
@@ -169,6 +170,8 @@ export function useReaderAutoPlayback(
   let speechRestartTimer: number | null = null
   let isSpeechTransitioning = false
   let currentSpeechParagraph: HTMLElement | null = null
+  /** 最近一次高亮的节点。标题不在 .chapter-text 里，靠它才能定位「当前段」。 */
+  let currentReadingParagraph: HTMLElement | null = null
   let currentSpeechSegments: SpeechSegment[] = []
   let currentSpeechSegmentIndex = 0
   /** 当前这次 `currentIndex` 变化是 TTS 自己发起的（见 `runSpeechDrivenChapterChange`）。 */
@@ -199,25 +202,90 @@ export function useReaderAutoPlayback(
     void payload
   }
 
-  function getFilteredParagraphs() {
-    const roots = isContinuousMode.value
-      ? Array.from(scrollContainerRef.value?.querySelectorAll('.chapter-text[data-role="continuous"]') || []) as HTMLElement[]
-      : (chapterTextRef.value ? [chapterTextRef.value] : [])
-    if (!roots.length) return [] as HTMLElement[]
-    const allElements = roots.flatMap((root) => Array.from(root.querySelectorAll('p')) as HTMLElement[])
-    const list: HTMLElement[] = []
-    let lastText = ''
-    allElements.forEach((el) => {
-      const text = el.innerText.trim()
-      if (text && text !== lastText) {
-        list.push(el)
-        lastText = text
-      }
-    })
-    return list
+  /**
+   * 本章要朗读的段落。
+   *
+   * 与跨章预取的字符串切段共用同一套块级规则（见 `speechParagraphs.ts`）。
+   * 只查 `<p>` 会漏掉裸 `<div>` 正文，也会让“章里只有一个 `<p>`、其余是 div”
+   * 的章节只读一小段（issue #57）。
+   *
+   * 一次查询按文档顺序取回全部候选块，再由 `pickSpeechBlocks` 去掉容器、空块
+   * 与 PDF 占位，段落顺序天然与预取路径一致，高亮才能对得上。
+   */
+  function collectPickedBlocks(root: HTMLElement) {
+    return pickSpeechBlocks(Array.from(root.querySelectorAll(SPEECH_BLOCK_SELECTOR)) as HTMLElement[])
   }
 
+  /**
+   * 把章节标题插到本章段落前面（legado 把章名排版成独立段落，朗读自然也读它）。
+   *
+   * 只在正文确实有可读段落时插入：整章空正文仍要维持「本章没有可朗读的段落」
+   * 的提示，不能因为有个标题就静默翻章。正文首段如果只是重复标题（部分书源会
+   * 把章名再写进正文），按同一套规则去掉，避免「第一章 第一章」。
+   */
+  function withSpeechTitle(
+    titleEl: HTMLElement | null,
+    blocks: HTMLElement[],
+    titleText?: string,
+  ): HTMLElement[] {
+    if (!titleEl || !blocks.length) return blocks
+    // 文本优先取 store 里的章名：渲染占位符（空标题章节会显示「加载中...」）不能
+    // 被当成章名朗读，也必须与跨章预取的插入条件保持一致，否则段落序号会错一位。
+    const title = normalizeSpeechTitle(titleText ?? titleEl.innerText)
+    if (!title) return blocks
+    const first = normalizeSpeechBlockText(blocks[0].innerText)
+    // 首段只是重复标题：去掉正文首段，标题仍要读（否则整章会静默少读章名）。
+    return isDuplicateTitleText(title, first) ? [titleEl, ...blocks.slice(1)] : [titleEl, ...blocks]
+  }
+
+  /**
+   * 当前章的标题元素。
+   *
+   * 纵向与连续阅读共用 `.chapter-title`；左右分页把章名排进第一页，类名是
+   * `.horizontal-flow-title`。它只用于高亮与滚动锚点，正文块索引不受影响。
+   * 连续阅读一次挂多章，标题按章在 `getFilteredParagraphs` 里单独取。
+   */
+  function getSpeechTitleElement() {
+    if (isHorizontalPageMode.value) {
+      return (chapterTextRef.value?.querySelector?.('.horizontal-flow-title') as HTMLElement | null) || null
+    }
+    return (scrollContainerRef.value?.querySelector?.('.chapter-title') as HTMLElement | null) || null
+  }
+
+  function getFilteredParagraphs() {
+    if (isContinuousMode.value) {
+      const sections = Array.from(
+        scrollContainerRef.value?.querySelectorAll('.continuous-chapter') || [],
+      ) as HTMLElement[]
+      if (sections.length) {
+        return sections.flatMap((section) => {
+          const root = section.querySelector?.('.chapter-text[data-role="continuous"]') as HTMLElement | null
+          if (!root) return []
+          // 卷标题章正文天然为空，维持原有「自动越过」行为，不读卷名。
+          const titleEl = section.classList?.contains('continuous-volume')
+            ? null
+            : (section.querySelector?.('.chapter-title') as HTMLElement | null) || null
+          const sectionIndex = Number(section.dataset?.chapterIndex)
+          const titleText = Number.isFinite(sectionIndex)
+            ? store.displayTitleOf(store.chapters?.[sectionIndex])
+            : undefined
+          return withSpeechTitle(titleEl, collectPickedBlocks(root), titleText)
+        })
+      }
+      // 兼容只提供正文根节点、没有章节容器的渲染路径。
+      const roots = Array.from(
+        scrollContainerRef.value?.querySelectorAll('.chapter-text[data-role="continuous"]') || [],
+      ) as HTMLElement[]
+      return roots.flatMap((root) => withSpeechTitle(null, collectPickedBlocks(root)))
+    }
+    const root = chapterTextRef.value
+    if (!root) return [] as HTMLElement[]
+    return withSpeechTitle(getSpeechTitleElement(), collectPickedBlocks(root), store.displayChapterTitle)
+  }
   function getCurrentParagraph() {
+    // 标题节点不在 `.chapter-text` 里，按 class 查会漏掉它，导致标题朗读时
+    // 按「下一段」被当成已到章末。这里以最近一次高亮的节点为准。
+    if (currentReadingParagraph?.isConnected) return currentReadingParagraph
     const reading = chapterTextRef.value?.querySelector('.reading') as HTMLElement | null
     if (reading) return reading
 
@@ -332,6 +400,30 @@ export function useReaderAutoPlayback(
     currentSpeechSegmentIndex = 0
   }
 
+  /**
+   * 启动朗读时本章取不到任何可读段落。
+   *
+   * 这里必须停下并明确反馈，不能沿用旧的 speechNext / continueSpeechTarget：
+   * 那两个函数在“本章没有下一段”时会按正常读完全章处理，直接翻到下一章，
+   * 用户看到的就是“点开始朗读却跳章”（issue #57）。真正读完整章的推进仍
+   * 走原路径，只有启动时就为空才拦。
+   */
+  function stopSpeechForEmptyChapter(interruptCurrent: boolean) {
+    // 卷标题章正文天然为空，原逻辑就是越过它继续读下一章，这里保持不变。
+    if (store.hasNext && store.chapters?.[store.currentIndex]?.isVolume) {
+      speechNext(undefined, interruptCurrent)
+      return
+    }
+    cancelSpeechTransition()
+    resetSpeechChunkState()
+    clearReadingClass()
+    store.stopTTS(false)
+    // 自动续读（非用户主动开始）不提示，避免整本无可读内容时连续弹窗。
+    if (interruptCurrent) {
+      appStore.showToast('本章没有可朗读的段落', 'warning')
+    }
+  }
+
   function buildOpenAISpeechSegments(paragraph: HTMLElement): SpeechSegment[] {
     if (store.speechConfig.openaiRequestMode === 'merged') {
       const merged = buildMergedSpeechSegment(paragraph)
@@ -350,7 +442,7 @@ export function useReaderAutoPlayback(
   function ensureSpeechChunkState(paragraph: HTMLElement): SpeechSegment {
     if (store.speechConfig.provider !== 'openai') {
       return {
-        text: paragraph.innerText.trim(),
+        text: normalizeSpeechBlockText(paragraph.innerText),
         nextParagraph: getNextParagraphFrom(paragraph),
         paragraphs: [paragraph],
       }
@@ -405,6 +497,7 @@ export function useReaderAutoPlayback(
   }
 
   function clearReadingClass() {
+    currentReadingParagraph = null
     scrollContainerRef.value?.querySelectorAll('.reading').forEach((el) => {
       el.classList.remove('reading')
     })
@@ -454,6 +547,7 @@ export function useReaderAutoPlayback(
   function markReadingParagraph(paragraph: HTMLElement | null) {
     clearReadingClass()
     if (paragraph) {
+      currentReadingParagraph = paragraph
       paragraph.classList.add('reading')
     }
   }
@@ -755,7 +849,7 @@ export function useReaderAutoPlayback(
     for (let index = startIndex; index < list.length; index += 1) {
       const paragraph = list[index]
       if (paragraphChapterIndex(paragraph) !== chapterIndex) break
-      const text = paragraph.innerText.trim()
+      const text = normalizeSpeechBlockText(paragraph.innerText)
       if (!text) continue
       const paragraphIndex = domParagraphs.length
       domParagraphs.push(paragraph)
@@ -787,10 +881,13 @@ export function useReaderAutoPlayback(
     const processed = store.processContentForDisplay(content)
     const paragraphs = splitChapterContentIntoParagraphs(processed)
     if (!paragraphs.length) return []
+    // 与 DOM 路径一致：章名作为第 0 段，正文首段若只是重复标题就去掉。
+    // 两边都插入，跨章预取的 paragraphIndex 才和切章后的 DOM 段落对得上。
+    const speechParagraphs = withChapterTitleText(store.displayTitleOf(store.chapters[nextChapter]), paragraphs)
     const units: SpeechStreamUnit[] = []
     // 跨段对话状态只在同一章内传递：换章时对话本来就会被章节切开。
     let openCloser: string | null = null
-    paragraphs.forEach((paragraphText, paragraphIndex) => {
+    speechParagraphs.forEach((paragraphText, paragraphIndex) => {
       const built = buildChunkPieces(paragraphText, openCloser)
       openCloser = built.openCloser
       for (const piece of built.pieces) {
@@ -919,15 +1016,31 @@ export function useReaderAutoPlayback(
       if (seq !== chapterFollowSeq) return
       if (store.currentIndex !== targetChapter) return
       if (!store.loading) {
-        const first = getFilteredParagraphs()
-          .find((paragraph) => paragraphChapterIndex(paragraph) === targetChapter) || null
+        const first = firstParagraphOfChapter(targetChapter)
         if (first?.isConnected && first.innerText.trim()) {
-          startSpeech(first, true)
+          // 从章首开始时先读章名，与 legado 的朗读顺序一致。
+          startSpeech(startFromCurrentPosition(first), true)
           return
         }
       }
       await new Promise((resolve) => setTimeout(resolve, CHAPTER_JUMP_FOLLOW_RETRY_INTERVAL_MS))
     }
+  }
+
+  /** 指定章的第一段（连续阅读一次挂多章，不能直接取列表第 0 项）。 */
+  function firstParagraphOfChapter(chapterIndex: number) {
+    // 连续阅读一次挂多章：按章节容器过滤，否则会拿到上一章开头。
+    return getFilteredParagraphs()
+      .find((paragraph) => paragraphChapterIndex(paragraph) === chapterIndex) || null
+  }
+
+  /** 指定章的最后一段（回上一章时从末段读起）。 */
+  function lastParagraphOfChapter(chapterIndex: number) {
+    const list = getFilteredParagraphs()
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      if (paragraphChapterIndex(list[index]) === chapterIndex) return list[index]
+    }
+    return null
   }
 
   function startBufferedSpeech(paragraph: HTMLElement, interruptCurrent: boolean) {
@@ -940,14 +1053,20 @@ export function useReaderAutoPlayback(
       store.stopTTS(false)
     }
     resetSpeechChunkState()
-    markReadingParagraph(paragraph)
-    showParagraph(paragraph)
 
     const chapterIndex = store.currentIndex
     const bookUrl = store.book?.bookUrl || ''
+    markReadingParagraph(paragraph)
+    showParagraph(paragraph)
     const { units, domParagraphs } = collectDomSpeechUnits(paragraph, chapterIndex)
     if (!units.length) {
-      continueSpeechTarget(getNextParagraphFrom(paragraph))
+      // 段落是纯标点等无效内容时继续往后找；整章都没有可读内容则停下。
+      const nextParagraph = getNextParagraphFrom(paragraph)
+      if (nextParagraph) {
+        continueSpeechTarget(nextParagraph)
+        return
+      }
+      stopSpeechForEmptyChapter(interruptCurrent)
       return
     }
 
@@ -1153,7 +1272,9 @@ export function useReaderAutoPlayback(
             return
           }
           isSpeechTransitioning = false
-          startSpeech(getFilteredParagraphs()[0] || null, false)
+          // 下一章也可能整章无可读段落：此时 startSpeech 会停下并结束朗读，
+          // 不会再把“本章为空”当成继续前进的信号。
+          startSpeech(startFromCurrentPosition(firstParagraphOfChapter(store.currentIndex)), false)
         }, continueDelay)
       })
       .catch(() => {
@@ -1177,19 +1298,54 @@ export function useReaderAutoPlayback(
     lastUserInputAt = Date.now()
   }
 
+  /** 标题元素（`.chapter-title` / 分页快照里的 `.horizontal-flow-title`）。 */
+  function isSpeechTitleElement(element: HTMLElement | null | undefined): boolean {
+    return Boolean(
+      element?.classList?.contains('chapter-title')
+      || element?.classList?.contains('horizontal-flow-title'),
+    )
+  }
+
+  /**
+   * 从当前阅读位置开始朗读时，若位置正好落在本章正文首段，先从章名读起。
+   *
+   * 只对「不指定起点」的启动生效：标题读完自然推进到正文首段，那里不能再回退，
+   * 否则会在「标题 → 首段 → 标题」之间来回打转。
+   */
+  function startFromCurrentPosition(paragraph: HTMLElement | null): HTMLElement | null {
+    const list = getFilteredParagraphs()
+    const index = paragraph ? list.indexOf(paragraph) : -1
+    if (!paragraph || index <= 0) return paragraph
+    const previous = list[index - 1]
+    // 每章段落列表都以本章标题开头。必须确认标题属于同一章：连续阅读里上一章
+    // 末段后面紧跟的正是下一章标题，不判断就会从上一章末段跳去读下一章章名。
+    if (!isSpeechTitleElement(previous)) return paragraph
+    if (paragraphChapterIndex(previous) !== paragraphChapterIndex(paragraph)) return paragraph
+    return previous
+  }
+
   function startSpeech(paragraph?: HTMLElement | null, interruptCurrent = true) {
-    const current = paragraph || getCurrentParagraph()
+    const current = paragraph
+      ? paragraph
+      : startFromCurrentPosition(getCurrentParagraph())
     logSpeech('startSpeech', {
       interruptCurrent,
       paragraph: paragraphPreview(current),
       currentIndex: store.currentIndex,
     })
     if (!current?.innerText.trim()) {
-      if (interruptCurrent) {
-        speechNext()
-      } else {
-        continueSpeechTarget(getNextParagraph())
+      // 当前段落为空时优先跳到下一段；连一段都取不到说明本章无可读内容，
+      // 必须停下 —— 交给 speechNext 会把“没有下一段”当成读完本章直接翻章。
+      const nextParagraph = current ? getNextParagraphFrom(current) : getFilteredParagraphs()[0] || null
+      if (nextParagraph) {
+        if (interruptCurrent) {
+          speechNext(nextParagraph)
+        } else {
+          continueSpeechTarget(nextParagraph)
+        }
+        return
       }
+      stopSpeechForEmptyChapter(interruptCurrent)
       return
     }
 
@@ -1205,11 +1361,16 @@ export function useReaderAutoPlayback(
     showParagraph(current)
     const chunk = ensureSpeechChunkState(current)
     if (!chunk.text.trim()) {
-      if (interruptCurrent) {
-        speechNext(chunk.nextParagraph)
-      } else {
-        continueSpeechTarget(chunk.nextParagraph)
+      // 纯标点段落会被切块阶段丢弃。还有后续段落就继续，否则按空章停下。
+      if (chunk.nextParagraph) {
+        if (interruptCurrent) {
+          speechNext(chunk.nextParagraph)
+        } else {
+          continueSpeechTarget(chunk.nextParagraph)
+        }
+        return
       }
+      stopSpeechForEmptyChapter(interruptCurrent)
       return
     }
     const nextParagraph = chunk.nextParagraph
@@ -1275,8 +1436,7 @@ export function useReaderAutoPlayback(
     store.stopTTS(false)
     Promise.resolve(runSpeechDrivenChapterChange(() => prevChapter())).then(() => {
       window.setTimeout(() => {
-        const list = getFilteredParagraphs()
-        restartSpeechTarget(list[list.length - 1] || null)
+        restartSpeechTarget(lastParagraphOfChapter(store.currentIndex))
       }, 120)
     })
   }
@@ -1304,7 +1464,7 @@ export function useReaderAutoPlayback(
     }
     Promise.resolve(runSpeechDrivenChapterChange(() => nextChapter())).then(() => {
       window.setTimeout(() => {
-        restartSpeechTarget(getFilteredParagraphs()[0] || null)
+        restartSpeechTarget(startFromCurrentPosition(firstParagraphOfChapter(store.currentIndex)))
       }, 120)
     })
   }
@@ -1315,6 +1475,8 @@ export function useReaderAutoPlayback(
       isSpeechTransitioning,
     })
     if (isSpeechTransitioning) return
+    // 先记住当前段：下面 stopTTS 会让阅读器清掉高亮，之后再问就只能按滚动位置猜。
+    const current = getCurrentParagraph()
     isSpeechTransitioning = true
     resetSpeechChunkState()
     store.stopTTS(false)
@@ -1327,7 +1489,9 @@ export function useReaderAutoPlayback(
         return
       }
       isSpeechTransitioning = false
-      startSpeech()
+      // 显式传入当前段：换音色/语速要接着当前段读，不能因为「位置在正文首段」
+      // 又被 startSpeech 的标题回退拉回章名重读。
+      startSpeech(current)
     }, 150)
   }
 

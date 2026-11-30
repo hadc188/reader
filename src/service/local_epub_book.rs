@@ -38,8 +38,8 @@ const IMAGE_BASE_FILE: &str = "__image-base.css";
 /// 统计修正), 已经重建过一次的书不会再触发, 旧结果会被永久保留。
 /// 1 = 清洗 XHTML 但不保留原书样式; 2 = 保留作用域化 CSS、SVG 封面、修正字数;
 /// 3 = 正文改为按需解压(导入不再逐章生成 HTML); 4 = 不再保留原书 font-family,
-/// 字体交给阅读器设置。
-const CURRENT_EPUB_ENGINE_VERSION: u32 = 5;
+/// 字体交给阅读器设置; 5 = 正则标题/作者; 6 = 保留定义列表 dl/dt/dd(issue #57).
+const CURRENT_EPUB_ENGINE_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2248,7 +2248,10 @@ fn is_allowed_html_tag(tag: &str) -> bool {
             | "br"
             | "caption"
             | "code"
+            | "dd"
             | "div"
+            | "dl"
+            | "dt"
             | "em"
             | "figcaption"
             | "figure"

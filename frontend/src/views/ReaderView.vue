@@ -4909,9 +4909,18 @@ watch(
   margin-bottom: 0 !important;
 }
 
-:deep(.chapter-text p.reading) {
+:deep(.chapter-text .reading) {
   background: rgba(201, 127, 58, 0.12);
   border-radius: 10px;
+  box-shadow: inset 0 0 0 1px rgba(201, 127, 58, 0.18);
+}
+
+/* 章名也在朗读队列里（第 0 段），高亮落在 `.chapter-title` 上。
+   不加内边距，避免高亮出现和消失时标题高度变化带动正文跳动。 */
+:deep(.chapter-title.reading),
+:deep(.horizontal-flow-title.reading) {
+  border-radius: 10px;
+  background: rgba(201, 127, 58, 0.12);
   box-shadow: inset 0 0 0 1px rgba(201, 127, 58, 0.18);
 }
 

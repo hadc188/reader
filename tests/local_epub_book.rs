@@ -474,7 +474,7 @@ async fn legacy_manifest_without_stylesheets_is_rebuilt_on_read() {
         serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(
         manifest.get("engineVersion").and_then(|value| value.as_u64()),
-        Some(4),
+        Some(6),
     );
     // 正文按需解压: 索引里记的是 zip 路径, 逐章 HTML 不再生成, 旧的也要清掉。
     assert!(!manifest.get("chapters").unwrap()[0].get("fileName").is_some());
@@ -555,7 +555,7 @@ async fn epub_rebuild_failure_is_not_retried_for_the_same_engine_version() {
 
     // 失败哨兵记下当前引擎版本: 同一版本不再重试。
     let marker = dir.join(".rebuild-failed");
-    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "4");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "6");
 
     // 版本升级后允许重试(哨兵里的旧版本号不再匹配)。
     //
@@ -569,7 +569,7 @@ async fn epub_rebuild_failure_is_not_retried_for_the_same_engine_version() {
         .await
         .unwrap();
     assert_eq!(chapters.len(), 3);
-    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "4");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "6");
 
     let _ = std::fs::remove_dir_all(storage_dir);
 }

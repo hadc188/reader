@@ -16,7 +16,7 @@ describe('splitChapterContentIntoParagraphs', () => {
     expect(paragraphs.some((line) => line.includes('display'))).toBe(false)
     expect(paragraphs.some((line) => line.includes('font-size'))).toBe(false)
     expect(paragraphs.some((line) => line.includes('.epub-chapter-content'))).toBe(false)
-    expect(paragraphs).toEqual(['第一章 冬——春', '睁开眼，窗外已经大白。', '看了一眼手机，六点整。'])
+    expect(paragraphs).toEqual(['睁开眼，窗外已经大白。', '看了一眼手机，六点整。'])
   })
 
   it('drops script and head blocks as well', () => {
@@ -44,9 +44,9 @@ describe('splitChapterContentIntoParagraphs', () => {
     expect(paragraphs.join('')).toContain('正文')
   })
 
-  it('splits headings into their own paragraphs like p/div', () => {
+  it('drops headings but keeps the following paragraphs separate', () => {
     const html = '<h1>第一章 起点</h1><div>段一</div><h2>小标题</h2><div>段二</div>'
-    expect(splitChapterContentIntoParagraphs(html)).toEqual(['第一章 起点', '段一', '小标题', '段二'])
+    expect(splitChapterContentIntoParagraphs(html)).toEqual(['段一', '段二'])
   })
 })
 

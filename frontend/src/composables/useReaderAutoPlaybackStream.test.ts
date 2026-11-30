@@ -122,6 +122,15 @@ class FakeParagraph {
     this.chapterIndex = chapterIndex
   }
 
+  /** 真实 DOM 里这些段落没有嵌套的段落块，`pickSpeechBlocks` 会照常保留。 */
+  getAttribute() {
+    return null
+  }
+
+  querySelector() {
+    return null
+  }
+
   closest(selector: string) {
     if (selector !== '.continuous-chapter' || this.chapterIndex === null) return null
     return { dataset: { chapterIndex: String(this.chapterIndex) } }
@@ -178,17 +187,44 @@ function setupComposable(options: { continuous?: boolean } = {}) {
   ]
   store.currentIndex = 0
 
+  const title = new FakeParagraph(store.chapters[store.currentIndex]?.title || '')
+  const continuousTitles = new Map<number, FakeParagraph>()
+  function continuousTitle(index: number) {
+    let node = continuousTitles.get(index)
+    if (!node) {
+      node = new FakeParagraph(store.chapters[index]?.title || '', index)
+      continuousTitles.set(index, node)
+    }
+    return node
+  }
   const chapterText = ref<HTMLElement | undefined>({
-    querySelectorAll: (selector: string) => (selector === 'p' ? paragraphs : []),
+    // 产品代码按块级段落选择器取段；替身把所有段落都当作命中项返回。
+    querySelectorAll: () => paragraphs,
+    // 左右分页的章名在正文快照里，普通模式在容器上。
+    querySelector: (selector: string) => (selector === '.horizontal-flow-title' ? title : null),
   } as unknown as HTMLElement)
   const scrollContainer = ref<HTMLElement | undefined>({
-    querySelectorAll: (selector: string) => (
-      options.continuous && selector.includes('continuous')
-        // 连续阅读：容器里是若干 .chapter-text 根节点，段落挂在根节点下。
-        ? [{ querySelectorAll: () => paragraphs }]
-        : []
-    ),
-    scrollTo: vi.fn(),
+    querySelector: (selector: string) => (selector === '.chapter-title' ? title : null),
+    querySelectorAll: (selector: string) => {
+      if (!options.continuous) return []
+      // 章节容器：标题与正文分离，正文根节点挂在容器下。
+      if (selector.includes('.continuous-chapter')) {
+        // 连续阅读同时挂着多章：容器按当前 DOM 段落所属章区分，标题/正文各归各章。
+        const indexes = Array.from(new Set(paragraphs.map((paragraph) => paragraph.chapterIndex ?? 0)))
+        return indexes.map((index) => ({
+          classList: { contains: () => false },
+          querySelector: (inner: string) => (
+            inner.includes('.chapter-title')
+              ? continuousTitle(index)
+              : { querySelectorAll: () => paragraphs.filter((paragraph) => (paragraph.chapterIndex ?? 0) === index) }
+          ),
+          dataset: { chapterIndex: String(index) },
+        }))
+      }
+      // 兼容只查正文根节点的路径。
+      if (selector.includes('.chapter-text')) return [{ querySelectorAll: () => paragraphs }]
+      return []
+    },    scrollTo: vi.fn(),
     scrollTop: 0,
     clientHeight: 600,
     scrollHeight: 1200,
@@ -197,6 +233,8 @@ function setupComposable(options: { continuous?: boolean } = {}) {
   const nextChapterMock = vi.fn(async () => {
     store.currentIndex += 1
     paragraphs = chapterParagraphs.get(store.currentIndex) || []
+    // 标题元素跟随当前章：切章后读的是新章名。
+    title.innerText = store.chapters[store.currentIndex]?.title || ''
   })
 
   const playback = useReaderAutoPlayback(
@@ -256,10 +294,12 @@ describe('useReaderAutoPlayback buffered speech stream', () => {
 
     // 首块合成完立即播（不等整章），高亮跟随当前段落。
     await vi.waitFor(() => expect(store.isSpeaking).toBe(true))
+    // 显式从正文首段启动：首块就是首段本身。
     expect(paragraphs[0].classList.contains('reading')).toBe(true)
     // 缓冲流会提前合成后续段落/下一章（配额 500 字足以容纳这三小块）。
     await vi.waitFor(() => expect(vi.mocked(synthesizeHttpTts).mock.calls.length).toBeGreaterThanOrEqual(2))
 
+    // 显式从正文首段启动：不读章名，首块就是首段。
     playingAudio()?.onended?.()
     await vi.waitFor(() => expect(paragraphs[1].classList.contains('reading')).toBe(true))
 
@@ -271,10 +311,63 @@ describe('useReaderAutoPlayback buffered speech stream', () => {
     playingAudio()?.onended?.()
     await vi.waitFor(() => expect(nextChapterMock).toHaveBeenCalledTimes(1))
     await vi.waitFor(() => expect(store.currentIndex).toBe(1))
+    // 新章同样从章名开始读：标题读完才轮到正文首段。
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    playingAudio()?.onended?.()
     await vi.waitFor(() => expect(paragraphs[0].classList.contains('reading')).toBe(true))
 
     store.stopTTS()
     expect(audioInstances.every((audio) => audio.paused)).toBe(true)
+  })
+
+  it('reads the chapter title first and highlights the title node', async () => {
+    const { store, playback } = setupComposable()
+    // 不传起点：产品入口从当前位置启动，当前位置是正文首段时应先读章名。
+    playback.startSpeech()
+
+    await vi.waitFor(() => expect(vi.mocked(synthesizeHttpTts).mock.calls.length).toBeGreaterThanOrEqual(1))
+    // 标题是本章第 0 段：第一块合成文本就是章名。
+    expect(vi.mocked(synthesizeHttpTts).mock.calls[0][0].text).toBe('第一章')
+    store.stopTTS()
+  })
+  it('reads the next chapter title when auto-continuing across chapters', async () => {
+    const { store, playback } = setupComposable()
+    const calls: string[] = []
+    vi.mocked(synthesizeHttpTts).mockImplementation(async ({ text }) => {
+      calls.push(text)
+      return new Blob(['audio'], { type: 'audio/wav' })
+    })
+
+    playback.startSpeech(paragraphs[0] as unknown as HTMLElement)
+    await vi.waitFor(() => expect(store.isSpeaking).toBe(true))
+    for (let index = 0; index < 6; index += 1) {
+      playingAudio()?.onended?.()
+      await new Promise((resolve) => setTimeout(resolve, 80))
+    }
+
+    await vi.waitFor(() => expect(store.currentIndex).toBe(1), { timeout: 3000 })
+    await vi.waitFor(() => expect(calls).toContain('第二章'), { timeout: 3000 })
+    store.stopTTS()
+  })
+
+  it('keeps reading the same paragraph when the voice is changed mid-speech', async () => {
+    const { store, playback } = setupComposable()
+    playback.startSpeech(paragraphs[0] as unknown as HTMLElement)
+    await vi.waitFor(() => expect(store.isSpeaking).toBe(true))
+    playingAudio()?.onended?.()
+    await vi.waitFor(() => expect(paragraphs[1].classList.contains('reading')).toBe(true))
+
+    const callsBeforeRestart = vi.mocked(synthesizeHttpTts).mock.calls.length
+    playback.restartSpeechFromCurrentParagraph()
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    // 不能倒回章名或正文首段：重启后发出的请求里仍有第二段，且没有章名。
+    const restartTexts = vi.mocked(synthesizeHttpTts).mock.calls
+      .slice(callsBeforeRestart)
+      .map(([params]) => params.text)
+    expect(restartTexts).toContain('第二段正文。')
+    expect(restartTexts).not.toContain('第一章')
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    store.stopTTS()
   })
 
   it('stops the stream when TTS is stopped mid-buffer', async () => {
@@ -317,7 +410,7 @@ describe('useReaderAutoPlayback buffered speech stream', () => {
     // 本章长段落被切块后再拼回原文（跨章预取的「下一章正文。」不计入）。
     const chapterTexts = calls
       .map(([params]) => params.text)
-      .filter((text) => text !== '下一章正文。')
+      .filter((text) => text !== '下一章正文。' && text !== '第二章' && text !== '第一章')
     expect(chapterTexts.join('')).toBe(longText)
 
     store.stopTTS()
@@ -345,7 +438,7 @@ describe('useReaderAutoPlayback buffered speech stream', () => {
     // 本章长段落被切块后再拼回原文（跨章预取不计入）。
     const chapterTexts = calls
       .map(([params]) => params.text)
-      .filter((text) => text !== '下一章正文。')
+      .filter((text) => text !== '下一章正文。' && text !== '第二章' && text !== '第一章')
     expect(chapterTexts.join('')).toBe(longText)
 
     store.stopTTS()
@@ -368,7 +461,9 @@ describe('useReaderAutoPlayback buffered speech stream', () => {
     expect(texts).not.toContain('……')
     expect(texts).toContain('第一段正文。')
 
-    // 跳过标点段后继续播下一段，朗读不中断。
+    // 首块是章名；跳过标点段后继续播下一段，朗读不中断。
+    playingAudio()?.onended?.()
+    await vi.waitFor(() => expect(paragraphs[0].classList.contains('reading')).toBe(true))
     playingAudio()?.onended?.()
     await vi.waitFor(() => expect(paragraphs[2].classList.contains('reading')).toBe(true))
     expect(store.isSpeaking).toBe(true)
@@ -386,7 +481,7 @@ describe('useReaderAutoPlayback buffered speech stream', () => {
     await vi.waitFor(() => expect(vi.mocked(synthesizeHttpTts).mock.calls.length).toBeGreaterThanOrEqual(1))
     const chapterTexts = vi.mocked(synthesizeHttpTts).mock.calls
       .map(([params]) => params.text)
-      .filter((text) => text !== '下一章正文。')
+      .filter((text) => text !== '下一章正文。' && text !== '第二章' && text !== '第一章')
     // 对话段只剩两个引号（无可朗读内容）被丢弃，旁白段照常朗读。
     expect(chapterTexts).toEqual(['他说：'])
     store.stopTTS()
@@ -474,6 +569,9 @@ describe('useReaderAutoPlayback buffered speech stream', () => {
       { timeout: 4000 },
     )
     await vi.waitFor(() => expect(store.isSpeaking).toBe(true), { timeout: 4000 })
+    // 跳章后从新章标题开始读：标题后才是正文首段。
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    playingAudio()?.onended?.()
     await vi.waitFor(() => expect(paragraphs[0].classList.contains('reading')).toBe(true), { timeout: 4000 })
     store.stopTTS()
   })
@@ -572,6 +670,11 @@ describe('useReaderAutoPlayback buffered speech stream', () => {
     const countBeforeJump = calls.length
     store.currentIndex = 1
 
+    await vi.waitFor(
+      () => expect(calls.slice(countBeforeJump)).toContain('第二章'),
+      { timeout: 2500, interval: 50 },
+    )
+    playingAudio()?.onended?.()
     await vi.waitFor(
       () => expect(calls.slice(countBeforeJump)).toContain('新章第一段。'),
       { timeout: 2500, interval: 50 },
@@ -695,5 +798,6 @@ function setupDualVoiceEdge() {
 function chapterSpeechCalls() {
   return vi.mocked(synthesizeEdgeTts).mock.calls
     .map(([params]) => params)
-    .filter((params) => params.text !== '下一章正文。')
+    // 下一章预取现在也带章节标题（与切章后的 DOM 段落对齐），一并排除。
+    .filter((params) => params.text !== '下一章正文。' && params.text !== '第二章' && params.text !== '第一章')
 }

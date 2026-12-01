@@ -28,6 +28,14 @@ export interface SearchSessionEntry {
   /** 结果是否已经收完（false = 中途停止/出错/还在搜，回来应继续搜）。 */
   complete: boolean
   /**
+   * 用户是否主动停止了这轮搜索。
+   *
+   * `complete` 只表达「后端任务是否自然结束」，停止也属于「没搜完」，两者
+   * 无法区分。若不单独记录，用户点了停止、进阅读页再返回时，会被当成
+   * 「上次没搜完」自动续搜 —— 停止按钮等于白点。
+   */
+  paused: boolean
+  /**
    * 上次收到第几个书源（后端 `lastIndex`）。
    *
    * 断点续搜用：搜索进行中进阅读页会让流中断，回来时从这里接着要后面的批次，
@@ -66,6 +74,7 @@ export interface SearchSessionCache {
     page?: number,
     morePages?: boolean,
     moreSources?: boolean,
+    paused?: boolean,
   ): void
   /** 只丢掉某一组条件的结果（重搜当前词时用），不影响其它关键词。 */
   delete(key: string): void
@@ -169,6 +178,7 @@ export function createSearchSessionCache(
       page = 1,
       morePages = false,
       moreSources = false,
+      paused = false,
     ) {
       if (!key || !results.length) return
       // 先清过期的，再按 LRU 上限裁 —— 否则过期记录会占着名额把新结果挤掉。
@@ -179,6 +189,7 @@ export function createSearchSessionCache(
         keyword,
         results: results.slice(),
         complete,
+        paused,
         lastIndex,
         page,
         morePages,

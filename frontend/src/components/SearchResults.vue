@@ -7,6 +7,7 @@
           <span class="dot-pulse"></span>
           搜索中...
         </span>
+        <span v-else-if="searchPaused" class="paused-indicator">已停止</span>
         <span v-else class="result-count">({{ rankedResults.length }} 个结果)</span>
         <!-- 结果来自会话缓存时标一下；点它可重搜。
              原来是单独一行提示条（"已显示上次的搜索结果 / 重新搜索"），既多占
@@ -19,12 +20,39 @@
           @click="refreshSearch"
         >缓存 ⟳</button>
       </h2>
-      <button class="back-btn" @click="backToShelf">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
-          <path d="M18 6 6 18M6 6l12 12" />
-        </svg>
-        返回书架
-      </button>
+      <div class="search-header-actions">
+        <button
+          v-if="isSearching"
+          type="button"
+          class="stop-btn"
+          title="停止搜索"
+          aria-label="停止搜索"
+          @click="stopSearch"
+        >
+          <svg viewBox="0 0 24 24" fill="currentColor" width="14" height="14">
+            <rect x="5" y="5" width="14" height="14" rx="2" />
+          </svg>
+          停止搜索
+        </button>
+        <button
+          v-else-if="searchPaused"
+          type="button"
+          class="continue-btn"
+          title="继续搜索剩余书源"
+          @click="continueSearch"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14">
+            <path d="m5 3 14 9-14 9V3z" />
+          </svg>
+          继续搜索
+        </button>
+        <button class="back-btn" @click="backToShelf">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
+          返回书架
+        </button>
+      </div>
     </div>
 
     <div class="search-filters">
@@ -172,6 +200,13 @@ const coverCacheSession = createCoverCacheSession()
 const searchSessionCache = getSearchSessionCache()
 /** 本次结果是不是直接来自缓存（决定要不要提示「已显示上次结果」）。 */
 const resultsFromCache = ref(false)
+/**
+ * 用户是否主动停止了这轮搜索。
+ *
+ * 停止后结果保留；滚动不再触发续拉，进阅读页再返回也不会被当成「上次没
+ * 搜完」自动续搜。点「继续搜索」才从断点接着跑。
+ */
+const searchPaused = ref(false)
 const resultsContainerRef = ref<HTMLElement | null>(null)
 const showBookDetail = ref(false)
 const selectedBook = ref<Book | SearchBook | null>(null)
@@ -250,13 +285,15 @@ const rankedResults = computed<SearchBook[]>(() => {
  * 的 `searchPage++` 语义一致。
  */
 function loadMore() {
-  if (isSearching.value) return
+  if (isSearching.value || searchPaused.value) return
   const key = shelfStore.searchKey
   if (!key) return
   // 书源清单可能按分组/单源过滤，前端拿不到后端实际列表长度，
   // 因此只以后端的 `hasMore` 为准，不用 sourceOptions 猜。
   if (hasMoreSources.value) {
-    continueSearchFrom(searchLastIndex + 1)
+    // 后端把 `lastIndex` 当作「最后一个已扫书源」，内部从 +1 开始。
+    // 这里再 +1 会多跳过一个源，靠近末尾时直接扫空、表现为一点继续就停。
+    continueSearchFrom(searchLastIndex)
     return
   }
   if (!hasMorePages.value) return
@@ -280,7 +317,7 @@ function continueSearchFrom(startIndex: number) {
 /** 滚动接近底部时自动续拉，行为对齐 legado 的滚动加载。 */
 function handleResultsScroll() {
   const el = resultsContainerRef.value
-  if (!el || isSearching.value) return
+  if (!el || isSearching.value || searchPaused.value) return
   const { scrollTop, scrollHeight, clientHeight } = el
   if (scrollTop + clientHeight >= scrollHeight - 160) loadMore()
 }
@@ -290,6 +327,63 @@ function closeEventSource() {
     eventSource.close()
     eventSource = null
   }
+}
+
+/**
+ * 用户点「停止搜索」。
+ *
+ * 除了关流之外还必须做两件事:
+ * 1. `searchGeneration += 1` — 关流前已发出的消息可能还在队列里, 不能让
+ *    它们回来改写 `isSearching` 或把缓存重新标成「未停止」。
+ * 2. 把 `paused` 写进会话缓存 — 否则这只是「没搜完」, 用户进阅读页再返回
+ *    会被自动续搜, 停止形同虚设。
+ */
+function stopSearch() {
+  if (!isSearching.value) return
+  searchGeneration += 1
+  closeEventSource()
+  shelfStore.isSearching = false
+  searchPaused.value = true
+  const key = shelfStore.searchKey
+  const sessionKey = key ? currentSearchSessionKey(key) : ''
+  if (sessionKey) {
+    searchSessionCache.set(
+      sessionKey,
+      key,
+      shelfStore.searchResults.slice(),
+      false,
+      searchLastIndex,
+      searchPage.value,
+      hasMorePages.value,
+      hasMoreSources.value,
+      true,
+    )
+  }
+  resultsFromCache.value = false
+}
+
+/** 从停止处继续搜索剩余书源。 */
+function continueSearch() {
+  if (isSearching.value) return
+  const key = shelfStore.searchKey
+  if (!key) return
+  searchPaused.value = false
+  resultsFromCache.value = false
+  // 先亮起“搜索中”，请求往返期间按钮不会停在无反馈状态。
+  shelfStore.isSearching = true
+  // 与 `loadMore()` 不同: 停止发生在批次之间时, 后端还没送来新的
+  // `hasMore`, 两个标记都可能是 false。用户既然明确点了继续, 就从断点
+  // 无条件续扫; 若断点已经到头, 后端会返回空批次并正常结束。
+  if (searchLastIndex >= -1) {
+    // 同上：断点原样交给后端，由后端从下一个书源开始。
+    continueSearchFrom(searchLastIndex)
+    return
+  }
+  if (!hasMorePages.value) return
+  searchPage.value += 1
+  searchLastIndex = -1
+  pageHadResults = false
+  continueSearchFrom(-1)
 }
 
 /** 用户主动重搜当前条件（丢掉这份缓存）。 */
@@ -315,6 +409,7 @@ function refreshSearch() {
  * 没有回收点了（后端 `public/cover` 磁盘缓存会一直留着）。
  */
 function backToShelf() {
+  if (isSearching.value) stopSearch()
   resultsFromCache.value = false
   releaseSearchCovers()
   emit('back')
@@ -366,6 +461,7 @@ function doSearch(key: string, force = false) {
   searchPage.value = 1
   hasMorePages.value = false
   hasMoreSources.value = false
+  searchPaused.value = false
   pageHadResults = false
 
   if (searchScope.value === 'group' && !selectedGroup.value) {
@@ -392,6 +488,7 @@ function doSearch(key: string, force = false) {
       // 结果页会整屏重新下载图片。
       shelfStore.searchResults = cached.results.slice()
       resultsFromCache.value = true
+      searchPaused.value = Boolean(cached.paused)
       // 断点要在续搜前恢复：`streamSearch` 里每次落库都读它。
       searchLastIndex = cached.lastIndex
       // 旧缓存条目没有这些字段（热更新/老进程内条目），不能直接参与
@@ -402,12 +499,16 @@ function doSearch(key: string, force = false) {
       hasMoreSources.value = Boolean(cached.moreSources)
       // 续搜只覆盖剩余书源: 之前批次已拿到的结果无法从缓存字段区分,
       // 按「有」处理, 避免剩余批次恰好为空时误判整页无结果。
-      const resumedMidPage = !cached.complete && cached.lastIndex >= 0 && hasMoreSources.value
+      const resumedMidPage = !cached.complete && !cached.paused && cached.lastIndex >= 0 && hasMoreSources.value
       pageHadResults = resumedMidPage || hasMorePages.value
       // 未完成 + 已过保质期：断点续搜没有意义了（那个 key 是对旧书源列表算的，
       // 隔太久书源可能已经增删过），直接按新搜索重跑，别拿过期结果垫底。
-      const expiredAndIncomplete = !cached.complete && searchSessionCache.isStale(cached)
-      if (cached.complete) {
+      // 用户主动停止的除外 —— 停止是对这轮搜索的明确决定，过期只影响「自动
+      // 续搜」，不该擅自替用户重开一轮。
+      const expiredAndIncomplete = !cached.complete
+        && !cached.paused
+        && searchSessionCache.isStale(cached)
+      if (cached.complete || cached.paused) {
         shelfStore.isSearching = false
       } else if (expiredAndIncomplete) {
         searchSessionCache.delete(sessionKey)
@@ -491,6 +592,7 @@ function streamSearch(key: string, sessionKey: string, startIndex: number, pageN
     page = searchPage.value,
     morePages = hasMorePages.value,
     moreSources = hasMoreSources.value,
+    paused = searchPaused.value,
   ) => {
     if (!sessionKey || generation !== searchGeneration) return
     if (shelfStore.searchKey !== key) return
@@ -503,6 +605,7 @@ function streamSearch(key: string, sessionKey: string, startIndex: number, pageN
       page,
       morePages,
       moreSources,
+      paused,
     )
   }
 
@@ -679,12 +782,14 @@ onUnmounted(() => {
         key,
         shelfStore.searchResults.slice(),
         !shelfStore.isSearching
+          && !searchPaused.value
           && searchLastIndex >= 0
           && !hasMoreSources.value,
         searchLastIndex,
         searchPage.value,
         hasMorePages.value,
         hasMoreSources.value,
+        searchPaused.value,
       )
     }
   }
@@ -788,6 +893,14 @@ function handleBookContextMenu({ book, event }: { book: Book | SearchBook; event
   color: var(--color-primary);
 }
 
+.paused-indicator {
+  display: inline-flex;
+  align-items: center;
+  font-size: var(--text-sm);
+  font-weight: 400;
+  color: var(--color-text-tertiary);
+}
+
 .dot-pulse {
   display: inline-block;
   width: 8px;
@@ -819,6 +932,49 @@ function handleBookContextMenu({ book, event }: { book: Book | SearchBook; event
   color: var(--color-text-secondary);
   border: 1px solid var(--color-border);
   transition: all var(--duration-fast);
+}
+
+.search-header-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 0 0 auto;
+}
+
+/* 停止/继续都属于过程控制, 与「返回书架」同级: 统一描边按钮, 不用高饱和
+   实色块。搜索中页面上最该被看见的是结果本身, 按钮只需可辨认、可点击。 */
+.stop-btn,
+.continue-btn {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--color-text-secondary);
+  background: transparent;
+  border: 1px solid var(--color-border);
+  transition: all var(--duration-fast);
+}
+
+.stop-btn {
+  color: var(--color-text-tertiary);
+}
+
+.stop-btn:hover {
+  color: var(--color-text);
+  background: var(--color-bg-hover);
+}
+
+.continue-btn {
+  color: var(--color-primary-soft-text);
+  background: var(--color-primary-soft-bg);
+  border: 1px solid var(--color-primary-border);
+}
+
+.continue-btn:hover {
+  background: var(--color-primary-soft-bg-hover);
 }
 
 .back-btn:hover {
@@ -918,6 +1074,16 @@ function handleBookContextMenu({ book, event }: { book: Book | SearchBook; event
   }
 
   .back-btn {
+    justify-content: center;
+  }
+
+  .search-header-actions {
+    width: 100%;
+  }
+
+  .search-header-actions .stop-btn,
+  .search-header-actions .continue-btn {
+    flex: 1;
     justify-content: center;
   }
 

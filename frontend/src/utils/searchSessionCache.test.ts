@@ -79,6 +79,23 @@ describe('searchSessionCache', () => {
     expect(cache.get(key)!.lastIndex).toBe(6)
   })
 
+  it('records a user stop separately from an interrupted search', () => {
+    // 两者都是 complete=false，但用户主动停止后回来不能被自动续搜。
+    const cache = createSearchSessionCache()
+    const key = searchSessionKey({ keyword: '遮天' })
+    cache.set(key, '遮天', [book('遮天')], false, 6, 1, true, true, true)
+    const entry = cache.get(key)!
+    expect(entry.complete).toBe(false)
+    expect(entry.paused).toBe(true)
+  })
+
+  it('defaults paused to false for interrupted searches', () => {
+    const cache = createSearchSessionCache()
+    const key = searchSessionKey({ keyword: '遮天' })
+    cache.set(key, '遮天', [book('遮天')], false, 6)
+    expect(cache.get(key)!.paused).toBe(false)
+  })
+
   it('defaults lastIndex to -1 when not given', () => {
     const cache = createSearchSessionCache()
     const key = searchSessionKey({ keyword: '遮天' })

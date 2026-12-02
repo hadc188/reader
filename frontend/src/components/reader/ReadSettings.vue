@@ -142,7 +142,13 @@
           <div v-if="!appStore.isWebMode && config.readerBackgroundImage" class="setting-row">
             <label>图片透明度</label>
             <div class="range-field">
-              <div class="range-track" :style="{ '--fill': readerImageOpacityPercent + '%' }">
+              <div
+                class="range-track"
+                :style="{ '--fill': readerImageOpacityPercent + '%' }"
+                :title="readerImageOpacityLocked
+                  ? '背景不透明度低于 100% 时，整页已与桌面混合，图片透明度不再单独生效'
+                  : ''"
+              >
                 <input
                   class="settings-slider"
                   type="range"
@@ -150,6 +156,7 @@
                   max="1"
                   :step="READER_BACKGROUND_OPACITY_STEP"
                   :value="config.readerImageOpacity"
+                  :disabled="readerImageOpacityLocked"
                   @input="store.updateConfig('readerImageOpacity', Number(($event.target as HTMLInputElement).value))"
                 >
               </div>
@@ -160,6 +167,7 @@
                   max="100"
                   step="1"
                   :value="readerOpacityToPercent(config.readerImageOpacity)"
+                  :disabled="readerImageOpacityLocked"
                   @change="applyReaderOpacityPercent(($event.target as HTMLInputElement).value, $event.target as HTMLInputElement)"
                 >
                 <span>%</span>
@@ -1587,6 +1595,8 @@ const pageWidthPercent = computed(() => rangePercent(config.value.pageWidth, REA
 const pageVerticalPercent = computed(() => rangePercent(config.value.pageVerticalPadding, 0, READER_PAGE_VERTICAL_PADDING_MAX))
 const animateDurationPercent = computed(() => rangePercent(config.value.animateDuration, 0, 1000))
 const readerImageOpacityPercent = computed(() => readerOpacityToPercent(config.value.readerImageOpacity))
+/** 背景不透明度低于 100% 时整页已与桌面混合，图片透明度不再单独生效，禁用调节。 */
+const readerImageOpacityLocked = computed(() => config.value.readerWindowOpacity < 1)
 const readerTextOpacityPercent = computed(() => readerOpacityToPercent(config.value.readerTextOpacity))
 /** 面板不透明度的有效下限（百分比整数），滑块的 min 就是它。 */
 const panelOpacityFloorPercent = computed(() => Math.round(READER_PANEL_OPACITY_MIN * 100))

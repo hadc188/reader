@@ -11,6 +11,11 @@
     }"
     :style="titlebarStyle"
   >
+    <div
+      v-if="isReader && !needsSolidChrome"
+      class="titlebar-backdrop"
+      aria-hidden="true"
+    ></div>
     <div class="titlebar-drag" data-tauri-drag-region @dblclick="toggleMaximize">
       <span class="titlebar-title" data-tauri-drag-region>阅读</span>
     </div>
@@ -51,7 +56,6 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useReaderStore } from '../stores/reader'
 import { useAppStore } from '../stores/app'
 import { isTauriRuntime } from '../api/transport'
-import { readerWindowBackground as composeReaderWindowBackground } from '../utils/readerBackground'
 
 const { surface = null } = defineProps<{
   surface?: 'settings' | 'reader-panel' | null
@@ -74,11 +78,13 @@ const hasCustomBackground = computed(() => {
   }
   return Boolean(readerStore.config.backgroundImage)
 })
-/** 标题栏是否需要实色: 呼出工具栏/弹层时, 顶部多条栏叠在一起, 必须统一底色
- *  才清晰; 纯阅读时则透明, 让背景图与正文连成一片。 */
-const needsSolidChrome = computed(() => (
-  surface !== null || readerStore.readerControlsVisible
-))
+/** 标题栏是否需要实色。
+ *
+ *  只有「弹层真正覆盖到顶部」时才需要实色；阅读页呼出上下工具栏时，工具栏本身
+ *  有底色，标题栏继续透出背景图才能和正文连成一片。早先 readerControlsVisible
+ *  也判成实色，导致阅读页一呼出控件标题栏就变成一条实色带。
+ */
+const needsSolidChrome = computed(() => surface !== null)
 const titlebarStyle = computed(() => {
   const surfaceBackground = surface === 'reader-panel'
     ? readerStore.readerTheme.popup
@@ -87,10 +93,6 @@ const titlebarStyle = computed(() => {
   if (isReader.value) {
     const readerBackground = readerStore.readerTheme
     const readerFontColor = readerBackground.fontColor
-    const readerWindowBackground = composeReaderWindowBackground(
-      readerBackground.body,
-      readerStore.config.readerWindowOpacity,
-    )
     return {
       '--titlebar-surface-background': surfaceBackground,
       // 阅读中(工具栏收起): 透明 —— 有背景图时透出图, 无图时透出主题底色。
@@ -98,11 +100,11 @@ const titlebarStyle = computed(() => {
       // 一律用 readerTheme 而非 currentTheme: 后者是主题预设, 不含用户在
       // 「阅读配色」里设的自定义色 —— 用了它, 设了自定义阅读背景色之后标题栏
       // 与工具栏/toolbar 仍停在预设色上, 和正文底色对不上。
+      // 阅读页统一走"主题底色 + 背景图"的合成层：与正文底板同一套参数，
+      // 图片透明度 / 背景不透明度在标题栏也生效，不会出现"标题栏实色、正文透明"。
       background: needsSolidChrome.value
         ? readerBackground.popup
-        : hasCustomBackground.value
-        ? 'transparent'
-        : readerWindowBackground,
+        : 'transparent',
       color: readerFontColor,
     }
   }
@@ -176,6 +178,24 @@ onBeforeUnmount(() => cleanup())
 
 .titlebar.reader-titlebar {
   border-bottom-color: transparent;
+}
+
+/* 标题栏背景图：与正文区使用同一张图、同一个图片透明度。
+ * 单独一层，只让图片按 alpha 混合进底色，不改变整条标题栏与桌面的透光。 */
+.titlebar-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: cover;
+  pointer-events: none;
+}
+
+.titlebar-drag,
+.titlebar-controls {
+  position: relative;
+  z-index: 1;
 }
 
 /* 阅读页标题栏: 与工具栏同为实色时不能有描边/毛玻璃/文字阴影, 否则接缝可见。 */

@@ -11,7 +11,27 @@ export const READER_PAGE_ANIMATION_MAX_MS = 1000
 /** 无有效行高时的翻页步长回退比例（略小于整屏，避免漏读最后一行）。 */
 const PAGE_STEP_FALLBACK_RATIO = 0.9
 
+/** 行盒坐标比较容差。浏览器会按 DPR 量化 getClientRects 的返回值。 */
+const LINE_BOX_EPSILON = 0.75
+
 const animationFrames = new WeakMap<HTMLElement, number>()
+/** 正在执行的翻页补间承诺的最终位置；用于快速连按时接着上一页继续翻。 */
+const animationTargets = new WeakMap<HTMLElement, number>()
+
+export interface ReaderLineBox {
+  top: number
+  bottom: number
+}
+
+export type ReaderPageDirection = 'forward' | 'backward'
+
+interface ReaderLineBoxCache {
+  signature: string
+  boxes: ReaderLineBox[]
+  pageStarts: number[]
+}
+
+const lineBoxCaches = new WeakMap<HTMLElement, ReaderLineBoxCache>()
 
 /** 把设置里的动画时长归一化为可用的毫秒数；<= 0 表示关闭动画。 */
 export function normalizePageAnimationDuration(duration: number): number {
@@ -37,9 +57,385 @@ export function getReaderPageStep(viewportHeight: number, lineHeightPx: number):
   return Math.max(1, Math.floor(step))
 }
 
+/** 合并同一行的多个 Range 片段，并按文档顺序返回真实行盒。 */
+export function dedupeReaderLineBoxes(boxes: readonly ReaderLineBox[]): ReaderLineBox[] {
+  const sorted = boxes
+    .filter((box) => Number.isFinite(box.top) && Number.isFinite(box.bottom) && box.bottom > box.top)
+    .map((box) => ({ top: box.top, bottom: box.bottom }))
+    .sort((a, b) => a.top - b.top || a.bottom - b.bottom)
+
+  const merged: ReaderLineBox[] = []
+  for (const box of sorted) {
+    const last = merged[merged.length - 1]
+    // 同一行的内联元素会各自返回一个片段；它们的 top 几乎相同，取并集即可。
+    if (last && Math.abs(last.top - box.top) <= LINE_BOX_EPSILON) {
+      last.top = Math.min(last.top, box.top)
+      last.bottom = Math.max(last.bottom, box.bottom)
+      continue
+    }
+    merged.push(box)
+  }
+  return merged
+}
+
+/** 把真实行盒切成互不跳页的页起点序列。 */
+export function buildReaderPageStarts(
+  boxes: readonly ReaderLineBox[],
+  viewportHeight: number,
+  maxScrollTop: number,
+): number[] {
+  if (!Number.isFinite(viewportHeight) || viewportHeight <= 0 || !Number.isFinite(maxScrollTop) || maxScrollTop <= 0) {
+    return [0]
+  }
+
+  const starts = [0]
+  let currentTop = 0
+  let cursor = 0
+  while (currentTop < maxScrollTop - 1) {
+    const viewportBottom = currentTop + viewportHeight
+    // 注意：cursor 必须重新从 0 开始找，因为下一页顶部会回退到被切断行的行首，
+    // 该行的 bottom 仍大于上一页的 viewportBottom。
+    cursor = 0
+    while (cursor < boxes.length && boxes[cursor].bottom <= viewportBottom + LINE_BOX_EPSILON) {
+      cursor += 1
+    }
+    while (cursor < boxes.length && boxes[cursor].top <= currentTop + LINE_BOX_EPSILON) {
+      cursor += 1
+    }
+    if (cursor >= boxes.length) break
+
+    // 超高的行盒无法一页容纳，至少前进一屏，避免目标位置原地踏步。
+    const nextTop = Math.max(
+      currentTop + 1,
+      Math.min(maxScrollTop, boxes[cursor].top > currentTop + 1 ? boxes[cursor].top : currentTop + viewportHeight),
+    )
+    if (nextTop <= currentTop + 1) break
+    starts.push(nextTop)
+    currentTop = nextTop
+  }
+
+  const last = starts[starts.length - 1]
+  if (last < maxScrollTop - 1) starts.push(maxScrollTop)
+  return starts
+}
+
+function readerLineBoxSignature(container: HTMLElement): string {
+  const chapters = container.querySelectorAll<HTMLElement>('.chapter-text')
+  const firstChapter = chapters[0]
+  const lastChapter = chapters[chapters.length - 1]
+  const titleLength = container.querySelector('.chapter-title')?.textContent?.length ?? 0
+  const style = typeof window === 'undefined'
+    ? null
+    : window.getComputedStyle(firstChapter ?? container)
+  return [
+    container.scrollWidth,
+    container.scrollHeight,
+    container.clientWidth,
+    container.clientHeight,
+    chapters.length,
+    firstChapter?.dataset.chapterIndex ?? '',
+    lastChapter?.dataset.chapterIndex ?? '',
+    titleLength,
+    typeof window === 'undefined' ? '' : window.devicePixelRatio,
+    typeof document === 'undefined' ? '' : (document.fonts?.status ?? ''),
+    // 字体族/字号/行高/字距变了会改变换行位置，但 scrollHeight 可能恰好不变。
+    style?.fontFamily ?? '',
+    style?.fontSize ?? '',
+    style?.lineHeight ?? '',
+    style?.letterSpacing ?? '',
+  ].join('|')
+}
+
+function readReaderLineBoxes(container: HTMLElement): ReaderLineBox[] {
+  if (typeof document === 'undefined') return []
+
+  const containerRect = container.getBoundingClientRect()
+  const originTop = containerRect.top + container.clientTop
+  const scrollTop = container.scrollTop
+  const boxes: ReaderLineBox[] = []
+  const range = document.createRange()
+
+  const appendRect = (rect: DOMRect) => {
+    if (!Number.isFinite(rect.top) || !Number.isFinite(rect.bottom)) return
+    if (rect.width <= 0 || rect.height <= 0) return
+    // 统一转换为**内容坐标**：rect 是视口坐标，减容器顶部后还需要加回
+    // 已经滚掉的距离，才能得到与 scrollTop 无关的绝对位置。
+    const top = rect.top - originTop + scrollTop
+    const bottom = rect.bottom - originTop + scrollTop
+    if (bottom > top) boxes.push({ top, bottom })
+  }
+
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT)
+  let node = walker.nextNode()
+  while (node) {
+    const text = node.nodeValue
+    const parent = node.parentElement
+    if (!text?.trim() || !parent || parent.closest('script, style, noscript, [hidden], [aria-hidden="true"]')) {
+      node = walker.nextNode()
+      continue
+    }
+
+    range.selectNodeContents(node)
+    for (const rect of Array.from(range.getClientRects())) {
+      appendRect(rect)
+    }
+    node = walker.nextNode()
+  }
+
+  return dedupeReaderLineBoxes(boxes)
+}
+
+function getReaderPageGeometry(container: HTMLElement): ReaderLineBoxCache {
+  const signature = readerLineBoxSignature(container)
+  const cached = lineBoxCaches.get(container)
+  if (cached?.signature === signature) return cached
+
+  const boxes = readReaderLineBoxes(container)
+  const geometry = {
+    signature,
+    boxes,
+    pageStarts: buildReaderPageStarts(boxes, container.clientHeight, maxScrollTop(container)),
+  }
+  lineBoxCaches.set(container, geometry)
+  return geometry
+}
+
+function getReaderPageStarts(container: HTMLElement): number[] {
+  return getReaderPageGeometry(container).pageStarts
+}
+
+/** 章节/字号/图片等改变真实排版后主动丢弃缓存。 */
+export function invalidateReaderPageLayoutCache(container: HTMLElement | null | undefined) {
+  if (container) lineBoxCaches.delete(container)
+}
+
+/** 在页起点序列上找下一页或上一页；没有下一个页起点时返回 null。 */
+export function findReaderPageTarget(
+  pageStarts: readonly number[],
+  scrollTop: number,
+  direction: ReaderPageDirection,
+): number | null {
+  if (!Number.isFinite(scrollTop)) return null
+
+  if (direction === 'backward') {
+    let previous: number | null = null
+    for (const start of pageStarts) {
+      if (start >= scrollTop - LINE_BOX_EPSILON) break
+      previous = start
+    }
+    return previous
+  }
+
+  for (const start of pageStarts) {
+    if (start > scrollTop + LINE_BOX_EPSILON) return start
+  }
+  return null
+}
+
+/** 当前视口底部被切断的那一行需要隐藏的高度。0 表示没有半行。 */
+export function findReaderPageBottomClip(
+  boxes: readonly ReaderLineBox[],
+  scrollTop: number,
+  viewportHeight: number,
+): number {
+  if (!Number.isFinite(scrollTop) || !Number.isFinite(viewportHeight) || viewportHeight <= 0) {
+    return 0
+  }
+  const viewportBottom = scrollTop + viewportHeight
+  for (const box of boxes) {
+    if (box.bottom <= viewportBottom + LINE_BOX_EPSILON) continue
+    // 这一行从页底之下才开始：完全不可见，往后都不会再有可见行。
+    if (box.top >= viewportBottom) break
+    // 行首紧贴底边（只露出顶边几个像素）或落在行中间：都按"露出高度"遮掉，
+    // 否则页底会闪出下一行的第一道笔画。
+    if (box.top >= scrollTop) {
+      return Math.max(0, Math.min(viewportHeight, viewportBottom - box.top))
+    }
+    // 行首已滚出视口顶部：说明这是一个比视口还高的块（图片等），没有
+    // "页底半行"的概念，不能整屏遮掉，否则会把正文全部盖住。
+    if (box.top < scrollTop - LINE_BOX_EPSILON) return 0
+    return Math.max(0, Math.min(viewportHeight, viewportBottom - box.top))
+  }
+  return 0
+}
+
+/** 以指定位置为基准取下一页或上一页的起点；该方向没有更多真实页时返回 null。 */
+export function findReaderPageTargetFrom(
+  container: HTMLElement,
+  fromScrollTop: number,
+  direction: ReaderPageDirection,
+): number | null {
+  const target = findReaderPageTarget(
+    getReaderPageStarts(container),
+    fromScrollTop,
+    direction,
+  )
+  if (target === null) return null
+  return Math.max(0, Math.min(maxScrollTop(container), target))
+}
+
+/** 连续阅读的翻页目标：让视口**底部**精确落在某一行行底。
+ *
+ *  连续阅读是多章拼成的长流，没有固定页高。让页底对齐行底有两个好处：
+ *  1. 落位后页底不会压在半行上，不需要任何遮罩（遮罩在背景图上会形成黑带）；
+ *  2. 每次仍前进接近一屏：在「最多一屏」的候选里取最远的那个。
+ *
+ *  目标 = 某行 `bottom - viewportHeight`。候选必须落在「当前屏之前一屏」内，
+ *  既不能原地不动（只前进一行），也不能跳过整屏内容。
+ */
+export function findContinuousPageTarget(
+  container: HTMLElement,
+  direction: ReaderPageDirection,
+  fromScrollTop: number = container.scrollTop,
+): number | null {
+  if (!Number.isFinite(fromScrollTop)) return null
+  const maxScrollTopValue = maxScrollTop(container)
+  // 向上翻优先回到上一次向下翻真正出发的页顶。章节间隙/段落间距会让行盒
+  // 之间出现大段空白，光靠反推可能差一行；历史记录是精确的。
+  if (direction === 'backward') {
+    const remembered = takeContinuousPageStart(container, fromScrollTop)
+    if (remembered !== null) {
+      return Math.max(0, Math.min(maxScrollTopValue, remembered))
+    }
+  }
+  // 连续阅读会不断追加/裁剪章节，缓存的 pageStarts 与当前视口位置无关；
+  // 这里必须直接读当前真实行盒，而不是复用按"全章页起点"构建的缓存。
+  // fromScrollTop 由调用方传入"上一次命令落到的页起点"：补间还在途中时
+  // container.scrollTop 是动画中间值，直接用它会把连按的翻页键吞掉。
+  const boxes = readReaderLineBoxes(container)
+  const target = pickContinuousPageTarget(
+    boxes,
+    fromScrollTop,
+    container.clientHeight,
+    maxScrollTopValue,
+    direction,
+  )
+  if (direction === 'forward' && target !== null && target > fromScrollTop + LINE_BOX_EPSILON) {
+    rememberContinuousPageStart(container, fromScrollTop)
+  }
+  return target
+}
+
+/** 纯函数版：从真实行盒里挑出连续阅读的翻页目标（便于单测）。 */
+export function pickContinuousPageTarget(
+  boxes: readonly ReaderLineBox[],
+  scrollTop: number,
+  viewportHeight: number,
+  maxScrollTopValue: number,
+  direction: ReaderPageDirection,
+): number | null {
+  if (!boxes.length || !Number.isFinite(scrollTop) || !Number.isFinite(viewportHeight) || viewportHeight <= 0) {
+    return null
+  }
+  const clamp = (value: number) => Math.max(0, Math.min(maxScrollTopValue, value))
+
+  if (direction === 'forward') {
+    // 页顶必须落在行首；页底那行只显示一部分时，把它的整行留给下一页。
+    // 取「第一个 bottom 超过页底的行」，而不是「一屏内最后一个行首」：后者
+    // 在页底正好落在行间空隙时，会把最后一条**完整可见**的行也搬到下一页，
+    // 读者翻过去先看到重复的一行；前者只搬真正没显示完的行。
+    const pageBottom = scrollTop + viewportHeight
+    for (const box of boxes) {
+      if (box.top <= scrollTop + LINE_BOX_EPSILON) continue
+      if (box.bottom <= pageBottom + LINE_BOX_EPSILON) continue
+      return clamp(box.top)
+    }
+    return null
+  }
+
+  // 向上：这是没有页起点历史时的兜底反推。
+  // forward 的下一页页顶 T 是「上一页起点 L 之后第一个 bottom 超过页底的行」，
+  // 所以反向的 L 必须满足 L + 一屏 ≥ T 之前那一行的 bottom。取第一个
+  // ≥ (上一行 bottom - 一屏) 的行首；不能取「最后一个 ≤ 理想位置」的行首，
+  // 后者会多退一行，页底那行又被裁掉，表现为往返一次丢一行。
+  if (scrollTop <= 0) return 0
+  let previous: ReaderLineBox | null = null
+  for (const box of boxes) {
+    if (box.top >= scrollTop - LINE_BOX_EPSILON) break
+    previous = box
+  }
+  if (!previous) return 0
+  const ideal = previous.bottom - viewportHeight - LINE_BOX_EPSILON
+  // 上一页会落在正文最顶部（例如第一页从 0 开始）：直接回 0，
+  // 不要退到第一行行首，否则第一页顶部的留白会被吃掉。
+  if (ideal <= 0) return 0
+  let fallback: number | null = null
+  for (const box of boxes) {
+    if (box.top >= scrollTop - LINE_BOX_EPSILON) break
+    fallback = box.top
+    if (box.top >= ideal) return clamp(box.top)
+  }
+  // 一屏范围内没有行首（超高图片等）：回落到最近的一个行首，避免原地不动。
+  if (fallback !== null) return clamp(fallback)
+  return 0
+}
+
+/** 连续阅读一次「向下翻」经过的页起点，向上翻时按后进先出精确回退。
+ *  只靠行盒反推 backward 会在章节间隙、段落间距等行盒稀疏的地方差一行；
+ *  历史记录的是每次命令真正出发的页顶，回退时直接取它，不再重新推算。 */
+const CONTINUOUS_PAGE_HISTORY_LIMIT = 200
+const continuousPageHistories = new WeakMap<HTMLElement, number[]>()
+
+/** 记下一次向下翻页的出发页顶。 */
+export function rememberContinuousPageStart(container: HTMLElement, scrollTop: number) {
+  if (!Number.isFinite(scrollTop) || scrollTop < 0) return
+  const history = continuousPageHistories.get(container) ?? []
+  const last = history[history.length - 1]
+  // 连按补间时出发页顶可能因取整差零点几像素，不重复压栈。
+  if (last !== undefined && Math.abs(last - scrollTop) <= LINE_BOX_EPSILON) return
+  history.push(scrollTop)
+  if (history.length > CONTINUOUS_PAGE_HISTORY_LIMIT) {
+    history.splice(0, history.length - CONTINUOUS_PAGE_HISTORY_LIMIT)
+  }
+  continuousPageHistories.set(container, history)
+}
+
+/** 取上一次向下翻页的出发页顶；没有可用历史时返回 null，交给行盒反推。 */
+export function takeContinuousPageStart(
+  container: HTMLElement,
+  currentScrollTop: number,
+): number | null {
+  if (!Number.isFinite(currentScrollTop)) return null
+  const history = continuousPageHistories.get(container)
+  if (!history?.length) return null
+  // 补间被取消、位置被手动滚走后，栈顶可能等于或高于当前位置；
+  // 这些记录已经无效，先丢掉再取真正的上一页。
+  while (history.length && history[history.length - 1] >= currentScrollTop - LINE_BOX_EPSILON) {
+    history.pop()
+  }
+  return history.pop() ?? null
+}
+
+/** 手动滚动/跳章/排版变化后，旧页起点不再可信。 */
+export function clearContinuousPageHistory(container: HTMLElement | null | undefined) {
+  if (container) continuousPageHistories.delete(container)
+}
+
+/** 当前补间尚未结束时的目标位置；没有进行中的翻页返回 null。 */
+export function getPageScrollAnimationTarget(container: HTMLElement): number | null {
+  return animationTargets.get(container) ?? null
+}
+
+/** 该容器上是否有正在进行的翻页补间。 */
+export function isPageScrollAnimating(container: HTMLElement | null | undefined): boolean {
+  return Boolean(container && animationFrames.has(container))
+}
+
+/** 当前可视页底为了保住整行需要裁掉的高度。 */
+export function getReaderPageBottomClip(container: HTMLElement): number {
+  return findReaderPageBottomClip(
+    // 必须实时测量：缓存的行盒是"某一时刻"的坐标，滚动后就对不上当前视口，
+    // 算出的半行高度会偏小，页底照样露出半行。
+    readReaderLineBoxes(container),
+    container.scrollTop,
+    container.clientHeight,
+  )
+}
+
 /** 取消该容器上尚未结束的翻页动画。 */
 export function cancelPageScrollAnimation(container: HTMLElement | undefined | null) {
   if (!container) return
+  animationTargets.delete(container)
   const frame = animationFrames.get(container)
   if (frame == null) return
   cancelAnimationFrame(frame)
@@ -60,21 +456,42 @@ export function animatePageScrollTo(
   container: HTMLElement,
   targetTop: number,
   duration: number,
+  onComplete?: () => void,
+  onFrame?: () => void,
+  chainFromCurrent = false,
 ) {
-  cancelPageScrollAnimation(container)
+  if (chainFromCurrent) {
+    // 连续翻页：从当前动画位置接着改道到更远的目标，位移连续，连按连翻。
+    // 必须停掉上一段补间的帧句柄，否则它下一帧仍会写回旧目标。
+    const frame = animationFrames.get(container)
+    if (frame != null) cancelAnimationFrame(frame)
+    animationFrames.delete(container)
+    animationTargets.delete(container)
+  } else {
+    cancelPageScrollAnimation(container)
+  }
 
   if (!Number.isFinite(targetTop)) return
   const target = Math.max(0, Math.min(maxScrollTop(container), targetTop))
   const start = container.scrollTop
   const delta = target - start
-  if (delta === 0) return
+  if (delta === 0) {
+    animationTargets.delete(container)
+    onFrame?.()
+    onComplete?.()
+    return
+  }
 
   const ms = normalizePageAnimationDuration(duration)
   if (ms <= 0) {
     container.scrollTop = target
+    animationTargets.delete(container)
+    onFrame?.()
+    onComplete?.()
     return
   }
 
+  animationTargets.set(container, target)
   const startTime = performance.now()
   // 记录本补间最后一次写入的值。每帧先比对实际位置：连续阅读插入/删除章节后
   // 会用 offsetTop 差值校正 scrollTop，位置恢复也会直接赋值。原生平滑滚动会被
@@ -85,16 +502,22 @@ export function animatePageScrollTo(
     // 不能当成外部改动。
     if (Math.abs(container.scrollTop - lastWritten) > 1.5) {
       animationFrames.delete(container)
+      animationTargets.delete(container)
       return
     }
     const progress = Math.min(1, (now - startTime) / ms)
     const next = start + delta * easeOutCubic(progress)
     container.scrollTop = next
     lastWritten = container.scrollTop
+    // 裁切值必须与滚动位置在同一帧更新。若等补间结束后的 Vue 渲染再算，
+    // 最后一帧已经露出新页页底，下一帧才裁掉，看起来就是"半行闪一下"。
+    onFrame?.()
     if (progress < 1) {
       animationFrames.set(container, requestAnimationFrame(step))
     } else {
       animationFrames.delete(container)
+      animationTargets.delete(container)
+      onComplete?.()
     }
   }
   animationFrames.set(container, requestAnimationFrame(step))

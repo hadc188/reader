@@ -73,6 +73,43 @@ export function readerWindowBackground(color: string, opacity: unknown): string 
   return `color-mix(in srgb, ${color} ${percent}%, transparent)`
 }
 
+/** 阅读页最终背景色：主题色与图片透明度先调和，再整体按背景不透明度透光。
+ *
+ *  含义：
+ *  - imageOpacity 只决定「图片与主题色」的混合比；
+ *  - windowOpacity 只决定「合成结果透出多少桌面」。
+ *
+ *  两者是先后关系而不是互相抵消：windowOpacity = 0 时无论 imageOpacity 多少，
+ *  结果都是全透明。返回 CSS `color-mix` 表达式，可直接用于 background。
+ */
+export function composeReaderBackdropColor(
+  color: string,
+  imageOpacity: unknown,
+  windowOpacity: unknown,
+): string {
+  const imagePercent = Math.round(Math.max(0, Math.min(1, Number(imageOpacity) || 0)) * 100)
+  const windowPercent = Math.round(normalizeReaderWindowOpacity(windowOpacity) * 100)
+  // 先把图片按比例混进主题色得到不透明底，再由背景不透明度决定这层底透多少。
+  return `color-mix(in srgb, color-mix(in srgb, ${color} ${imagePercent}%, transparent) ${windowPercent}%, transparent)`
+}
+
+/** 十六进制颜色 → `rgba(r, g, b, alpha)`。非法输入回退为透明黑。
+ *
+ *  用于需要「整层均匀半透明遮罩」的场景：`color-mix(..., transparent)` 作为
+ *  渐变端点时浏览器可能按透明黑处理，把浅色主题压暗，必须显式给 rgba。 */
+export function hexColorToRgba(color: string, alpha: number): string {
+  const hex = color.trim().replace('#', '')
+  const full = hex.length === 3
+    ? hex.split('').map((ch) => ch + ch).join('')
+    : hex
+  if (!/^[0-9a-f]{6}$/i.test(full)) return 'rgba(0, 0, 0, 0)'
+  const r = Number.parseInt(full.slice(0, 2), 16)
+  const g = Number.parseInt(full.slice(2, 4), 16)
+  const b = Number.parseInt(full.slice(4, 6), 16)
+  const a = Math.max(0, Math.min(1, alpha))
+  return `rgba(${r}, ${g}, ${b}, ${a})`
+}
+
 /** 存储值(0~1) → 界面上的百分比整数。 */
 export function readerOpacityToPercent(opacity: unknown): number {
   return Math.round(normalizeReaderBackgroundOpacity(opacity) * 100)

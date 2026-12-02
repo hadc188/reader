@@ -500,6 +500,24 @@ export function useHorizontalPaging(
   function buildHorizontalBlocks() {
     const root = document.createElement('div')
     root.innerHTML = formattedContent.value
+    // 分页输出和测量容器都不在 ReaderView 的 data-v 作用域里(measurer 直接挂
+    // 在 body 下), 样式表里 `:deep(.chapter-text p)` 这类规则在测量端不生效。
+    // 为了让测量与渲染用同一份几何, 段距必须写成内联 margin —— 本地 EPUB 的原
+    // 书 p 规则也会被内联值压过; 书源 p 原本就是这个值, 不受影响。
+    const paragraphSpacing = `${config.value.paragraphSpacing}em`
+    root.querySelectorAll<HTMLParagraphElement>('p').forEach((paragraph) => {
+      paragraph.style.marginTop = '0'
+      paragraph.style.marginBottom = paragraphSpacing
+    })
+    // 行高同样必须内联: 原书常把 line-height 写在 .epub-chapter-content / 段落
+    // 的类上, 样式表里的 `inherit !important` 在测量容器(不在 scoped 作用域)
+    // 里可能不生效。这里给正文块统一写用户行高, 测量和实际页才一致。
+    const readerLineHeight = String(config.value.lineHeight)
+    root.querySelectorAll<HTMLElement>(
+      '.reader-prose-line-height, .epub-chapter-content',
+    ).forEach((block) => {
+      block.style.setProperty('line-height', readerLineHeight, 'important')
+    })
     const blocks: string[] = []
     let inline: Node[] = []
     const blockTags = new Set(['DIV', 'SECTION', 'ARTICLE', 'BLOCKQUOTE', 'UL', 'OL', 'TABLE', 'PRE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6'])

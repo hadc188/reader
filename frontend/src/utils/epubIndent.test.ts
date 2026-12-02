@@ -7,17 +7,19 @@ import SOURCE from '../views/ReaderView.vue?raw'
  * 曾经的缺陷: 阅读器兜底 `.chapter-text p { text-indent: 0 }` 特异性(0,2,1)压过
  * 原书 `.epub-chapter-content p { text-indent: 2em }`(0,1,1), 原书缩进被静默清零。
  *
- * 本方案分两条路, 都刻意**不碰分页引擎**:
- *   1. 上下滑动: 用 `:where()` 把兜底特异性归零, 原书排版自然生效 —— 这样
- *      `p.foot`/`.sign` 等刻意 text-indent:0 的例外段也能保持原意。
- *   2. 左右翻页: 分页会把容器展开, 原书选择器全部失效, 只能靠段落上的
- *      `reader-indent` 类, 由分页器既有的 normalizeParagraphHtml 转成内联样式。
- *
- * 之前改过分页的测量与容器包装, 引发了正文被裁; 这次明确约束: 缩进逻辑不得
- * 触及分页的测量代码。
+ * 现在的方案:
+ *   1. 兜底仍用 `:where()` 把特异性归零, 没被阅读器强制缩进的段落(脚注、题记等)
+ *      继续尊重原书排版。
+ *   2. 用户打开「首行缩进」时, 阅读器不再只依赖原书 CSS —— 很多 EPUB 只有 margin
+ *      没有 text-indent, 只靠原书会让开关看起来失效。改为给 p 和 div/section 等
+ *      叶级正文段落加 `reader-indent` 并写内联 2em, 与手机端
+ *      EpubDirectDocumentBuilder 的强制缩进一致; 内联值同时保证左右分页的测量端
+ *      与实际页使用同一份几何。
+ *   3. 关闭时容器打 `reader-no-indent`, 用 `!important` 把 p 和块级段落的缩进
+ *      一起清零。
  */
 describe('本地 EPUB 首行缩进', () => {
-  it('lets the book stylesheet win in scroll mode by zeroing the fallback specificity', () => {
+  it('keeps a zero-specificity fallback for paragraphs the reader does not force', () => {
     // :where() 把整条选择器(含 scoped 属性)的特异性压到 0
     expect(SOURCE).toMatch(/:deep\(:where\(\.chapter-text p\)\)\s*\{\s*text-indent:\s*0/)
   })
@@ -30,19 +32,27 @@ describe('本地 EPUB 首行缩进', () => {
     expect(stripped).not.toMatch(/\.chapter-text p\s*\{[^}]*text-indent:\s*0[^!]/)
   })
 
-  it('drives paged mode through the existing reader-indent class', () => {
-    // 分页下容器会被展开, 必须靠类把缩进带过去
+  it('forces reader indent on EPUB prose in every layout mode', () => {
+    // 很多 EPUB 的正文只有 margin、没有 text-indent; 只依赖原书 CSS 会让开关失效。
     expect(SOURCE).toMatch(/READER_INDENT_CLASS = 'reader-indent'/)
-    expect(SOURCE).toMatch(/paragraph\.classList\.add\(READER_INDENT_CLASS\)/)
-    // 仅在分页模式才加类: 非分页交给原书 CSS, 否则会把例外段也缩进
-    expect(SOURCE).toMatch(/config\.value\.firstLineIndent && isHorizontalPageMode\.value/)
+    expect(SOURCE).toMatch(
+      /container\.querySelectorAll<HTMLElement>\('p, div, section, article, blockquote, center'\)/,
+    )
+    expect(SOURCE).toMatch(/element\.classList\.toggle\(READER_INDENT_CLASS, enabled\)/)
+    expect(SOURCE).toMatch(/element\.style\.setProperty\('text-indent', '2em', 'important'\)/)
+    expect(SOURCE).toMatch(/element\.style\.setProperty\('text-indent', '0', 'important'\)/)
+    // 不再限定 isHorizontalPageMode: 上下滑动/连续阅读也要生效。
+    expect(SOURCE).not.toMatch(/config\.value\.firstLineIndent && isHorizontalPageMode\.value/)
   })
 
   it('forces everything flat when the user turns the switch off', () => {
+    // p 和 div/section 等块级段落都要清零, 否则出版社把缩进写在 div 上的 EPUB
+    // 关掉开关后仍然会缩进。
+    expect(SOURCE).toMatch(/\.epub-chapter-content\.reader-no-indent p\),/)
     expect(SOURCE).toMatch(
-      /\.epub-chapter-content\.reader-no-indent p\)\s*\{\s*text-indent:\s*0\s*!important/,
+      /\.reader-no-indent :is\(div, section, article, blockquote, center\)\)\s*\{\s*text-indent:\s*0\s*!important/,
     )
-    expect(SOURCE).toMatch(/classList\.toggle\(EPUB_NO_INDENT_CLASS, !config\.value\.firstLineIndent\)/)
+    expect(SOURCE).toMatch(/classList\.toggle\(EPUB_NO_INDENT_CLASS, !enabled\)/)
   })
 
   it('does not touch the paging engine', () => {

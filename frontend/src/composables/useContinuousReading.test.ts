@@ -57,7 +57,7 @@ describe('hide-read continuous mode advancement', () => {
     vi.unstubAllGlobals()
   })
 
-  function setupHarness(scrollContainer?: HTMLElement) {
+  function setupHarness(scrollContainer?: HTMLElement, hideRead = true) {
     const store = useReaderStore()
     store.book = {
       name: '回看书',
@@ -79,7 +79,7 @@ describe('hide-read continuous mode advancement', () => {
       store,
       (text) => text,
       computed(() => true),
-      computed(() => true),
+      computed(() => hideRead),
       ref<HTMLElement | undefined>(scrollContainer),
     )
     return { store, ...harness }
@@ -117,6 +117,58 @@ describe('hide-read continuous mode advancement', () => {
 
     await pruneReadChapters(store.currentIndex + 1)
     expect(continuousChapters.value.map((chapter) => chapter.index)).toEqual([12])
+  })
+
+  it('keeps only two previous chapters when hide-read is off', async () => {
+    const { pruneReadChapters, continuousChapters } = setupHarness(undefined, false)
+    continuousChapters.value = Array.from({ length: 14 }, (_, offset) => {
+      const index = 8 + offset
+      return {
+        index,
+        title: `第${index + 1}章`,
+        content: `第${index + 1}章正文`,
+        html: `第${index + 1}章正文`,
+        isVolume: false,
+      }
+    })
+
+    await pruneReadChapters(15)
+
+    // 当前章 15：向前只保留 13、14 两章；更早的 8..12 必须从 DOM 列表里移除。
+    // 向下不主动删 16..21：其中可能已有章节正在视口内或马上要滚到。
+    expect(continuousChapters.value.map((chapter) => chapter.index))
+      .toEqual([13, 14, 15, 16, 17, 18, 19, 20, 21])
+  })
+
+  it('keeps a two-screen buffer below the viewport and drops farther chapters', async () => {
+    const sections = [13, 14, 15, 16, 17, 18, 19, 20, 21].map((index) => ({
+      dataset: { chapterIndex: String(index) },
+      offsetTop: 9500 + (index - 13) * 500,
+    })) as unknown as HTMLElement[]
+    const container = {
+      scrollTop: 10000,
+      clientHeight: 800,
+      querySelector: () => null,
+      querySelectorAll: () => sections,
+    } as unknown as HTMLElement
+    const { pruneReadChapters, continuousChapters } = setupHarness(container, false)
+    continuousChapters.value = Array.from({ length: 14 }, (_, offset) => {
+      const index = 8 + offset
+      return {
+        index,
+        title: `第${index + 1}章`,
+        content: `第${index + 1}章正文`,
+        html: `第${index + 1}章正文`,
+        isVolume: false,
+      }
+    })
+
+    await pruneReadChapters(15)
+
+    // 13、14 是前两章；15..17 在视口下两屏内；18 是紧邻下一章。
+    // 19..21 还看不见，先移出 DOM，滚到附近时再按需加载。
+    expect(continuousChapters.value.map((chapter) => chapter.index))
+      .toEqual([13, 14, 15, 16, 17, 18])
   })
 
   it('compensates with the scrollTop captured before pruning read chapters', async () => {

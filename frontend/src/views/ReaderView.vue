@@ -74,6 +74,7 @@
     <ReaderMobileControls
       :show="showControls || !!store.activePanel"
       :mini="appStore.miniMode"
+      :has-background="hasReaderBackground"
       :can-add-to-shelf="canAddToShelf"
       :adding-to-shelf="addingToShelf"
       @goHome="goHome"
@@ -636,8 +637,8 @@ let readerPageClipToken = 0
 let lastContinuousPageTarget: number | null = null
 /** 正文区上下留白（px）。让可视正文高度恰好是行高的整数倍，页顶页底才能同时对齐整行。 */
 const readerLineInset = ref(0)
-/** 上/下工具栏是否呼出。代理到 store, 让标题栏(在 App 顶层渲染)也能读到,
- *  以便在呼出工具栏时从透明转为实色。 */
+/** 上/下工具栏是否呼出。代理到 store, 让标题栏(在 App 顶层渲染)也能读到：
+ *  无背景图时标题栏保持透明，有背景图时切成与工具栏同层的玻璃。 */
 const showControls = computed({
   get: () => store.readerControlsVisible,
   set: (value: boolean) => { store.readerControlsVisible = value },
@@ -1828,7 +1829,7 @@ const {
   armPreviousAutoLoad,
   getContinuousSections,
   scrollToContinuousChapter,
-  pruneReadChapters,
+  scheduleContinuousPrune,
   clearContinuousChapters,
   disposeContinuousReading,
 } = useContinuousReading(
@@ -2101,10 +2102,8 @@ async function jumpToRenderedContinuousChapter(targetIndex: number) {
   // 主动跳章落在章节开头, 不恢复上次位置
   markSkipPositionRestore(targetIndex)
   setContinuousActiveChapter(targetIndex, chapter.content, 0)
-  // Marking the chapter read queues pruneReadChapters (hide-read mode) via
-  // the currentIndex watcher. Wait for that prune and its scroll compensation
-  // to settle before measuring offsetTop — scrolling against the pre-prune
-  // layout lands near the chapter tail.
+  // 当前章已在 DOM 里：先定位到章首。窗口裁剪由 currentIndex watcher 延迟
+  // 调度，之后会按保留章节做滚动补偿，不会把视口拉回章尾。
   await nextTick()
   if (typeof window !== 'undefined') {
     await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()))
@@ -4438,8 +4437,10 @@ watch(() => store.currentIndex, async () => {
   if (!store.isSpeaking) {
     clearReadingClass()
   }
-  if (hideReadChaptersMode.value) {
-    void pruneReadChapters(store.currentIndex)
+  if (isContinuousMode.value) {
+    // 连续阅读不再无限保留已读章节：固定窗口裁剪，避免 DOM/正文一直增长。
+    // 延迟执行以避开滚动和翻页补间，裁剪命令的滚动补偿不应和用户争夺视口。
+    scheduleContinuousPrune()
   }
   if (!isContinuousMode.value && config.value.enablePreload) {
     store.preloadAroundChapter(store.currentIndex)
@@ -4474,8 +4475,12 @@ watch(() => store.content, () => {
   if (isContinuousMode.value) {
     const current = getContinuousChapter(store.currentIndex)
     if (current) {
-      current.content = store.content
-      current.html = renderChapterHtml(store.content)
+      // 自然翻章时 store.content 就是当前章节原本的正文，重复 format 一遍
+      // 长章节会在章节边界造成一次可感知的卡顿；只有正文真变了才重渲染。
+      if (current.content !== store.content) {
+        current.content = store.content
+        current.html = renderChapterHtml(store.content)
+      }
       void nextTick(() => {
         scrollContainerRef.value?.querySelectorAll('img').forEach((image) => {
           settleReaderImageLayout(image)

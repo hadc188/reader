@@ -2,7 +2,7 @@
   <div
     class="mobile-controls"
     :class="{ mini }"
-    :style="{ '--popup-bg': theme.popup, '--font-color': theme.fontColor }"
+    :style="{ '--popup-bg': theme.popup, '--font-color': theme.fontColor, '--m-chrome-bg': chromeBackground }"
     @click.stop
     @touchstart.stop
     @touchmove.stop
@@ -10,7 +10,11 @@
   >
     <!-- Top Bar -->
     <Transition name="slide-down">
-      <div v-show="show" class="m-top-bar">
+      <div
+        v-show="show"
+        class="m-top-bar"
+        :class="{ 'with-background': hasBackground }"
+      >
         <!--
           迷你模式只保留上一章/下一章/目录(见下方 nav-row 与这里的目录项),
           其余入口(首页/书架/书源/设置)与两侧悬浮钮都不渲染 —— 小窗里那些
@@ -71,7 +75,7 @@
 
     <!-- Bottom Bar -->
     <Transition name="slide-up">
-      <div v-show="show" class="m-bottom-bar">
+      <div v-show="show" class="m-bottom-bar" :class="{ 'with-background': hasBackground }">
         <!-- 迷你模式下进度条与页码行没有空间, 只留章节导航。 -->
         <div v-if="!mini" class="progress-row">
           <!--
@@ -163,7 +167,7 @@
 
     <!-- Left Floating: 迷你模式隐藏, 这些入口在小窗里用不到。 -->
     <Transition v-if="!mini" name="fade">
-      <div v-show="show" class="m-float m-float-left">
+      <div v-show="show" class="m-float m-float-left" :class="{ 'with-background': hasBackground }">
         <button class="m-btn" title="书签与目录" aria-label="书签与目录" @click="$emit('bookmark')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" /></svg>
         </button>
@@ -184,7 +188,7 @@
 
     <!-- Right Floating: 同上, 迷你模式隐藏。 -->
     <Transition v-if="!mini" name="fade">
-      <div v-show="show" class="m-float m-float-right">
+      <div v-show="show" class="m-float m-float-right" :class="{ 'with-background': hasBackground }">
         <button
           class="m-btn"
           :class="{ spinning: store.loading }"
@@ -243,9 +247,8 @@ import {
 
 const store = useReaderStore()
 const appStore = useAppStore()
-/** 用 currentTheme 而非 chromeTheme: 后者在「有背景图」时会把 popup 调成 84%
- *  半透明(那是给浮层用的), 工具栏再用它就会与标题栏出现两套材质、叠出分层。
- *  工具栏要的是不透明的主题底色, 保证文字始终清晰。 */
+/** currentTheme 只提供文字色和 popup 兜底色；控件实际底色由 chromeBackground
+ *  按阅读页 readerTheme/背景图状态决定，不能再直接铺 popup。 */
 const theme = computed(() => store.currentTheme)
 
 /** 底部栏的章节位置提示, 取代原来写死的"第 1/1 页"。 */
@@ -292,7 +295,25 @@ const props = defineProps<{
   canAddToShelf?: boolean
   /** 正在加入书架：按钮置灰防重复点击。 */
   addingToShelf?: boolean
+  /** 阅读页是否铺了背景图：顶栏、底栏和两侧悬浮钮据此决定融进正文底色还是上玻璃。 */
+  hasBackground?: boolean
 }>()
+
+/** 阅读页所有呼出控件（顶栏、底栏、两侧悬浮钮）共用的底色。
+ *
+ *  不能再用 preset 的 popup：琥珀主题 popup #faf0e4 比正文底板 body #f5e6ce
+ *  浅一档，顶栏、底栏和每个圆形按钮都会在正文上浮出一块块浅色补丁。
+ *  无背景图时统一用 readerTheme.body，控件靠细线/阴影浮起来；有背景图时
+ *  统一用半透明主题色玻璃，避免把图切成一条条实色块。 */
+const chromeBackground = computed(() => {
+  // 抽屉打开时标题栏会切到 reader-panel 的实色 popup；所有控件跟着用同色，
+  // 否则抽屉边缘又会露出另一条底色。
+  if (store.activePanel) return store.readerTheme.popup
+  if (props.hasBackground) {
+    return `color-mix(in srgb, ${store.readerTheme.popup} 56%, transparent)`
+  }
+  return store.readerTheme.body
+})
 
 const emit = defineEmits<{
   goHome: []
@@ -390,9 +411,13 @@ watch(() => props.show, (visible) => {
   /* 64px: 比原来的 56px 高一档, 让 13px 文字与 18px 图标上下更舒展, 点击目标也
    * 更宽裕。竖向留白由 flex 居中 + 上下 8px padding 自动分配, 无需另调。 */
   min-height: 64px;
-  /* 不透明实色: 工具栏要始终看得清。与标题栏同取主题 popup 色, 两者拼成
-   * 顶部一条完整的栏, 中间不留色差。 */
-  background: var(--popup-bg);
+  /* 底色由 .mobile-controls 的 --m-chrome-bg 提供：无背景图时用
+   * readerTheme.body，和正文底板完全同色；有背景图时改用半透明主题色玻璃，
+   * 避免切断图片。var(--popup-bg) 只作为极端情况下（变量未注入）的兜底。 */
+  background: var(--m-chrome-bg, var(--popup-bg));
+  /* 顶栏和标题栏同色之后，用一条极细的分割线让工具栏从正文里"浮"出来，
+   * 不再靠 body/popup 的色差硬切。 */
+  border-bottom: 1px solid color-mix(in srgb, var(--font-color) 10%, transparent);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -407,6 +432,18 @@ watch(() => props.show, (visible) => {
   -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
   pointer-events: auto;
+}
+
+.m-top-bar.with-background,
+.m-bottom-bar.with-background {
+  -webkit-backdrop-filter: blur(16px) saturate(130%);
+  backdrop-filter: blur(16px) saturate(130%);
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.32);
+  border-bottom-color: color-mix(in srgb, var(--font-color) 18%, transparent);
+}
+
+.m-bottom-bar.with-background {
+  border-top-color: color-mix(in srgb, var(--font-color) 18%, transparent);
 }
 
 .m-top-item {
@@ -451,8 +488,10 @@ watch(() => props.show, (visible) => {
   left: 0;
   right: 0;
   padding: 16px calc(16px + var(--safe-area-right)) calc(16px + var(--safe-area-bottom)) calc(16px + var(--safe-area-left));
-  /* 与顶栏一致的实色。 */
-  background: var(--popup-bg);
+  /* 和顶栏同源：无图时 readerTheme.body，有图时同一层玻璃。
+   * 底部不再盖一条 popup 浅色带，改用上边框 + 阴影和正文分层。 */
+  background: var(--m-chrome-bg, var(--popup-bg));
+  border-top: 1px solid color-mix(in srgb, var(--font-color) 10%, transparent);
   z-index: 20;
   box-shadow: 0 -2px 10px rgba(0,0,0,0.05);
   color: var(--font-color);
@@ -696,13 +735,15 @@ watch(() => props.show, (visible) => {
   width: 40px;
   height: 40px;
   border-radius: 50%;
-  background: var(--popup-bg);
-  box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+  /* 与顶/底栏同源：无图时融进正文 body，有图时同一层玻璃。
+   * 不再用 popup 实色，否则每个圆钮都会在正文上浮出一块浅色补丁。 */
+  background: var(--m-chrome-bg, var(--popup-bg));
+  box-shadow: 0 2px 8px rgba(0,0,0,0.08);
   display: flex;
   align-items: center;
   justify-content: center;
   color: var(--font-color);
-  border: 1px solid rgba(0,0,0,0.05);
+  border: 1px solid color-mix(in srgb, var(--font-color) 10%, transparent);
   opacity: 0.8;
   cursor: pointer;
 }
@@ -710,6 +751,14 @@ watch(() => props.show, (visible) => {
 .m-btn svg { width: 18px; height: 18px; }
 .m-btn.active { color: var(--color-primary, #c97f3a); opacity: 1; }
 .m-btn.spinning svg { animation: spin 1s linear infinite; }
+
+/* 有背景图时圆形按钮和顶/底栏一样上玻璃，避免一排实色圆片把图钉出补丁。 */
+.m-float.with-background .m-btn {
+  -webkit-backdrop-filter: blur(16px) saturate(130%);
+  backdrop-filter: blur(16px) saturate(130%);
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.32);
+  border-color: color-mix(in srgb, var(--font-color) 18%, transparent);
+}
 
 .slide-down-enter-active, .slide-down-leave-active { transition: transform 0.3s ease; }
 .slide-down-enter-from, .slide-down-leave-to { transform: translateY(-100%); }

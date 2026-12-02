@@ -146,7 +146,52 @@ function readerLineBoxSignature(container: HTMLElement): string {
   ].join('|')
 }
 
-function readReaderLineBoxes(container: HTMLElement): ReaderLineBox[] {
+interface ReaderLineBoxWindow {
+  top: number
+  bottom: number
+}
+
+/** 连续阅读会同时挂很多章；全量遍历所有文本节点的 getClientRects 在几十章后
+ *  会到十几毫秒，翻页补间每帧都算一次就会明显卡顿。按垂直窗口只取当前视口
+ *  前后几章，扫描量从"整本书已加载部分"降到 2~4 章。分页模式没有
+ *  `.continuous-chapter`，仍按整章容器读。 */
+function selectReaderLineBoxRoots(
+  container: HTMLElement,
+  window: ReaderLineBoxWindow | undefined,
+  sectionsAfter: number,
+): Element[] {
+  const sections = Array.from(container.querySelectorAll<HTMLElement>('.continuous-chapter'))
+  if (!sections.length) return [container]
+  if (!window) return sections
+
+  // .reader-scroll-container 是 position: relative，section.offsetTop 与
+  // scrollTop 属于同一套内容坐标，可以直接比较。
+  let start = sections.length - 1
+  for (let index = 0; index < sections.length; index += 1) {
+    const section = sections[index]
+    if (section.offsetTop + section.offsetHeight >= window.top) {
+      start = Math.max(0, index - 1)
+      break
+    }
+  }
+  let end = sections.length
+  for (let index = start; index < sections.length; index += 1) {
+    // 多带几章：页底正好落在章节间距里时，下一页页顶属于后面那一章；
+    // 若后面紧跟的是空白的卷标题章，再往后带一章才找得到正文行。
+    // 只算页底裁剪时可以传 0：当前页之外的行不影响裁剪值。
+    if (sections[index].offsetTop > window.bottom) {
+      end = Math.min(sections.length, index + sectionsAfter)
+      break
+    }
+  }
+  return sections.slice(start, end)
+}
+
+function readReaderLineBoxes(
+  container: HTMLElement,
+  window?: ReaderLineBoxWindow,
+  sectionsAfter = 2,
+): ReaderLineBox[] {
   if (typeof document === 'undefined') return []
 
   const containerRect = container.getBoundingClientRect()
@@ -165,21 +210,23 @@ function readReaderLineBoxes(container: HTMLElement): ReaderLineBox[] {
     if (bottom > top) boxes.push({ top, bottom })
   }
 
-  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT)
-  let node = walker.nextNode()
-  while (node) {
-    const text = node.nodeValue
-    const parent = node.parentElement
-    if (!text?.trim() || !parent || parent.closest('script, style, noscript, [hidden], [aria-hidden="true"]')) {
-      node = walker.nextNode()
-      continue
-    }
+  for (const root of selectReaderLineBoxRoots(container, window, sectionsAfter)) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+    let node = walker.nextNode()
+    while (node) {
+      const text = node.nodeValue
+      const parent = node.parentElement
+      if (!text?.trim() || !parent || parent.closest('script, style, noscript, [hidden], [aria-hidden="true"]')) {
+        node = walker.nextNode()
+        continue
+      }
 
-    range.selectNodeContents(node)
-    for (const rect of Array.from(range.getClientRects())) {
-      appendRect(rect)
+      range.selectNodeContents(node)
+      for (const rect of Array.from(range.getClientRects())) {
+        appendRect(rect)
+      }
+      node = walker.nextNode()
     }
-    node = walker.nextNode()
   }
 
   return dedupeReaderLineBoxes(boxes)
@@ -276,12 +323,11 @@ export function findReaderPageTargetFrom(
 
 /** 连续阅读的翻页目标：让视口**底部**精确落在某一行行底。
  *
- *  连续阅读是多章拼成的长流，没有固定页高。让页底对齐行底有两个好处：
- *  1. 落位后页底不会压在半行上，不需要任何遮罩（遮罩在背景图上会形成黑带）；
- *  2. 每次仍前进接近一屏：在「最多一屏」的候选里取最远的那个。
+ *  连续阅读是多章拼成的长流，没有固定页高。下一页页顶取「页底第一条没有
+ *  完整显示的行」，把这行整行留给下一页；页底余量由裁剪兜住。
  *
- *  目标 = 某行 `bottom - viewportHeight`。候选必须落在「当前屏之前一屏」内，
- *  既不能原地不动（只前进一行），也不能跳过整屏内容。
+ *  只读取当前视口前后一到两屏的行盒：连续阅读会同时挂很多章，全量扫描的
+ *  getClientRects 在几十章后会让每帧裁剪计算出现十几毫秒的卡顿。
  */
 export function findContinuousPageTarget(
   container: HTMLElement,
@@ -299,10 +345,13 @@ export function findContinuousPageTarget(
     }
   }
   // 连续阅读会不断追加/裁剪章节，缓存的 pageStarts 与当前视口位置无关；
-  // 这里必须直接读当前真实行盒，而不是复用按"全章页起点"构建的缓存。
+  // 这里直接读当前真实行盒，但只取页面前后一屏的范围。
   // fromScrollTop 由调用方传入"上一次命令落到的页起点"：补间还在途中时
   // container.scrollTop 是动画中间值，直接用它会把连按的翻页键吞掉。
-  const boxes = readReaderLineBoxes(container)
+  const boxes = readReaderLineBoxes(container, {
+    top: fromScrollTop - container.clientHeight * 2,
+    bottom: fromScrollTop + container.clientHeight * 2,
+  })
   const target = pickContinuousPageTarget(
     boxes,
     fromScrollTop,
@@ -406,6 +455,21 @@ export function takeContinuousPageStart(
   return history.pop() ?? null
 }
 
+/** 删除上方章节后，页起点历史里的绝对坐标要整体上移；落在被删章节里的
+ *  记录（移位后为负数）直接丢弃，保留章节的历史继续用于精确回退。 */
+export function shiftContinuousPageHistory(
+  container: HTMLElement | null | undefined,
+  delta: number,
+) {
+  if (!container || !Number.isFinite(delta) || delta === 0) return
+  const history = continuousPageHistories.get(container)
+  if (!history?.length) return
+  const shifted = history
+    .map((top) => top + delta)
+    .filter((top) => top >= 0)
+  continuousPageHistories.set(container, shifted)
+}
+
 /** 手动滚动/跳章/排版变化后，旧页起点不再可信。 */
 export function clearContinuousPageHistory(container: HTMLElement | null | undefined) {
   if (container) continuousPageHistories.delete(container)
@@ -424,9 +488,12 @@ export function isPageScrollAnimating(container: HTMLElement | null | undefined)
 /** 当前可视页底为了保住整行需要裁掉的高度。 */
 export function getReaderPageBottomClip(container: HTMLElement): number {
   return findReaderPageBottomClip(
-    // 必须实时测量：缓存的行盒是"某一时刻"的坐标，滚动后就对不上当前视口，
-    // 算出的半行高度会偏小，页底照样露出半行。
-    readReaderLineBoxes(container),
+    // 实时测量，但只取当前页附近的章节：补间每帧都会调用，
+    // 全量扫描在连续阅读加载几十章后会把单帧拖到十几毫秒。
+    readReaderLineBoxes(container, {
+      top: container.scrollTop - container.clientHeight,
+      bottom: container.scrollTop + container.clientHeight * 1.5,
+    }, 0),
     container.scrollTop,
     container.clientHeight,
   )

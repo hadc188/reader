@@ -14,6 +14,7 @@ import {
   getReaderPageStep,
   normalizePageAnimationDuration,
   rememberContinuousPageStart,
+  shiftContinuousPageHistory,
   takeContinuousPageStart,
 } from './readerPaging'
 
@@ -286,6 +287,18 @@ describe('continuous page history', () => {
     rememberContinuousPageStart(container, 100.4)
 
     expect(takeContinuousPageStart(container, 760)).toBe(100)
+  })
+
+  it('shifts page tops up after chapters above the viewport are pruned', () => {
+    const container = createContainer({ scrollHeight: 9000, clientHeight: 900 })
+    rememberContinuousPageStart(container, 100)
+    rememberContinuousPageStart(container, 430)
+
+    // 上方删掉了 200px：属于已删章节的 100 被丢弃，430 变成 230。
+    shiftContinuousPageHistory(container, -200)
+
+    expect(takeContinuousPageStart(container, 760)).toBe(230)
+    expect(takeContinuousPageStart(container, 230)).toBeNull()
   })
 
   it('can be cleared when the reader scrolls away or jumps chapters', () => {

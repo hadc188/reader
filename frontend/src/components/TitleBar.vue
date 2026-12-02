@@ -4,6 +4,7 @@
     :class="{
       'reader-titlebar': isReader,
       'has-custom-background': hasCustomBackground,
+      'reader-glass-open': isReader && hasCustomBackground && readerControlsVisible && !needsSolidChrome,
       'solid-chrome': needsSolidChrome,
       'surface-open': surface !== null,
       'settings-surface-open': surface === 'settings',
@@ -68,6 +69,9 @@ const isTauri = isTauriRuntime()
 const appWindow = isTauri ? getCurrentWindow() : null
 const isMaximized = ref(false)
 const isReader = computed(() => route.name === 'reader')
+/** 上/下工具栏是否呼出。有背景图时标题栏要和工具栏一起变成同一层毛玻璃，
+ *  否则顶部会重新出现"标题栏透图、工具栏带色"的材质分层。 */
+const readerControlsVisible = computed(() => readerStore.readerControlsVisible)
 /** 阅读页是否有背景图(专属图或桌面图)。有图时标题栏才能「透出背景」。 */
 const hasCustomBackground = computed(() => {
   if (isReader.value) {
@@ -80,9 +84,9 @@ const hasCustomBackground = computed(() => {
 })
 /** 标题栏是否需要实色。
  *
- *  只有「弹层真正覆盖到顶部」时才需要实色；阅读页呼出上下工具栏时，工具栏本身
- *  有底色，标题栏继续透出背景图才能和正文连成一片。早先 readerControlsVisible
- *  也判成实色，导致阅读页一呼出控件标题栏就变成一条实色带。
+ *  只有「弹层真正覆盖到顶部」时才需要实色；阅读页呼出上下工具栏时，无背景图
+ *  铺 readerTheme.body（与工具栏同色），有背景图则切到同一层半透明玻璃 ——
+ *  仍然透出背景，但不是早先那种盖住图片的实色带。收起工具栏后透明。
  */
 const needsSolidChrome = computed(() => surface !== null)
 const titlebarStyle = computed(() => {
@@ -93,10 +97,14 @@ const titlebarStyle = computed(() => {
   if (isReader.value) {
     const readerBackground = readerStore.readerTheme
     const readerFontColor = readerBackground.fontColor
+    // 有背景图且工具栏呼出时，标题栏也铺同一层主题色玻璃：工具栏已经用
+    // 56% popup + blur，标题栏若还是纯透明，顶部会重新出现一条材质接缝。
+    const glassBackground = `color-mix(in srgb, ${readerBackground.popup} 56%, transparent)`
     return {
       '--titlebar-surface-background': surfaceBackground,
       // 阅读中(工具栏收起): 透明 —— 有背景图时透出图, 无图时透出主题底色。
-      // 呼出工具栏后: 与工具栏同为实色, 顶部拼成一条连续的栏。
+      // 呼出工具栏后: 无图时标题栏也铺 readerTheme.body，与工具栏完全同一块
+      // 实色；有图时和工具栏同铺一层玻璃，顶部拼成连续的一条。
       // 一律用 readerTheme 而非 currentTheme: 后者是主题预设, 不含用户在
       // 「阅读配色」里设的自定义色 —— 用了它, 设了自定义阅读背景色之后标题栏
       // 与工具栏/toolbar 仍停在预设色上, 和正文底色对不上。
@@ -104,6 +112,10 @@ const titlebarStyle = computed(() => {
       // 图片透明度 / 背景不透明度在标题栏也生效，不会出现"标题栏实色、正文透明"。
       background: needsSolidChrome.value
         ? readerBackground.popup
+        : hasCustomBackground.value && readerControlsVisible.value
+        ? glassBackground
+        : readerControlsVisible.value
+        ? readerBackground.body
         : 'transparent',
       color: readerFontColor,
     }
@@ -213,6 +225,13 @@ onBeforeUnmount(() => cleanup())
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
   text-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+
+/* 有背景图且呼出工具栏时，标题栏与工具栏拼成同一块玻璃：磨砂半径也要
+   对齐工具栏的 16px，否则同一张图在两条栏里糊得不一样，接缝仍在。 */
+.titlebar.reader-titlebar.reader-glass-open:not(.solid-chrome) {
+  backdrop-filter: blur(16px) saturate(130%);
+  -webkit-backdrop-filter: blur(16px) saturate(130%);
 }
 
 .titlebar.has-custom-background {

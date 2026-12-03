@@ -504,7 +504,7 @@ function closeImportPanel() {
  *  为什么不能走后端: 那条命令会把响应反序列化成 BookSource，净化规则的
  *  pattern/replacement 字段名对不上，会被整段丢掉，拿回来只剩空规则。
  *  为什么 WebView 里直连可行: 该站返回 `access-control-allow-origin: *`，
- *  且 tauri.conf.json 的 csp 是 null，不拦 fetch。
+ *  且 tauri.conf.json 的 CSP `connect-src` 允许 http/https，不拦 fetch。
  *  跨域被拒时 fetch 只抛 `TypeError: Failed to fetch`，对用户毫无信息量，
  *  所以这里统一换成可读提示。 */
 async function fetchRulesJson(url: string): Promise<unknown> {

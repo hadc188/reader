@@ -354,7 +354,10 @@ function stopSearch() {
       false,
       searchLastIndex,
       searchPage.value,
-      hasMorePages.value,
+      // 停止可能发生在“本页已有结果、但剩余书源还没扫完”的中间状态。
+      // 此时 hasMorePages 还没到 end 事件更新，仍为 false；但这一页确实
+      // 有结果，恢复后继续扫完必须允许进入下一页，否则会卡死在当前页。
+      hasMorePages.value || pageHadResults,
       hasMoreSources.value,
       true,
     )
@@ -590,7 +593,7 @@ function streamSearch(key: string, sessionKey: string, startIndex: number, pageN
     complete: boolean,
     lastIndex: number,
     page = searchPage.value,
-    morePages = hasMorePages.value,
+    morePages = hasMorePages.value || pageHadResults,
     moreSources = hasMoreSources.value,
     paused = searchPaused.value,
   ) => {
@@ -632,7 +635,7 @@ function streamSearch(key: string, sessionKey: string, startIndex: number, pageN
         const nextIndex = typeof data.lastIndex === 'number' ? data.lastIndex : searchLastIndex
         // 书源按完成顺序到达, 断点只能前进不能回退。
         searchLastIndex = Math.max(searchLastIndex, nextIndex)
-        commitSession(false, searchLastIndex, searchPage.value, false)
+        commitSession(false, searchLastIndex, searchPage.value, hasMorePages.value || pageHadResults)
       }
     } catch { /* skip */ }
   }
@@ -787,7 +790,7 @@ onUnmounted(() => {
           && !hasMoreSources.value,
         searchLastIndex,
         searchPage.value,
-        hasMorePages.value,
+        hasMorePages.value || pageHadResults,
         hasMoreSources.value,
         searchPaused.value,
       )

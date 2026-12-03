@@ -210,6 +210,19 @@ describe('搜索会话缓存的过期清理', () => {
     expect(entry.lastIndex).toBe(3)
   })
 
+  it('keeps a paused empty result so a stop before the first batch is remembered', () => {
+    // 用户在第一批结果回来之前点停止：若这里按「空结果不缓存」丢掉，返回
+    // 搜索页会误判成没停过并自动续搜，停止按钮等于白点。
+    const cache = createSearchSessionCache()
+    const key = searchSessionKey({ keyword: '遮天' })
+    cache.set(key, '遮天', [], false, -1, 1, false, true, true)
+
+    const entry = cache.get(key)!
+    expect(entry.results).toHaveLength(0)
+    expect(entry.paused).toBe(true)
+    expect(entry.complete).toBe(false)
+  })
+
   it('keeps a finished search usable inside the TTL', () => {
     let clock = 0
     const cache = createSearchSessionCache({ ttlMs: 1000, now: () => clock })

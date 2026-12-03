@@ -180,7 +180,9 @@ export function createSearchSessionCache(
       moreSources = false,
       paused = false,
     ) {
-      if (!key || !results.length) return
+      // 普通失败/空搜索不缓存，回来时重搜；但用户主动停止、且还没收到任何
+      // 结果时必须保留这条 paused 记录，否则返回搜索页会被当成没停过。
+      if (!key || (!results.length && !paused)) return
       // 先清过期的，再按 LRU 上限裁 —— 否则过期记录会占着名额把新结果挤掉。
       pruneExpired()
       entries.delete(key)

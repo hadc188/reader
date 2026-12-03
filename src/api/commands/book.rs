@@ -455,6 +455,21 @@ pub struct AvailableBookSourceResponse {
     has_errors: bool,
 }
 
+/// 换源时是否需要清掉同一 bookUrl 下的章节缓存。
+///
+/// 正文缓存目录/文件按 `bookUrl + chapterUrl` 落盘，不包含 origin。两个书源规则
+/// 指向同站、同书、同章节时，bookUrl 和 chapterUrl 都相同；如果只比较 bookUrl，
+/// 换源后新源会继续读到旧源正文。因此在 bookUrl 不变、origin 变化时必须重置缓存。
+fn should_reset_chapter_cache_for_source_switch(
+    old_book_url: &str,
+    new_book_url: &str,
+    old_origin: &str,
+    new_origin: &str,
+) -> bool {
+    old_book_url == new_book_url
+        && source_identity_url(old_origin) != source_identity_url(new_origin)
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct SetBookSourceRequest {
     #[serde(rename = "bookUrl", alias = "url")]
@@ -1807,6 +1822,12 @@ pub async fn set_book_source(
         .book_service
         .get_shelf_book(&user_ns, &old_book_url)
         .await?;
+    // 书架记录里的 origin 才是旧源；没有书架记录时旧源未知，按空 origin 处理，
+    // 这样同 URL 下若残留旧缓存也会被清掉。
+    let old_origin = shelf_book
+        .as_ref()
+        .map(|book| book.origin.clone())
+        .unwrap_or_default();
     let mut updated = match shelf_book {
         Some(b) => b,
         None => {
@@ -1831,6 +1852,24 @@ pub async fn set_book_source(
         .get(&user_ns, &new_source_url)
         .await?
         .ok_or_else(|| AppError::BadRequest("书源不存在".to_string()))?;
+
+    // 两个书源规则可能指向同一站点、同一本书、同一章节地址，此时 bookUrl 和
+    // 章节地址都完全相同，正文缓存键（bookUrl + chapterUrl）不能区分来源。
+    // 如果这次换源只是换了 origin 而 bookUrl 没变，必须在写入新书架记录前清掉
+    // 旧源的章节缓存，否则新源会继续命中旧源正文。
+    if should_reset_chapter_cache_for_source_switch(
+        &old_book_url,
+        &new_book_url,
+        &old_origin,
+        &new_source.book_source_url,
+    ) {
+        // 先中断该书的整书缓存任务，否则任务可能在目录删掉后继续把旧源正文写回来。
+        cancel_cache_tasks_for_books(&[old_book_url.clone()]);
+        state
+            .book_service
+            .delete_book_cache(&user_ns, &old_book_url)
+            .await?;
+    }
 
     updated.book_url = new_book_url.clone();
     updated.origin = new_source.book_source_url.clone();
@@ -1891,6 +1930,7 @@ pub async fn set_book_source(
     //
     // 缓存退役后留在旧 bookUrl 的目录里：如果用户切回旧源，章节地址重新对上，
     // 仍可继续离线阅读；没有人认领时由 `clean_orphan_chapter_caches` 回收。
+    // 例外：bookUrl 相同、仅 origin 变化时，旧目录就是新目录，已在上文提前清空。
     if old_book_url != saved.book_url {
         // 只移除旧书架记录，旧缓存目录原样保留（见上）。
         if let Err(err) = state
@@ -4412,6 +4452,7 @@ mod tests {
         search_source_timeout_result,
         local_book_rename_needs_stats_migration,
         source_identity_url,
+        should_reset_chapter_cache_for_source_switch,
         take_available_source_cached_matches,
         take_available_source_sse_matches, GetAvailableBookSourceRequest,
         SearchCancellationGuard, SEARCH_CANCELLATIONS, SEARCH_CANCEL_REQUESTS,
@@ -5248,6 +5289,31 @@ mod tests {
         );
         // 非 http(s) 地址保持原样，不做斜杠裁剪（本地书标识等依赖原值）。
         assert_eq!(source_identity_url("local-txt:abc"), "local-txt:abc");
+    }
+
+    /// 同一 bookUrl 换到另一个书源时必须清缓存；bookUrl 不同时旧缓存天然隔离。
+    #[test]
+    fn same_book_url_source_switch_resets_chapter_cache() {
+        assert!(should_reset_chapter_cache_for_source_switch(
+            "https://same.example/book/1",
+            "https://same.example/book/1",
+            "https://source-a.example",
+            "https://source-b.example",
+        ));
+        // 同一书源（即使尾斜杠写法不同）不需要清掉已下载章节。
+        assert!(!should_reset_chapter_cache_for_source_switch(
+            "https://same.example/book/1",
+            "https://same.example/book/1",
+            "https://source-a.example/",
+            "https://source-a.example",
+        ));
+        // bookUrl 变化时新旧缓存目录不同，不能误删旧源缓存。
+        assert!(!should_reset_chapter_cache_for_source_switch(
+            "https://same.example/book/1",
+            "https://same.example/book/2",
+            "https://source-a.example",
+            "https://source-b.example",
+        ));
     }
 
     /// 换源时详情规则没给出目录地址，不能把空串写进书架。

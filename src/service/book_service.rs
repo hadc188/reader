@@ -545,14 +545,15 @@ fn strip_leading_html_title(content: &str, chapter_title: Option<&str>) -> Strin
     // `class="tt-title"` / `class="chapter-title"` 这类都算标题容器。
     // 只看完整词元（`subtitle` 不算），避免把「小标题」当章名剥掉。
     let is_title_class = opening_has_title_class(opening);
-    let close_tag = format!("</{tag}>");
     let lower = trimmed_start.to_ascii_lowercase();
-    let Some(close_offset) = lower[opening_end + 1..].find(&close_tag) else {
+    let inner_start = opening_end + 1;
+    // 必须按同名标签的嵌套深度找闭合标签。书源的 `.con@html` 经常是
+    // `<div class="con"><div class="tt-title">标题</div><p>正文</p></div>`；
+    // 直接 `find("</div>")` 会停在内层标题的 `</div>` 上，把 inner_html
+    // 截成半截，既可能把外层容器误判成标题块，也会让递归剥标题失败。
+    let Some((inner_end, end)) = find_matching_close_tag(&lower, &tag, inner_start) else {
         return content.to_string();
     };
-    let inner_start = opening_end + 1;
-    let inner_end = inner_start + close_offset;
-    let end = inner_end + close_tag.len();
     let inner_html = &trimmed_start[inner_start..inner_end];
     static TITLE_TAG_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let title_tag_re = TITLE_TAG_RE.get_or_init(|| Regex::new(r"<[^>]+>").expect("title tag regex"));
@@ -597,6 +598,71 @@ fn strip_leading_html_title(content: &str, chapter_title: Option<&str>) -> Strin
         }
     }
     content.to_string()
+}
+
+/// 在 `lower[content_start..]` 中按同名标签嵌套深度找到与开标签配对的闭合标签。
+///
+/// 返回 `(inner_end, end)`：`inner_end` 是闭合标签起点，`end` 是闭合标签 `>`
+/// 之后的位置。只做标题剥离需要的轻量扫描，不处理注释/脚本里的伪标签；书源
+/// 正文路径已经由 `@html` 去掉 script/style，正常内容不会触发这些边界。
+fn find_matching_close_tag(lower: &str, tag: &str, content_start: usize) -> Option<(usize, usize)> {
+    if tag.is_empty() {
+        return None;
+    }
+    let open_needle = format!("<{tag}");
+    let close_needle = format!("</{tag}");
+    let mut depth = 1usize;
+    let mut cursor = content_start;
+    while cursor < lower.len() {
+        let next_open = find_tag_name_boundary(lower, &open_needle, cursor, false);
+        let next_close = find_tag_name_boundary(lower, &close_needle, cursor, true);
+        match (next_open, next_close) {
+            (Some(open), Some(close)) if open < close => {
+                depth += 1;
+                cursor = open + open_needle.len();
+            }
+            (Some(_), Some(close)) | (None, Some(close)) => {
+                depth -= 1;
+                if depth == 0 {
+                    let end = lower[close..].find('>')? + close + 1;
+                    return Some((close, end));
+                }
+                cursor = close + close_needle.len();
+            }
+            (Some(open), None) => {
+                depth += 1;
+                cursor = open + open_needle.len();
+            }
+            (None, None) => break,
+        }
+    }
+    None
+}
+
+/// 找到以 `needle` 开头、且标签名后面确实是空白/`/`/`>` 的位置，避免
+/// `<div` 命中 `<divine>`；闭合标签则只接受空白或 `>`。
+fn find_tag_name_boundary(
+    lower: &str,
+    needle: &str,
+    from: usize,
+    closing: bool,
+) -> Option<usize> {
+    let mut search_from = from;
+    while search_from < lower.len() {
+        let relative = lower[search_from..].find(needle)?;
+        let index = search_from + relative;
+        let after = lower.as_bytes().get(index + needle.len()).copied();
+        let valid = match after {
+            Some(byte) if closing => byte.is_ascii_whitespace() || byte == b'>',
+            Some(byte) => byte.is_ascii_whitespace() || byte == b'/' || byte == b'>',
+            None => false,
+        };
+        if valid {
+            return Some(index);
+        }
+        search_from = index + needle.len();
+    }
+    None
 }
 
 /// 开标签的 class 里是否有独立的 `title` 词元（`tt-title`、`chapter_title` 等）。
@@ -7364,6 +7430,30 @@ mod tests {
         assert_eq!(
             strip_leading_content_title(content, Some("第60章 灵识，莲花丹炉")),
             "<article><p idx=\"0\">正文</p></article>",
+        );
+    }
+
+    /// 同名嵌套容器：`.con@html` 常见的 `<div class="con"><div class="tt-title">…`
+    /// 如果只找第一个 `</div>`，会把内层标题的闭合标签当成外层结尾。
+    #[test]
+    fn strips_title_nested_in_same_tag_container() {
+        let content = "<div class=\"con\"><div class=\"tt-title\">第60章 灵识，莲花丹炉</div>\
+                       <p>正文</p></div>";
+        assert_eq!(
+            strip_leading_content_title(content, Some("第60章 灵识，莲花丹炉")),
+            "<div class=\"con\"><p>正文</p></div>",
+        );
+        assert_eq!(
+            strip_leading_content_title(content, None),
+            "<div class=\"con\"><p>正文</p></div>",
+        );
+
+        let deeper = "<div class=\"con\"><div class=\"wrap\">\
+                      <div class=\"tt-title\">第60章 灵识，莲花丹炉</div>\
+                      <p>正文</p></div></div>";
+        assert_eq!(
+            strip_leading_content_title(deeper, Some("第60章 灵识，莲花丹炉")),
+            "<div class=\"con\"><div class=\"wrap\"><p>正文</p></div></div>",
         );
     }
 

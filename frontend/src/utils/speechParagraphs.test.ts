@@ -97,6 +97,30 @@ describe('字符串切段与 DOM 块级规则一致', () => {
     const html = '<p>唯一的 p</p><div>div 第一段</div><div>div 第二段</div>'
     expect(splitChapterContentIntoParagraphs(html)).toEqual(['唯一的 p', 'div 第一段', 'div 第二段'])
   })
+
+  it('br 只合并为一个段落，不拆成两段', () => {
+    // DOM 的 <p> 是一个块，innerText 会把 <br> 归一成空白；
+    // 字符串路径如果按 <br> 切段，跨章 paragraphIndex 会整体错位。
+    const html = '<p>甲<br>乙</p><p>丙</p>'
+    expect(splitChapterContentIntoParagraphs(html)).toEqual(['甲 乙', '丙'])
+  })
+
+  it('pre 内部换行不额外切段', () => {
+    const html = '<pre>第一行\n第二行</pre><p>后一段</p>'
+    expect(splitChapterContentIntoParagraphs(html)).toEqual(['第一行 第二行', '后一段'])
+  })
+
+  it('连续重复段落按 DOM 规则去重', () => {
+    const html = '<p>轰！</p><p>轰！</p><p>后续段落</p>'
+    expect(splitChapterContentIntoParagraphs(html)).toEqual(['轰！', '后续段落'])
+  })
+
+  it('容器里的直接文字与 DOM 一样不单独成段', () => {
+    // 外层 div 有 p 子块，DOM pickSpeechBlocks 会跳过外层容器；
+    // 只有 p 会进入朗读队列。
+    const html = '<div>开头<p>段落</p>结尾</div>'
+    expect(splitChapterContentIntoParagraphs(html)).toEqual(['段落'])
+  })
 })
 describe('章节标题作为第 0 段', () => {
   it('标题压成单行并去掉首尾空白', () => {

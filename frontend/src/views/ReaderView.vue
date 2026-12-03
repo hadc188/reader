@@ -488,6 +488,7 @@ import {
   settleReaderImageLayout,
 } from '../utils/sourceImageOptions'
 import { repairSourceImageHtml } from '../utils/sourceImageHtml'
+import { sanitizeEpubChapterHtml, sanitizeSourceChapterHtml } from '../utils/readerHtmlSanitize'
 import { handleReaderFontSizeWheel } from '../utils/readerFontSize'
 import { createReaderProgressAutoSaveScheduler, createReaderProgressExitSaver } from '../utils/readerProgressAutoSave'
 import {
@@ -1363,7 +1364,10 @@ function formatChapterHtml(rawText: string) {
   // 字号字体, 还会按阅读器设置重写每个 <p> 的 margin, 恰好把这些样式全部抵消。
   if (isEpubChapterHtml(text)) {
     const wrapper = document.createElement('div')
-    wrapper.innerHTML = text
+    // 后端导入时已做标签白名单；前端再清洗一次，防止解析失败的回退路径把
+    // 原始 XHTML 直接送进 WebView。EPUB 需要保留 <style> 与 SVG，不能用
+    // 书源那套 `html` profile。
+    wrapper.innerHTML = sanitizeEpubChapterHtml(text)
     // 原书样式从正文流里摘出来注入文档 head: 样式已按 `.epub-chapter-content`
     // 作用域化, 放在 head 同样只作用于本章容器; 留在正文里则会被分页逻辑当成
     // 内联内容包进 <p>, 一旦该页被切分, `Range.cloneContents` 会切出半截 CSS。
@@ -1377,7 +1381,9 @@ function formatChapterHtml(rawText: string) {
   const wrapper = document.createElement('div')
 
   if (/<[a-z][\s\S]*>/i.test(text)) {
-    wrapper.innerHTML = repairSourceImageHtml(text)
+    // 先修书源图片里的字面量选项，再统一清洗。必须清洗在 `innerHTML` 之前：
+    // 直接写入再清洗的话，`<img onerror>` 在解析阶段就已经可能触发。
+    wrapper.innerHTML = sanitizeSourceChapterHtml(repairSourceImageHtml(text))
     normalizeSourceTypography(wrapper)
     const paragraphs = Array.from(wrapper.querySelectorAll('p')) as HTMLParagraphElement[]
     paragraphs.forEach((paragraph) => {

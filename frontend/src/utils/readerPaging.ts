@@ -28,10 +28,15 @@ export type ReaderPageDirection = 'forward' | 'backward'
 interface ReaderLineBoxCache {
   signature: string
   boxes: ReaderLineBox[]
+}
+
+interface ReaderPageStartsCache {
+  signature: string
   pageStarts: number[]
 }
 
 const lineBoxCaches = new WeakMap<HTMLElement, ReaderLineBoxCache>()
+const pageStartCaches = new WeakMap<HTMLElement, ReaderPageStartsCache>()
 
 /** 把设置里的动画时长归一化为可用的毫秒数；<= 0 表示关闭动画。 */
 export function normalizePageAnimationDuration(duration: number): number {
@@ -249,24 +254,40 @@ function readReaderLineBoxes(
   return dedupeReaderLineBoxes(boxes)
 }
 
+/** 读取整章真实行盒，并按「布局签名」缓存。
+ *
+ *  行盒是**内容坐标**，与 scrollTop 无关；只有章节/字号/图片等改变排版时才
+ *  需要重扫。页底裁剪和分页起点共用这份缓存，避免滚动/翻页补间每帧
+ *  TreeWalker + getClientRects。 */
+function getCachedReaderLineBoxes(container: HTMLElement): ReaderLineBox[] {
+  const signature = readerLineBoxSignature(container)
+  const cached = lineBoxCaches.get(container)
+  if (cached?.signature === signature) return cached.boxes
+
+  const boxes = readReaderLineBoxes(container)
+  lineBoxCaches.set(container, { signature, boxes })
+  return boxes
+}
+
 function getReaderPageGeometry(
   container: HTMLElement,
   keepPreviousPageLastLine = false,
-): ReaderLineBoxCache {
+): { boxes: ReaderLineBox[]; pageStarts: number[] } {
+  const boxes = getCachedReaderLineBoxes(container)
   // 页起点是否重叠属于分页结果的一部分：同一份 DOM，开关切换后不能复用旧
-  // pageStarts，因此把开关也拼进缓存签名。
+  // pageStarts，因此把开关也拼进 pageStarts 的缓存签名。
   const signature = `${readerLineBoxSignature(container)}|keep-last-line:${keepPreviousPageLastLine ? 1 : 0}`
-  const cached = lineBoxCaches.get(container)
-  if (cached?.signature === signature) return cached
+  const cached = pageStartCaches.get(container)
+  if (cached?.signature === signature) return { boxes, pageStarts: cached.pageStarts }
 
-  const boxes = readReaderLineBoxes(container)
-  const geometry = {
-    signature,
+  const pageStarts = buildReaderPageStarts(
     boxes,
-    pageStarts: buildReaderPageStarts(boxes, container.clientHeight, maxScrollTop(container), keepPreviousPageLastLine),
-  }
-  lineBoxCaches.set(container, geometry)
-  return geometry
+    container.clientHeight,
+    maxScrollTop(container),
+    keepPreviousPageLastLine,
+  )
+  pageStartCaches.set(container, { signature, pageStarts })
+  return { boxes, pageStarts }
 }
 
 function getReaderPageStarts(container: HTMLElement, keepPreviousPageLastLine = false): number[] {
@@ -275,7 +296,9 @@ function getReaderPageStarts(container: HTMLElement, keepPreviousPageLastLine = 
 
 /** 章节/字号/图片等改变真实排版后主动丢弃缓存。 */
 export function invalidateReaderPageLayoutCache(container: HTMLElement | null | undefined) {
-  if (container) lineBoxCaches.delete(container)
+  if (!container) return
+  lineBoxCaches.delete(container)
+  pageStartCaches.delete(container)
 }
 
 /** 在页起点序列上找下一页或上一页；没有下一个页起点时返回 null。 */
@@ -531,13 +554,19 @@ export function isPageScrollAnimating(container: HTMLElement | null | undefined)
 
 /** 当前可视页底为了保住整行需要裁掉的高度。 */
 export function getReaderPageBottomClip(container: HTMLElement): number {
+  // 连续阅读会同时挂很多章，仍按视口窗口实时取，避免整份已加载内容全扫。
+  // 非连续模式只有当前章：行盒是内容坐标、与 scrollTop 无关，直接用按布局
+  // 签名缓存的结果。`getReaderPageBottomClip` 会在滚动和翻页补间的每一帧被
+  // 调用，不能每帧重新 TreeWalker + getClientRects。
+  const continuous = container.querySelector('.continuous-chapter')
+  const boxes = continuous
+    ? readReaderLineBoxes(container, {
+        top: container.scrollTop - container.clientHeight,
+        bottom: container.scrollTop + container.clientHeight * 1.5,
+      }, 0)
+    : getCachedReaderLineBoxes(container)
   return findReaderPageBottomClip(
-    // 实时测量，但只取当前页附近的章节：补间每帧都会调用，
-    // 全量扫描在连续阅读加载几十章后会把单帧拖到十几毫秒。
-    readReaderLineBoxes(container, {
-      top: container.scrollTop - container.clientHeight,
-      bottom: container.scrollTop + container.clientHeight * 1.5,
-    }, 0),
+    boxes,
     container.scrollTop,
     container.clientHeight,
   )

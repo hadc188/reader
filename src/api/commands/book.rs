@@ -1832,44 +1832,6 @@ pub async fn set_book_source(
         .await?
         .ok_or_else(|| AppError::BadRequest("书源不存在".to_string()))?;
 
-    // 旧目录地址要在清空 toc_url 之前记下：换源后用它读取旧章节列表，
-    // 把已经下载的正文按新源章节地址重映射。
-    let old_toc_url = updated
-        .toc_url
-        .clone()
-        .filter(|url| !url.trim().is_empty())
-        .unwrap_or_else(|| old_book_url.clone());
-    let mut old_chapters = state
-        .book_service
-        .load_chapter_list_cache(&user_ns, &old_toc_url)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    if old_chapters.is_empty() {
-        // 目录缓存可能已被清理，但缓存清单里仍保留章节地址与标题；
-        // 用清单兜底，换源后才知道该把哪些正文改名。
-        if let Ok(Some(manifest)) = state
-            .book_service
-            .load_cache_manifest(&user_ns, &old_book_url)
-            .await
-        {
-            old_chapters = manifest
-                .chapters
-                .into_iter()
-                // 只把确实缓存过的章节作为迁移候选，避免历史残留条目乱搬正文。
-                .filter(|chapter| chapter.cached)
-                .map(|chapter| BookChapter {
-                    title: chapter.title,
-                    url: chapter.url,
-                    index: chapter.index,
-                    is_volume: chapter.is_volume,
-                    ..BookChapter::default()
-                })
-                .collect();
-        }
-    }
-
     updated.book_url = new_book_url.clone();
     updated.origin = new_source.book_source_url.clone();
     updated.origin_name = Some(new_source.book_source_name.clone());
@@ -1918,51 +1880,19 @@ pub async fn set_book_source(
     }
 
     let saved = state.book_service.save_book(&user_ns, updated).await?;
-    // 与手机端一致：换源后旧缓存目录整体移到新 bookUrl 下，缓存跟随书走。
-    // bookUrl 未变时无需搬目录，正文仍在这本书自己的缓存目录里。
-    // 旧目录缓存缺失时无法知道旧章节地址，搬过去只会变成不可命中的垃圾文件，
-    // 因此保持原目录不动，交给孤儿缓存回收。
-    let cache_ready = if old_book_url == saved.book_url {
-        true
-    } else if old_chapters.is_empty() {
-        false
-    } else {
-        state
-            .book_service
-            .move_book_cache(
-                &user_ns,
-                &old_book_url,
-                &saved.book_url,
-                &saved.origin,
-                saved.origin_name.as_deref(),
-            )
-            .await
-    };
-    // 正文按章节地址落盘；换源后章节地址通常全变，必须像手机端的
-    // remapContentCache 那样改名，否则缓存虽在却一章都命中不了。
-    if cache_ready && !old_chapters.is_empty() {
-        let new_toc_url = saved
-            .toc_url
-            .clone()
-            .filter(|url| !url.trim().is_empty())
-            .unwrap_or_else(|| saved.book_url.clone());
-        if let Ok(new_chapters) = state
-            .book_service
-            .get_chapter_list(&user_ns, &new_source, &new_toc_url)
-            .await
-        {
-            let moved = state
-                .book_service
-                .remap_chapter_cache(&user_ns, &saved.book_url, &old_chapters, &new_chapters)
-                .await;
-            if moved > 0 {
-                tracing::info!("换源重映射章节缓存 {moved} 章: {}", saved.book_url);
-            }
-        }
-    }
+    // 换源**不迁移、不重映射旧源的正文缓存**（issue #61）。
+    //
+    // 正文缓存是按「bookUrl + 章节地址」落盘的，旧源的章节地址只属于旧源；
+    // 早先这里会把旧缓存目录搬到新 bookUrl 下，再按标题把文件改名到新源的
+    // 章节地址，本意是「已下载的章节换源后还能接着读」。实际效果却是：新源
+    // 目录下的每一次缓存命中读到的都是**旧源**的正文 —— 换源后正文毫无变化，
+    // 用户必须逐章点「刷新」才会重新抓取；旧源本身返回的是登录提示/防盗页时，
+    // 那段错误文本还会跟着标题一路搬到新源，切多少个源看到的都是同一页。
+    //
+    // 缓存退役后留在旧 bookUrl 的目录里：如果用户切回旧源，章节地址重新对上，
+    // 仍可继续离线阅读；没有人认领时由 `clean_orphan_chapter_caches` 回收。
     if old_book_url != saved.book_url {
-        // 只移除旧书架记录。旧缓存目录要么已经改名到新 bookUrl，要么因目标
-        // 已存在而原样保留；这里绝不能走 delete_book 的连带清理去删文件。
+        // 只移除旧书架记录，旧缓存目录原样保留（见上）。
         if let Err(err) = state
             .book_service
             .remove_book_record(&user_ns, &old_book_url)
@@ -1970,7 +1900,8 @@ pub async fn set_book_source(
         {
             tracing::warn!("换源后移除旧书架记录失败: {err}");
         }
-    }    // 换源后为「新书 URL」预置一份可读书源缓存, 包含换源前已知的全部候选。
+    }
+    // 换源后为「新书 URL」预置一份可读书源缓存, 包含换源前已知的全部候选。
     // 否则新书第一次打开换源面板只会触发全新扫描: 热门书可能因部分源搜到
     // 但漏掉发起方源自身被前端过滤, 导致「从 A 换到 B 后 B 看到的不含 A」。
     // 用同一作品的候选集(去重、剔除当前源)预填, 让换源可立即双向看到。

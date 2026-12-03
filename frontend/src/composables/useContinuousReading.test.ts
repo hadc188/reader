@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { useReaderStore } from '../stores/reader'
 import { useAppStore } from '../stores/app'
@@ -117,6 +117,25 @@ describe('hide-read continuous mode advancement', () => {
 
     await pruneReadChapters(store.currentIndex + 1)
     expect(continuousChapters.value.map((chapter) => chapter.index)).toEqual([12])
+  })
+
+  it('换源后清空连读章节，避免继续渲染旧源正文', async () => {
+    const { store, initializeContinuousChapters, continuousChapters } = setupHarness()
+    await initializeContinuousChapters(11, false)
+    await vi.waitFor(() => {
+      expect(continuousChapters.value.map((chapter) => chapter.index)).toEqual([11, 12])
+    })
+
+    // 换源会改写 store.book.bookUrl；旧列表里第 11、12 章的标题与正文仍属于
+    // 旧书源，必须整表作废，否则往下滚会直接看到旧源内容。
+    store.book = {
+      ...store.book!,
+      bookUrl: 'https://example.test/switched-source',
+      origin: 'https://switched-source.test',
+    }
+    await nextTick()
+
+    expect(continuousChapters.value).toEqual([])
   })
 
   it('keeps only two previous chapters when hide-read is off', async () => {

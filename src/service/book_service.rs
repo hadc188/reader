@@ -2925,9 +2925,11 @@ impl BookService {
         Ok(all_content)
     }
 
-    /// 换源迁移：把旧 bookUrl 的章节缓存目录整体移到新 bookUrl 下。
-    /// 与 legado 的 `BookHelp.updateCacheFolder` 一致：缓存跟随这本书走，
-    /// 但不跨书源共享。目标目录已存在时不覆盖，避免两边缓存混在一起。
+    /// 把旧 bookUrl 的章节缓存目录整体移到新 bookUrl 下。
+    ///
+    /// **换源流程不再调用它**（issue #61）：正文属于产生它的书源，跨源搬目录
+    /// 会让新源下的读取持续命中旧源正文，用户换源后必须逐章刷新才能看到新内容。
+    /// 保留这个方法只是给「明确知道两个 bookUrl 指向同一内容」的迁移场景用。
     pub async fn move_book_cache(
         &self,
         user_ns: &str,
@@ -2979,8 +2981,12 @@ impl BookService {
     }
 
     /// 换源重映射：旧源目录里已有的正文按「章节地址相同优先、标题唯一时兜底」
-    /// 改名到新源的章节地址下。与 legado 的 `BookHelp.remapContentCache` 一致，
-    /// 缓存不跨源共享，但同一本书换源后已下载的章节仍能继续读。
+    /// 改名到新源的章节地址下。
+    ///
+    /// **换源流程不再调用它**（issue #61）：按标题匹配只能证明章节名一样，不能
+    /// 证明正文来自同一个源 —— 旧源返回登录提示/防盗页时，这段错误文本会被
+    /// 当成新源的正文一路读下去。缓存应保持按 bookUrl（即按源）隔离。
+    /// 保留这个方法只是给显式的、人工确认过的缓存迁移场景用。
     pub async fn remap_chapter_cache(
         &self,
         user_ns: &str,

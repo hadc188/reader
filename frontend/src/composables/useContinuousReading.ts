@@ -1,4 +1,4 @@
-import { nextTick, ref } from 'vue'
+import { nextTick, ref, watch } from 'vue'
 import type { ComputedRef, Ref } from 'vue'
 import type { useReaderStore } from '../stores/reader'
 import { clearContinuousPageHistory, isPageScrollAnimating, shiftContinuousPageHistory } from '../utils/readerPaging'
@@ -58,6 +58,12 @@ export function useContinuousReading(
   // 用独立的布尔量守重入, 而不是 continuousLoadingNext —— 后者现在带 150ms
   // 延迟显示, 不能兼作"正在填充尾部"的同步标志(否则滚动事件会重复进入本函数)。
   let continuousNextInFlight = false
+
+  // 换书/换源（bookUrl 变化）时整表作废：连读列表里每个章节对象的标题、正文
+  // 与章节地址都属于上一本书（或上一个书源）。store.content 的 watch 只会就
+  // 地改写当前章，紧随其后的预取章节仍会原样显示旧源内容（issue #61：换源后
+  // 往下读还是旧源正文）。等新目录就绪后再由 initializeContinuousChapters 重建。
+  watch(() => store.book?.bookUrl, () => clearContinuousChapters())
 
   function showContinuousNextIndicatorSoon() {
     if (continuousLoadingNext.value || continuousNextIndicatorTimer !== null) return

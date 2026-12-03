@@ -78,11 +78,17 @@ export function dedupeReaderLineBoxes(boxes: readonly ReaderLineBox[]): ReaderLi
   return merged
 }
 
-/** 把真实行盒切成互不跳页的页起点序列。 */
+/** 把真实行盒切成互不跳页的页起点序列。
+ *
+ *  `keepPreviousPageLastLine` 为 true 时，下一页起点从「被页底切断的行」往前
+ *  退到上一页最后一条完整可见行，向下翻页会重复这一行，向上翻页再由页起点
+ *  序列原路返回，不会像负 overlap 那样来回丢行。
+ */
 export function buildReaderPageStarts(
   boxes: readonly ReaderLineBox[],
   viewportHeight: number,
   maxScrollTop: number,
+  keepPreviousPageLastLine = false,
 ): number[] {
   if (!Number.isFinite(viewportHeight) || viewportHeight <= 0 || !Number.isFinite(maxScrollTop) || maxScrollTop <= 0) {
     return [0]
@@ -104,10 +110,21 @@ export function buildReaderPageStarts(
     }
     if (cursor >= boxes.length) break
 
+    let nextTop = boxes[cursor].top
+    if (keepPreviousPageLastLine && cursor > 0) {
+      // cursor 是第一条没完整显示的行；它前面那条就是本页最后一条完整行。
+      // 若那行从页顶之上开始（超高行/页顶落在行中），重复它的行首会把页顶
+      // 拉回当前页之前，所以只接受确实在当前页顶以下的行首。
+      const previous = boxes[cursor - 1]
+      if (previous.top > currentTop + LINE_BOX_EPSILON) {
+        nextTop = previous.top
+      }
+    }
+
     // 超高的行盒无法一页容纳，至少前进一屏，避免目标位置原地踏步。
-    const nextTop = Math.max(
+    nextTop = Math.max(
       currentTop + 1,
-      Math.min(maxScrollTop, boxes[cursor].top > currentTop + 1 ? boxes[cursor].top : currentTop + viewportHeight),
+      Math.min(maxScrollTop, nextTop > currentTop + 1 ? nextTop : currentTop + viewportHeight),
     )
     if (nextTop <= currentTop + 1) break
     starts.push(nextTop)
@@ -232,8 +249,13 @@ function readReaderLineBoxes(
   return dedupeReaderLineBoxes(boxes)
 }
 
-function getReaderPageGeometry(container: HTMLElement): ReaderLineBoxCache {
-  const signature = readerLineBoxSignature(container)
+function getReaderPageGeometry(
+  container: HTMLElement,
+  keepPreviousPageLastLine = false,
+): ReaderLineBoxCache {
+  // 页起点是否重叠属于分页结果的一部分：同一份 DOM，开关切换后不能复用旧
+  // pageStarts，因此把开关也拼进缓存签名。
+  const signature = `${readerLineBoxSignature(container)}|keep-last-line:${keepPreviousPageLastLine ? 1 : 0}`
   const cached = lineBoxCaches.get(container)
   if (cached?.signature === signature) return cached
 
@@ -241,14 +263,14 @@ function getReaderPageGeometry(container: HTMLElement): ReaderLineBoxCache {
   const geometry = {
     signature,
     boxes,
-    pageStarts: buildReaderPageStarts(boxes, container.clientHeight, maxScrollTop(container)),
+    pageStarts: buildReaderPageStarts(boxes, container.clientHeight, maxScrollTop(container), keepPreviousPageLastLine),
   }
   lineBoxCaches.set(container, geometry)
   return geometry
 }
 
-function getReaderPageStarts(container: HTMLElement): number[] {
-  return getReaderPageGeometry(container).pageStarts
+function getReaderPageStarts(container: HTMLElement, keepPreviousPageLastLine = false): number[] {
+  return getReaderPageGeometry(container, keepPreviousPageLastLine).pageStarts
 }
 
 /** 章节/字号/图片等改变真实排版后主动丢弃缓存。 */
@@ -311,9 +333,10 @@ export function findReaderPageTargetFrom(
   container: HTMLElement,
   fromScrollTop: number,
   direction: ReaderPageDirection,
+  keepPreviousPageLastLine = false,
 ): number | null {
   const target = findReaderPageTarget(
-    getReaderPageStarts(container),
+    getReaderPageStarts(container, keepPreviousPageLastLine),
     fromScrollTop,
     direction,
   )
@@ -325,14 +348,14 @@ export function findReaderPageTargetFrom(
  *
  *  连续阅读是多章拼成的长流，没有固定页高。下一页页顶取「页底第一条没有
  *  完整显示的行」，把这行整行留给下一页；页底余量由裁剪兜住。
- *
- *  只读取当前视口前后一到两屏的行盒：连续阅读会同时挂很多章，全量扫描的
- *  getClientRects 在几十章后会让每帧裁剪计算出现十几毫秒的卡顿。
+ *  `keepPreviousPageLastLine` 为 true 时页顶改为退到上一页最后一条完整行，
+ *  与新页首重复一行。只读取当前视口前后一到两屏的行盒，避免全量扫描卡顿。
  */
 export function findContinuousPageTarget(
   container: HTMLElement,
   direction: ReaderPageDirection,
   fromScrollTop: number = container.scrollTop,
+  keepPreviousPageLastLine = false,
 ): number | null {
   if (!Number.isFinite(fromScrollTop)) return null
   const maxScrollTopValue = maxScrollTop(container)
@@ -358,6 +381,7 @@ export function findContinuousPageTarget(
     container.clientHeight,
     maxScrollTopValue,
     direction,
+    keepPreviousPageLastLine,
   )
   if (direction === 'forward' && target !== null && target > fromScrollTop + LINE_BOX_EPSILON) {
     rememberContinuousPageStart(container, fromScrollTop)
@@ -372,6 +396,7 @@ export function pickContinuousPageTarget(
   viewportHeight: number,
   maxScrollTopValue: number,
   direction: ReaderPageDirection,
+  keepPreviousPageLastLine = false,
 ): number | null {
   if (!boxes.length || !Number.isFinite(scrollTop) || !Number.isFinite(viewportHeight) || viewportHeight <= 0) {
     return null
@@ -384,9 +409,28 @@ export function pickContinuousPageTarget(
     // 在页底正好落在行间空隙时，会把最后一条**完整可见**的行也搬到下一页，
     // 读者翻过去先看到重复的一行；前者只搬真正没显示完的行。
     const pageBottom = scrollTop + viewportHeight
+    let lastVisibleTop: number | null = null
     for (const box of boxes) {
-      if (box.top <= scrollTop + LINE_BOX_EPSILON) continue
-      if (box.bottom <= pageBottom + LINE_BOX_EPSILON) continue
+      if (box.top <= scrollTop + LINE_BOX_EPSILON) {
+        // 页顶那一行也是上一页的最后一行候选；但只有它从页顶或页顶以下
+        // 开始、且完整落在页底以内时才记录，避免把半行/页外行当锚点。
+        if (box.bottom <= pageBottom + LINE_BOX_EPSILON && box.top >= scrollTop - LINE_BOX_EPSILON) {
+          lastVisibleTop = box.top
+        }
+        continue
+      }
+      if (box.bottom <= pageBottom + LINE_BOX_EPSILON) {
+        lastVisibleTop = box.top
+        continue
+      }
+
+      // 这里就是页底切断的第一行。保留末行时，页首退到它前面那条完整行；
+      // 如果前面没有可用的行首，或退回去会原地踏步，则维持原来的切行起点。
+      if (keepPreviousPageLastLine
+        && lastVisibleTop !== null
+        && lastVisibleTop > scrollTop + LINE_BOX_EPSILON) {
+        return clamp(lastVisibleTop)
+      }
       return clamp(box.top)
     }
     return null

@@ -141,6 +141,8 @@ export interface ReadConfig {
   pageVerticalPadding: number
   readMethod: '上下滑动' | '左右翻页' | '上下滚动' | '上下滚动2'
   animateDuration: number
+  /** 向下翻页时页首重复上一页最后一行；连续阅读与单章纵向翻页生效。 */
+  keepPreviousPageLastLine: boolean
   /** 自动阅读滚动速度, 像素/秒。 */
   autoScrollSpeed: number
   clickAction: 'next' | 'auto' | 'none'
@@ -201,6 +203,7 @@ const defaultConfig: ReadConfig = {
   pageVerticalPadding: 24,
   readMethod: '上下滑动',
   animateDuration: 300,
+  keepPreviousPageLastLine: false,
   autoScrollSpeed: 30,
   clickAction: 'auto',
   // 两套默认都是「默认三分区」：老用户升级后手感不变。
@@ -303,6 +306,9 @@ function loadConfig(): ReadConfig {
               Math.max(0, Math.round(savedConfig.pageVerticalPadding)),
             )
           : defaultConfig.pageVerticalPadding,
+        keepPreviousPageLastLine: typeof savedConfig.keepPreviousPageLastLine === 'boolean'
+          ? savedConfig.keepPreviousPageLastLine
+          : defaultConfig.keepPreviousPageLastLine,
         autoScrollSpeed: typeof savedConfig.autoScrollSpeed === 'number' && savedConfig.autoScrollSpeed > 0
           ? Math.min(500, Math.max(2, Math.round(savedConfig.autoScrollSpeed)))
           : Math.min(500, Math.max(2, Math.round(legacyAutoScrollSpeed))),

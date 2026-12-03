@@ -3187,12 +3187,13 @@ function scrollPageToDirection(
   // （手动滚动、自动阅读、朗读跳段都会 cancel 这个补间）。
   const fromScrollTop = getPageScrollAnimationTarget(container) ?? container.scrollTop
   // 连续阅读是多章拼成的长流，页高不固定：按真实行盒取"页底第一条没完整
-  // 显示的行"，把它的整行留给下一页；页底余量由裁剪兜住。分页阅读仍走整章
-  // 页起点序列。两者都用 fromScrollTop（而不是 container.scrollTop）：补间
-  // 途中连按时，后者是动画中间值，会把按键吞掉或落回上一页。
+  // 显示的行"，把它的整行留给下一页；开启「保留上一页末行」时下一页页顶
+  // 退到上一条完整行，重复最后一行。分页阅读仍走整章页起点序列，两者都用
+  // fromScrollTop（而不是 container.scrollTop）：补间途中连按时，后者是动画
+  // 中间值，会把按键吞掉或落回上一页。
   const target = isContinuousMode.value
-    ? findContinuousPageTarget(container, direction, fromScrollTop)
-    : findReaderPageTargetFrom(container, fromScrollTop, direction)
+    ? findContinuousPageTarget(container, direction, fromScrollTop, config.value.keepPreviousPageLastLine)
+    : findReaderPageTargetFrom(container, fromScrollTop, direction, config.value.keepPreviousPageLastLine)
   if (target === null) {
     // 已到本章最后一页/第一页。旧页起点历史跨到新章后不再可信。
     if (isContinuousMode.value) {
@@ -4459,6 +4460,16 @@ onUnmounted(() => {
   // 工具栏可见性是持久化的 store 状态: 不清掉的话, 在「工具栏已呼出」的状态下
   // 退出阅读页, 下次进来工具栏会默认展开, 而不是干净的全屏阅读态。
   store.readerControlsVisible = false
+})
+
+// 开关切换后页起点序列会变化，旧的分页缓存和连续阅读页起点历史都不能再用；
+// 否则下一次向上翻会退到旧规则记录的页顶，和当前页首差一行。
+watch(() => config.value.keepPreviousPageLastLine, () => {
+  const container = scrollContainerRef.value
+  clearContinuousPageHistory(container)
+  lastContinuousPageTarget = null
+  invalidateReaderPageLayoutCache(container)
+  updateReaderPageBottomClip(container)
 })
 
 watch(() => config.value.readMethod, async () => {

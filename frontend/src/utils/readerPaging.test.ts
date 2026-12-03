@@ -155,6 +155,15 @@ describe('buildReaderPageStarts', () => {
     expect(buildReaderPageStarts(boxes, 100, 500)).toEqual([0, 84, 181.2, 310, 500])
   })
 
+  it('starts the next page at the previous page last line when keep-last-line is on', () => {
+    // 第二页从 84 开始，页底 184：前三条完整可见，181.2 被切断，所以下一
+    // 页顶从 148.8（上一页最后一条完整行）开始；后续页继续按这个规则推进。
+    const starts = buildReaderPageStarts(boxes, 100, 500, true)
+    expect(starts).toEqual([0, 84, 148.8, 181.2, 310, 500])
+    // 向上翻也按同一序列回退，不能再按旧的非重叠分页反推。
+    expect(findReaderPageTarget(starts, 181.2, 'backward')).toBeCloseTo(148.8)
+  })
+
   it('never goes backwards and always ends at the last scroll position', () => {
     const starts = buildReaderPageStarts(boxes, 100, 500)
     expect(starts[0]).toBe(0)
@@ -214,6 +223,27 @@ describe('findReaderPageBottomClip', () => {
     const next = pickContinuousPageTarget(lines, 100, 326, 8000, 'forward')
     expect(next).toBeCloseTo(430)
     expect(pickContinuousPageTarget(lines, next as number, 326, 8000, 'backward')).toBeCloseTo(100)
+  })
+
+  it('repeats the previous page last line when keep-last-line is on', () => {
+    // 同一个视口：400 是上一页最后一条完整可见行，开启开关后下一页从 400
+    // 开始，与上一页末尾重复一行；不开启时仍从 430 开始。
+    const lines = Array.from({ length: 30 }, (_, i) => ({
+      top: 70 + i * 30,
+      bottom: 70 + i * 30 + 24,
+    }))
+    expect(pickContinuousPageTarget(lines, 100, 326, 8000, 'forward', true)).toBeCloseTo(400)
+    expect(pickContinuousPageTarget(lines, 100, 326, 8000, 'forward', false)).toBeCloseTo(430)
+  })
+
+  it('falls back to the cut line when there is no previous line to repeat', () => {
+    const lines = [
+      { top: 10, bottom: 34 },
+      { top: 40, bottom: 64 },
+    ]
+    // 第一页从 0 开始，第一条行首在 10，页底 20 已经进入这一行；没有
+    // 上一页可重复的行，仍从被切断的这一行开始。
+    expect(pickContinuousPageTarget(lines, 0, 20, 8000, 'forward', true)).toBeCloseTo(10)
   })
 
   it('returns to the content top instead of the first line start when paging back from page one', () => {

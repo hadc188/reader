@@ -554,6 +554,18 @@
               </span>
             </div>
           </div>
+          <div v-if="config.readMethod !== '左右翻页'" class="setting-row">
+            <label>保留上一页末行</label>
+            <div class="switch-line">
+              <button
+                class="switch"
+                role="switch"
+                :aria-checked="config.keepPreviousPageLastLine"
+                :class="{ on: config.keepPreviousPageLastLine }"
+                @click="store.updateConfig('keepPreviousPageLastLine', !config.keepPreviousPageLastLine)"
+              ></button>
+            </div>
+          </div>
         </div>
       </div>
 

@@ -17,9 +17,14 @@
             <h2 class="edit-form-title">编辑书籍信息</h2>
 
             <div class="edit-cover-block">
-              <div class="edit-cover" :class="{ empty: !coverSrc }">
-                <img v-if="coverSrc" :src="coverSrc" :alt="draft.name" @error="coverFailed = true">
-                <span v-else class="edit-cover-empty">无封面</span>
+              <div class="edit-cover" :class="{ empty: !coverRawUrl }">
+                <BookCover
+                  :name="draft.name"
+                  :author="draft.author"
+                  :cover-url="coverRawUrl"
+                  :origin="coverOrigin"
+                  variant="card"
+                />
               </div>
               <div class="edit-cover-side">
                 <div class="edit-cover-buttons">
@@ -86,15 +91,13 @@
           <!-- Book Header -->
           <div class="book-header">
             <div class="book-cover-lg">
-              <img
-                v-if="coverSrc"
-                :src="coverSrc"
-                :alt="displayBook.name"
-                @error="coverFailed = true"
+              <BookCover
+                :name="displayBook.name"
+                :author="displayBook.author"
+                :cover-url="coverRawUrl"
+                :origin="coverOrigin"
+                variant="large"
               />
-              <div v-else class="cover-placeholder-lg">
-                <span>{{ displayBook.name }}</span>
-              </div>
             </div>
             <div class="book-header-info">
               <h2>{{ displayBook.name }}</h2>
@@ -345,7 +348,8 @@
 <script setup lang="ts">
 import { ref, watch, computed, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
-import { getCoverUrl, getChapterList, saveBook, setBookSource, getBookInfo } from '../api/bookshelf'
+import { getChapterList, saveBook, setBookSource, getBookInfo } from '../api/bookshelf'
+import BookCover from './BookCover.vue'
 import { getAvailableBookSourceSSE } from '../api/search'
 import { deleteBookSource } from '../api/source'
 import type { SseLike } from '../api/sse'
@@ -419,7 +423,6 @@ const shelfStore = useBookshelfStore()
 const sourceStore = useSourceStore()
 const appStore = useAppStore()
 
-const coverFailed = ref(false)
 const chapters = ref<BookChapter[]>([])
 const chaptersLoading = ref(false)
 const showAllChapters = ref(false)
@@ -460,21 +463,22 @@ const detailKey = computed(() => {
  *  所以保存后必须自己记住新值, 否则弹窗仍显示旧书名/旧封面, 看起来像没保存。 */
 const savedOverride = ref<BookEditDraft | null>(null)
 
-const coverSrc = computed(() => {
-  if (coverFailed.value || !props.book) return ''
+/** 传给 BookCover 的原始封面地址，reader 协议转换与加载失败兜底都在组件里。 */
+const coverOrigin = computed(() => props.book?.origin || '')
+
+const coverRawUrl = computed(() => {
+  if (!props.book) return ''
   // 编辑态读草稿(选完图立刻能看到); 非编辑态优先用刚保存的结果。
   //
   // 注意 `savedOverride` 的存在性要单独判, 不能把它的 `customCoverUrl` 混进 OR 链:
   // 用户点「恢复原始封面」时保存的是**空串**(表示回落到书源封面), 空串是 falsy,
   // 会被 `||` 跳过而回落到 `props.book.customCoverUrl` —— 那正是刚被删除的旧封面
-  // 文件, 图片 404 → 显示「无封面」, 用户刚点完还原却看不到书源封面。
-  const url = isEditing.value
-    ? (draft.value.customCoverUrl || props.book.coverUrl || detailCover.value)
+  // 文件, 图片 404 → 显示文字兜底, 用户刚点完还原却看不到书源封面。
+  return isEditing.value
+    ? (draft.value.customCoverUrl || props.book.coverUrl || detailCover.value || '')
     : savedOverride.value
-    ? (savedOverride.value.customCoverUrl || props.book.coverUrl || detailCover.value)
-    : ((props.book as Book).customCoverUrl || props.book.coverUrl || detailCover.value)
-  // 带上书源地址: 加密封面要靠它反查 `coverDecodeJs`（issue #23）。
-  return url ? getCoverUrl(url, props.book.origin) : ''
+    ? (savedOverride.value.customCoverUrl || props.book.coverUrl || detailCover.value || '')
+    : ((props.book as Book).customCoverUrl || props.book.coverUrl || detailCover.value || '')
 })
 
 const displayChapters = computed(() => {
@@ -628,7 +632,6 @@ function canonicalSourceOrigin(origin: string): string {
 
 function resetDetailState() {
   closeSourceSSE()
-  coverFailed.value = false
   showAllChapters.value = false
   chapters.value = []
   sourceCandidates.value = []
@@ -654,7 +657,6 @@ async function loadDetailIntro(loadId: number, bookKey: string) {
     if (!isCurrentDetail(loadId, bookKey)) return
     if (info?.coverUrl && !b.coverUrl) {
       detailCover.value = info.coverUrl
-      coverFailed.value = false
     }
     if (info?.intro) detailIntro.value = info.intro
   } catch {
@@ -1184,7 +1186,6 @@ function startEdit() {
   editBaseline.value = baseline
   draft.value = { ...baseline }
   pendingCoverUploads.value = []
-  coverFailed.value = false
   isEditing.value = true
 }
 
@@ -1196,7 +1197,6 @@ function revertEdit() {
   const shelfBook = findShelfBook()
   if (!shelfBook) return
   draft.value = resolveRevertDraft(shelfBook, editBaseline.value)
-  coverFailed.value = false
 }
 
 function cancelEdit() {
@@ -1209,7 +1209,6 @@ function cancelEdit() {
 /** 恢复书源自带的封面: 清空自定义封面即可回落到 coverUrl。 */
 function resetCover() {
   draft.value.customCoverUrl = ''
-  coverFailed.value = false
 }
 
 async function handleCoverFileChange(event: Event) {
@@ -1230,7 +1229,6 @@ async function handleCoverFileChange(event: Event) {
     const url = await uploadBookCover(file)
     draft.value.customCoverUrl = url
     pendingCoverUploads.value = [...pendingCoverUploads.value, url]
-    coverFailed.value = false
   } catch (error) {
     appStore.showToast((error as Error).message || '封面上传失败', 'error')
   } finally {
@@ -1511,26 +1509,6 @@ async function removeFromShelf() {
   overflow: hidden;
   background: var(--color-bg-sunken);
   box-shadow: var(--shadow-md);
-}
-
-.book-cover-lg img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-
-.cover-placeholder-lg {
-  width: 100%;
-  height: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: linear-gradient(135deg, var(--color-primary-bg), var(--color-bg-sunken));
-  padding: var(--space-3);
-  text-align: center;
-  font-size: var(--text-sm);
-  font-weight: 600;
-  color: var(--color-primary);
 }
 
 .book-header-info {
@@ -2071,20 +2049,8 @@ async function removeFromShelf() {
   justify-content: center;
 }
 
-.edit-cover img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
-
 .edit-cover.empty {
   border-style: dashed;
-}
-
-.edit-cover-empty {
-  font-size: var(--text-xs);
-  color: var(--color-text-tertiary);
 }
 
 .edit-cover-side {

@@ -16,18 +16,13 @@
           <path d="M18 6 6 18M6 6l12 12" />
         </svg>
       </button>
-      <img
-        v-if="coverSrc"
-        :src="coverSrc"
-        :alt="book.name"
-        class="cover-img"
-        loading="lazy"
-        @error="coverFailed = true"
+      <BookCover
+        :name="book.name"
+        :author="book.author"
+        :cover-url="rawCoverUrl"
+        :origin="asBook.origin"
+        variant="card"
       />
-      <div v-else class="cover-placeholder">
-        <span class="cover-title">{{ book.name }}</span>
-        <span class="cover-author">{{ book.author }}</span>
-      </div>
 
       <!-- Unread badge -->
       <div v-if="unreadCount > 0 && !editMode" class="unread-badge">
@@ -95,8 +90,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { getCoverUrl } from '../api/bookshelf'
+import { computed } from 'vue'
+import BookCover from './BookCover.vue'
 import { isLocalBook } from '../utils/localBook'
 import type { Book, SearchBook } from '../types'
 
@@ -134,17 +129,14 @@ function handleCoverClick() {
   }
 }
 
-const coverFailed = ref(false)
-
 const asBook = computed(() => props.book as Book)
 const asSearchBook = computed(() => props.book as SearchBook)
 
-const coverSrc = computed(() => {
-  if (coverFailed.value) return ''
-  const url = (props.book as Book).customCoverUrl || props.book.coverUrl
-  if (!url) return ''
-  // 带上书源地址: 加密封面要靠它反查 `coverDecodeJs`（issue #23）。
-  return getCoverUrl(url, asBook.value.origin)
+/** 传给 BookCover 的原始封面地址；自定义封面优先于书源自带封面。
+ *  reader 协议转换与加载失败兜底都由 BookCover 统一处理。 */
+const rawCoverUrl = computed(() => {
+  const book = props.book as Book
+  return book.customCoverUrl || book.coverUrl || ''
 })
 
 const unreadCount = computed(() => {
@@ -246,43 +238,6 @@ const sourceCount = computed(() => {
   width: 13px;
   background: linear-gradient(90deg, rgba(0, 0, 0, 0.16), transparent);
   pointer-events: none;
-}
-
-.cover-img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-
-.cover-placeholder {
-  width: 100%;
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  padding: var(--space-2);
-  background:
-    linear-gradient(160deg, rgba(var(--color-primary-rgb), 0.12), rgba(52, 127, 146, 0.08)),
-    var(--color-bg-sunken);
-  text-align: center;
-  gap: var(--space-1);
-}
-
-.cover-title {
-  font-size: var(--text-xs);
-  font-weight: 600;
-  color: var(--color-primary);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  line-height: var(--leading-tight);
-}
-
-.cover-author {
-  font-size: 10px;
-  color: var(--color-text-tertiary);
 }
 
 .unread-badge {

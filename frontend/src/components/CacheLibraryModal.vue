@@ -75,8 +75,15 @@
                   type="button"
                   @click="selectBook(item.bookUrl)"
                 >
-                  <img v-if="coverOf(item)" class="cl-cover" :src="coverOf(item)" alt="" loading="lazy" />
-                  <span v-else class="cl-cover cl-cover-empty">{{ item.name.slice(0, 1) }}</span>
+                  <span class="cl-cover">
+                    <BookCover
+                      :name="item.name"
+                      :author="item.author"
+                      :cover-url="item.coverUrl"
+                      :origin="item.origin"
+                      variant="mini"
+                    />
+                  </span>
                   <span class="cl-book-main">
                     <span class="cl-book-top">
                       <span class="cl-book-name">{{ item.name }}</span>
@@ -110,8 +117,15 @@
 
               <template v-if="selected">
                 <div class="cl-book-head">
-                  <img v-if="coverOf(selected)" class="cl-detail-cover" :src="coverOf(selected)" alt="" />
-                  <span v-else class="cl-detail-cover cl-cover-empty">{{ selected.name.slice(0, 1) }}</span>
+                  <span class="cl-cover cl-detail-cover">
+                    <BookCover
+                      :name="selected.name"
+                      :author="selected.author"
+                      :cover-url="selected.coverUrl"
+                      :origin="selected.origin"
+                      variant="detail"
+                    />
+                  </span>
                   <div class="cl-book-head-text">
                     <h3>{{ selected.name }}</h3>
                     <p>
@@ -295,7 +309,8 @@
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { useAppStore } from '../stores/app'
 import { useBookshelfStore } from '../stores/bookshelf'
-import { deleteBookCache, getCoverUrl } from '../api/bookshelf'
+import { deleteBookCache } from '../api/bookshelf'
+import BookCover from './BookCover.vue'
 import { cacheBookSSE, cancelCacheBook, getCacheManifest, getCacheOverview } from '../api/cache'
 import type { CacheBookOverview, CacheChapterEntry, CacheFailedEntry, CacheManifest } from '../types'
 import type { SseLike } from '../api/sse'
@@ -498,10 +513,6 @@ function chipClass(book: CacheBookOverview) {
   if (isComplete(book)) return 'is-done'
   if (book.failedCount > 0) return 'is-fail'
   return 'is-idle'
-}
-
-function coverOf(book: CacheBookOverview) {
-  return book.coverUrl ? getCoverUrl(book.coverUrl, book.origin) : ''
 }
 
 function formatSize(bytes: number) {
@@ -1128,19 +1139,13 @@ onUnmounted(() => {
 }
 
 .cl-cover {
+  display: block;
   flex: 0 0 auto;
   width: 44px;
   height: 60px;
   border-radius: 6px;
-  object-fit: cover;
+  overflow: hidden;
   background: var(--color-bg-active);
-}
-
-.cl-cover-empty {
-  display: grid;
-  place-items: center;
-  font-size: 16px;
-  color: var(--color-text-tertiary);
 }
 
 .cl-book-main {
@@ -1329,11 +1334,12 @@ onUnmounted(() => {
 }
 
 .cl-detail-cover {
+  display: block;
   flex: 0 0 auto;
   width: 54px;
   height: 74px;
   border-radius: 7px;
-  object-fit: cover;
+  overflow: hidden;
   background: var(--color-bg-active);
 }
 

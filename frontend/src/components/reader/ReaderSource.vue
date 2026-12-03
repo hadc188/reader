@@ -63,8 +63,15 @@
       -->
       <div v-if="store.book" class="book-brief">
         <div class="book-brief-cover">
-          <img v-if="store.book.coverUrl" :src="getCoverUrl(store.book.coverUrl, store.book.origin)" :alt="store.book.name">
-          <div v-else class="book-brief-placeholder">{{ store.book.name.slice(0, 1) }}</div>
+          <BookCover
+            :name="store.book.name"
+            :author="store.book.author"
+            :cover-url="store.book.customCoverUrl || store.book.coverUrl"
+            :origin="store.book.origin"
+            variant="detail"
+            :paper="theme.popup"
+            :ink="theme.fontColor"
+          />
         </div>
         <div class="book-brief-main">
           <div class="book-brief-title">{{ store.book.name }}</div>
@@ -206,7 +213,8 @@ import { useSourceStore } from '../../stores/source'
 import { getAvailableBookSourceSSE } from '../../api/search'
 import { deleteBookSource } from '../../api/source'
 import type { SseLike } from '../../api/sse'
-import { getBookInfo, getCoverUrl } from '../../api/bookshelf'
+import { getBookInfo } from '../../api/bookshelf'
+import BookCover from '../BookCover.vue'
 import { isLocalBook } from '../../utils/localBook'
 import { showContextMenu } from '../../composables/useContextMenu'
 import { matchesSourceSwitchTitle, mergeSourceCandidates, normalizeSourceSwitchAuthor, sourceCandidateKey } from '../../utils/searchRank'
@@ -864,24 +872,6 @@ async function handleSwitch(res: SearchBook) {
   border-radius: 9px;
   overflow: hidden;
   background: rgba(0, 0, 0, 0.06);
-}
-
-.book-brief-cover img,
-.book-brief-placeholder {
-  width: 100%;
-  height: 100%;
-}
-
-.book-brief-cover img {
-  object-fit: cover;
-}
-
-.book-brief-placeholder {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 20px;
-  font-weight: 700;
 }
 
 .book-brief-main {

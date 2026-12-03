@@ -15,8 +15,17 @@
         :class="{ current: book.bookUrl === readerStore.book?.bookUrl }"
         @click="openBook(book)"
       >
-        <img v-if="shelfCover(book)" :src="shelfCover(book)" class="book-cover" />
-        <div v-else class="book-cover placeholder">无封面</div>
+        <div class="book-cover-slot">
+          <BookCover
+            :name="book.name"
+            :author="book.author"
+            :cover-url="book.customCoverUrl || book.coverUrl"
+            :origin="book.origin"
+            variant="list"
+            :paper="theme.popup"
+            :ink="theme.fontColor"
+          />
+        </div>
         
         <div class="book-info">
           <div class="book-title">{{ book.name }}</div>
@@ -34,7 +43,7 @@
 import { computed } from 'vue'
 import { useBookshelfStore } from '../../stores/bookshelf'
 import { useReaderStore } from '../../stores/reader'
-import { getCoverUrl } from '../../api/bookshelf'
+import BookCover from '../BookCover.vue'
 import type { Book } from '../../types'
 const store = useBookshelfStore()
 const readerStore = useReaderStore()
@@ -42,11 +51,6 @@ const theme = computed(() => readerStore.chromeTheme)
 
 if (!store.books.length) {
   store.fetchBooks()
-}
-
-/** 书架项的封面: 自定义封面优先于书源自带封面, 与书架页 BookCard 保持一致。 */
-function shelfCover(book: Book) {
-  return getCoverUrl(book.customCoverUrl || book.coverUrl, book.origin)
 }
 
 async function openBook(book: Book) {
@@ -128,22 +132,14 @@ async function openBook(book: Book) {
   background: rgba(201, 127, 58, 0.08); /* primary slight tint */
 }
 
-.book-cover {
+.book-cover-slot {
   width: 48px;
   height: 64px;
-  object-fit: cover;
   border-radius: 4px;
   flex-shrink: 0;
+  overflow: hidden;
+  background: rgba(0, 0, 0, 0.06);
   box-shadow: 0 2px 6px rgba(0,0,0,0.1);
-}
-
-.book-cover.placeholder {
-  background: rgba(0,0,0,0.1);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 11px;
-  color: rgba(0,0,0,0.4);
 }
 
 .book-info {

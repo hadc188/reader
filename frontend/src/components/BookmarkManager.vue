@@ -122,7 +122,16 @@
               <section v-for="group in filteredGroups" :key="group.key" class="bookmark-group">
                 <header class="group-header">
                   <div class="book-identity">
-                    <img v-if="group.coverUrl" :src="group.coverUrl" alt="" class="book-cover">
+                    <span class="bookmark-cover">
+                      <BookCover
+                        :name="group.bookName"
+                        :author="group.bookAuthor"
+                        :cover-url="group.coverUrl"
+                        :origin="group.coverOrigin"
+                        variant="mini"
+                        :show-author="false"
+                      />
+                    </span>
                     <button
                       v-if="manageMode"
                       class="group-check"
@@ -217,7 +226,7 @@ import {
   getBookmarks,
   saveBookmarkExportAs,
 } from '../api/bookmark'
-import { getCoverUrl } from '../api/bookshelf'
+import BookCover from './BookCover.vue'
 import { useAppStore } from '../stores/app'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useReaderStore } from '../stores/reader'
@@ -243,6 +252,7 @@ interface BookmarkGroup {
   bookName: string
   bookAuthor: string
   coverUrl: string
+  coverOrigin: string
   inShelf: boolean
   book?: Book
   items: Bookmark[]
@@ -297,7 +307,8 @@ const groups = computed<BookmarkGroup[]>(() => {
       key,
       bookName: items[0]?.bookName || '未知书籍',
       bookAuthor: items[0]?.bookAuthor || '',
-      coverUrl: getCoverUrl(book?.customCoverUrl || book?.coverUrl, book?.origin),
+      coverUrl: book?.customCoverUrl || book?.coverUrl || '',
+      coverOrigin: book?.origin || '',
       inShelf: Boolean(book),
       book,
       items,
@@ -799,12 +810,13 @@ async function downloadExport(format: 'json' | 'md') {
   min-width: 0;
 }
 
-.book-cover {
+.bookmark-cover {
+  display: block;
   width: 30px;
   height: 40px;
   flex: 0 0 auto;
   border-radius: 4px;
-  object-fit: cover;
+  overflow: hidden;
   background: var(--color-bg-hover);
 }
 

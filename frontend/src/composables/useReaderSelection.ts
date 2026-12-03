@@ -254,8 +254,7 @@ export function useReaderSelection(
     const text = explicitText || activeSelectionText.value || selection?.toString().trim() || ''
     if (!text) return
     try {
-      const pos = scrollContainerRef.value?.scrollTop || 0
-      await store.addBookmark(pos, text)
+      await store.addBookmark(text)
       selection?.removeAllRanges()
       activeSelectionText.value = ''
       hideSelectionMenu()

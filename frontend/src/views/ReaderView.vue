@@ -3337,7 +3337,7 @@ async function bookmarkContextSelection() {
     return
   }
   try {
-    await store.addBookmark(scrollContainerRef.value?.scrollTop || 0)
+    await store.addBookmark()
     appStore.showToast('已添加当前页书签', 'success')
   } catch {
     appStore.showToast('加入书签失败', 'error')
@@ -3494,7 +3494,7 @@ function runClickAreaAction(action: ClickAreaAction) {
       void nextChapter()
       return
     case 'bookmark':
-      void store.addBookmark(scrollContainerRef.value?.scrollTop || 0)
+      void store.addBookmark()
         .then(() => appStore.showToast('已添加当前页书签', 'success'))
         .catch(() => appStore.showToast('加入书签失败', 'error'))
       return

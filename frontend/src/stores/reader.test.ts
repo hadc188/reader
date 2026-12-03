@@ -11,6 +11,7 @@ import {
   type ContentLoadStage,
 } from '../api/bookshelf'
 import { syncLegadoBookProgress, uploadLegadoBookProgress } from '../api/webdav'
+import { getBookmarks, saveBookmark } from '../api/bookmark'
 import { requestOpenAISpeechAudio } from '../utils/openaiSpeech'
 
 vi.mock('../api/bookshelf', () => ({
@@ -2414,5 +2415,74 @@ describe('reader switching book source', () => {
     // 没换成：面板还开着，用户可以继续挑别的源。
     expect(readerStore.activePanel).toBe('source')
     expect(appStore.toasts.some((toast) => toast.message.includes('切换失败'))).toBe(true)
+  })
+})
+
+describe('reader bookmark position', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    const storage = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      getItem: vi.fn((key: string) => storage.get(key) ?? null),
+      setItem: vi.fn((key: string, value: string) => storage.set(key, value)),
+      removeItem: vi.fn((key: string) => storage.delete(key)),
+      clear: vi.fn(() => storage.clear()),
+    })
+    vi.stubGlobal('window', {
+      setTimeout: (handler: () => void, ms?: number) => setTimeout(handler, ms),
+      clearTimeout: (id: number) => clearTimeout(id),
+    })
+    vi.mocked(saveBookmark).mockReset()
+    vi.mocked(saveBookmark).mockResolvedValue('')
+    vi.mocked(getBookmarks).mockReset()
+    vi.mocked(getBookmarks).mockResolvedValue([])
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('stores the bookmark position as a 0..10000 ratio instead of a pixel offset', async () => {
+    const readerStore = useReaderStore()
+    readerStore.book = {
+      name: '测试书籍',
+      author: '测试作者',
+      origin: 'test-source',
+      bookUrl: 'https://example.test/book',
+    }
+    readerStore.chapters = [{ title: '第一章', url: 'chapter-0', index: 0 }]
+    readerStore.content = '<p>正文内容</p>'
+    readerStore.setChapterScrollProgress(0.42345)
+
+    // 落库位置必须是 0..10000 的整数比例：像素既会带小数（i32 反序列化失败，
+    // 用户看到「加入书签失败」），打开书签时也会被当成 `像素 / 10000` 而跳偏。
+    await readerStore.addBookmark()
+
+    expect(vi.mocked(saveBookmark)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(saveBookmark).mock.calls[0][0]).toMatchObject({
+      chapterPos: 4235,
+      chapterIndex: 0,
+      chapterName: '第一章',
+    })
+  })
+
+  it('keeps the selected text when a selection bookmark is added', async () => {
+    const readerStore = useReaderStore()
+    readerStore.book = {
+      name: '测试书籍',
+      author: '测试作者',
+      origin: 'test-source',
+      bookUrl: 'https://example.test/book',
+    }
+    readerStore.chapters = [{ title: '第一章', url: 'chapter-0', index: 0 }]
+    readerStore.content = '<p>正文内容</p>'
+    readerStore.setChapterScrollProgress(0.5)
+
+    await readerStore.addBookmark('选中的句子')
+
+    expect(vi.mocked(saveBookmark).mock.calls[0][0]).toMatchObject({
+      chapterPos: 5000,
+      bookText: '选中的句子',
+    })
   })
 })

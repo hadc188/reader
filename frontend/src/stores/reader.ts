@@ -90,6 +90,8 @@ const READER_BACKGROUND_IMAGE_KEY = 'reader-background-image'
 /** 阅读页专属背景图: 与桌面背景图分开, 互不覆盖。 */
 const READER_PAGE_BACKGROUND_IMAGE_KEY = 'reader-page-background-image'
 const SERVER_PROGRESS_SCALE = 10000
+/** 书签章内位置的比例刻度：0..10000，与 Legado 书签及 `normalizeBookmarkPosition` 一致。 */
+const BOOKMARK_POSITION_SCALE = 10000
 // 目录自动检查: 打开书后台静默检查的节流间隔 / 读到末章再翻页触发的检查节流间隔
 const TOC_OPEN_CHECK_INTERVAL_MS = 30 * 60 * 1000
 export const TOC_END_CHECK_INTERVAL_MS = 60 * 1000
@@ -4603,14 +4605,31 @@ export const useReaderStore = defineStore('reader', () => {
     } catch { /* ignore */ }
   }
 
-  async function addBookmark(pos: number = 0, snippet: string = '') {
+  /**
+   * 书签的章内位置按 Legado 的 0..10000 比例落库（与 `durChapterPos`、
+   * `normalizeBookmarkPosition` 同一套约定）。
+   *
+   * 不能直接存 `scrollTop`：它是像素，既带小数（翻页补间每帧写入的是插值，
+   * 高 DPI 下浏览器也按小数保存滚动偏移），又和读取方的比例约定对不上 ——
+   * 存像素时 Rust 侧 `chapter_pos: i32` 会因浮点反序列化失败拒掉整条书签
+   * （用户看到「加入书签失败」）；就算取整落库，打开书签也会按
+   * `像素 / 10000` 解码，落到章首附近或章尾。
+   */
+  function encodeBookmarkPosition(progress: number): number {
+    if (!Number.isFinite(progress)) return 0
+    return Math.round(Math.max(0, Math.min(1, progress)) * BOOKMARK_POSITION_SCALE)
+  }
+
+  async function addBookmark(snippet: string = '') {
     if (!book.value || !currentChapter.value) return
     const b: Bookmark = {
       bookName: book.value.name,
       bookAuthor: book.value.author,
       chapterIndex: currentIndex.value,
       chapterName: currentChapter.value.title,
-      chapterPos: pos,
+      // 进度由 handleScroll / syncHorizontalPageState 实时维护，三种阅读模式
+      // （纵向滚动、左右翻页、连续阅读）都覆盖；调用方不再各自传 scrollTop。
+      chapterPos: encodeBookmarkPosition(chapterScrollProgress.value),
       bookText: snippet
         || stripInvisibleMarkup(content.value).slice(0, 50).replace(/<[^>]+>/g, ''),
       time: Date.now(),

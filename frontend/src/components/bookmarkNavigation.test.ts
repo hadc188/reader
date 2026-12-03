@@ -8,6 +8,8 @@ describe('normalizeBookmarkPosition', () => {
 
   it('decodes Legado bookmark positions stored on a 0..10000 scale', () => {
     expect(normalizeBookmarkPosition(5000)).toBe(0.5)
+    // 1 是 0..10000 里的 0.01%，不能被旧的小数分支当成 100%。
+    expect(normalizeBookmarkPosition(1)).toBeCloseTo(0.0001, 6)
   })
 
   it('clamps invalid positions to the chapter start or end', () => {

@@ -251,6 +251,7 @@ export interface Bookmark {
   bookName: string
   bookAuthor: string
   chapterIndex?: number
+  /** 章内位置：0..10000 的比例（与 Legado 书签一致，0 表示章首）。 */
   chapterPos?: number
   chapterName?: string
   bookText?: string

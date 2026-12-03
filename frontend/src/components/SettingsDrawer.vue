@@ -285,14 +285,23 @@
             <div class="shortcut-card">
               <div class="shortcut-row">
                 <div class="setting-switch-copy">
-                  <span>标题栏快捷键</span>
+                  <span>隐藏标题栏</span>
                 </div>
+                <button
+                  class="switch-control"
+                  :class="{ on: appStore.hideTitlebar }"
+                  type="button"
+                  role="switch"
+                  :aria-checked="appStore.hideTitlebar"
+                  aria-label="隐藏标题栏"
+                  @click="appStore.toggleTitlebar()"
+                ><span></span></button>
               </div>
               <button
                 class="boss-key-recorder"
                 :class="{ recording: recordingTitlebarShortcut }"
                 type="button"
-                aria-label="切换标题栏快捷键"
+                aria-label="隐藏标题栏快捷键"
                 @click="startTitlebarRecording"
                 @keydown="recordTitlebarShortcut"
                 @blur="recordingTitlebarShortcut = false"
@@ -909,7 +918,7 @@ function recordTitlebarShortcut(event: KeyboardEvent) {
     event,
     recordingTitlebarShortcut,
     appStore.setTitlebarShortcut,
-    '标题栏快捷键已更新',
+    '隐藏标题栏快捷键已更新',
   )
 }
 

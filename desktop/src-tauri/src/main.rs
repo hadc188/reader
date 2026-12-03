@@ -23,6 +23,9 @@ use tauri::{
     App, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 
+const MAIN_WINDOW_LABEL: &str = "main";
+const TRAY_ID: &str = "reader-tray";
+
 /// Hosts allowed to navigate / open a new window inside the app webview:
 /// the application origins themselves plus the login page family and the
 /// third-party OAuth hosts (QQ/WeChat/captcha).
@@ -153,7 +156,7 @@ fn main() {
             }
 
             // Surface the existing window instead of starting a second instance.
-            if let Some(window) = app.get_webview_window("main") {
+            if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
                 show_main_window(&window);
             }
         }))
@@ -177,13 +180,22 @@ fn main() {
         }
     };
 
-    app.run(|app_handle, event| {
+    app.run(|app_handle, event| match event {
         // 退出前补写最后一次窗口变化, 否则刚调整完尺寸就退出的用户会丢失它。
-        if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
-            if let Some(window) = app_handle.get_webview_window("main") {
+        tauri::RunEvent::ExitRequested { .. } => {
+            if let Some(window) = app_handle.get_webview_window(MAIN_WINDOW_LABEL) {
                 persist_window_state(app_handle, &window, true);
             }
+            // 不依赖 `cleanup_before_exit` 的时序：在事件循环真正退出前先摘掉托盘，
+            // 让 tray-icon 的 Drop 执行 `NIM_DELETE`，避免 Explorer 留下幽灵图标。
+            remove_tray(app_handle);
         }
+        // 事件循环退出时再兜一次：正常窗口关闭已经走 ExitRequested，但
+        // `app.exit` 失败等异常路径只保证走 cleanup，不保证经过前者。
+        tauri::RunEvent::Exit => {
+            remove_tray(app_handle);
+        }
+        _ => {}
     });
 }
 
@@ -262,16 +274,20 @@ fn start(app: &mut App, paths: &portable::Paths) -> anyhow::Result<()> {
     // 避免用户在 WebView2 还没画出任何内容时看到一块白板 —— 见 reveal。
     let reveal_state = Arc::new(RevealState::default());
 
-    let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-        .title("阅读")
-        .inner_size(InitialGeometry::DEFAULT_WIDTH, InitialGeometry::DEFAULT_HEIGHT)
-        .min_inner_size(min_width, min_height)
-        // 自定义标题栏: 三端都使用自绘标题栏。
-        .decorations(false)
-        .shadow(true)
-        // 阅读页的“窗口不透明度”由透明 WebView2 + CSS 半透明底合成，
-        // 不再依赖整窗 LWA_ALPHA，因此原窗口必须允许透明背景。
-        .transparent(true);
+    let window = WebviewWindowBuilder::new(
+        app,
+        MAIN_WINDOW_LABEL,
+        WebviewUrl::App("index.html".into()),
+    )
+    .title("阅读")
+    .inner_size(InitialGeometry::DEFAULT_WIDTH, InitialGeometry::DEFAULT_HEIGHT)
+    .min_inner_size(min_width, min_height)
+    // 自定义标题栏: 三端都使用自绘标题栏。
+    .decorations(false)
+    .shadow(true)
+    // 阅读页的“窗口不透明度”由透明 WebView2 + CSS 半透明底合成，
+    // 不再依赖整窗 LWA_ALPHA，因此原窗口必须允许透明背景。
+    .transparent(true);
     // WebView2 默认把 profile 放在 `%LOCALAPPDATA%\<identifier>`, 与程序目录
     // 无关 —— 两个便携副本会共用同一份 localStorage(issue #20 第 4 条)。
     // 显式指到数据目录下, 让"拷一个文件夹"真的带走全部状态。
@@ -512,7 +528,7 @@ fn setup_tray(app: &mut App) -> anyhow::Result<()> {
         .item(&quit)
         .build()?;
 
-    let tray = TrayIconBuilder::with_id("reader-tray")
+    let _tray = TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
         .tooltip("阅读")
         .menu(&menu)
@@ -528,28 +544,52 @@ fn setup_tray(app: &mut App) -> anyhow::Result<()> {
                 _ => false,
             };
             if is_left {
-                if let Some(window) = tray.app_handle().get_webview_window("main") {
+                if let Some(window) = tray.app_handle().get_webview_window(MAIN_WINDOW_LABEL) {
                     show_main_window(&window);
                 }
             }
         })
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => {
-                if let Some(window) = app.get_webview_window("main") {
+                if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
                     show_main_window(&window);
                 }
             }
             "quit" => {
+                // 不在这里 remove_tray：当前正处在托盘菜单的事件处理里，
+                // 立刻 DestroyWindow 托盘窗口会和菜单收起过程重入。交给
+                // app.exit(0) 之后的 ExitRequested/Exit 统一处理。
                 app.exit(0);
             }
             _ => {}
         })
         .build(app)?;
 
-    // Keep the tray icon alive for the app's whole lifetime. Dropping the
-    // TrayIcon removes it, but Windows often leaves a stale shell icon whose
-    // context menu is dead — which manifests as a frozen, unclickable tray.
-    Box::leak(Box::new(tray));
-
+    // `build()` 已经把 TrayIcon 的 clone 注册进 app 的 resources_table，
+    // 运行期由它保活，不能在这里 `Box::leak`。
+    //
+    // `Box::leak` 会让最后一份强引用永远不释放：退出时 `cleanup_before_exit`
+    // 清掉 resources_table 里的 clone 后，`tray-icon` 的 Drop 仍然不会执行，
+    // Windows 收不到 `Shell_NotifyIconW(NIM_DELETE)`，Explorer 就会留下一个
+    // “幽灵托盘图标”，直到鼠标划过它才被清理。`remove_tray` 会在退出前显式
+    // 把托盘从 manager/resources_table 里摘出来并 drop，触发同一个
+    // `NIM_DELETE` + `DestroyWindow`。
     Ok(())
+}
+
+/// 退出前移除托盘图标，确保 Windows 收到 `NIM_DELETE`。
+///
+/// `remove_tray_by_id` 只把 TrayIcon 从 Tauri 的 manager/resources_table 里摘出来；
+/// 真正的 `Shell_NotifyIconW(NIM_DELETE)` 发生在返回值的 Drop 里，所以必须在这里
+/// 让返回值落到 `drop`，不能把它继续存到别处或泄漏。这条路径覆盖：
+/// - 窗口关闭后由 Tauri 走 `ExitRequested`；
+/// - 托盘菜单“退出”直接 `app.exit(0)`；
+/// - 更新器退出等其它 `app.exit` 调用。
+///
+/// 注意不要用 `set_visible(false)` 代替：那只是 `NIM_MODIFY + NIS_HIDDEN`，
+/// 图标仍然登记在 shell 里，下次启动还会叠加。
+fn remove_tray(app: &tauri::AppHandle) {
+    if let Some(tray) = app.remove_tray_by_id(TRAY_ID) {
+        drop(tray);
+    }
 }

@@ -224,6 +224,24 @@ export const DEFAULT_HOTKEY_BINDINGS: HotkeyBindings = {
   'Control+f': ['search'],
 }
 
+/** 固定键位: Esc 只属于「返回」, 不可解绑、不可改绑到别的功能。
+ *
+ *  为什么要锁: Esc 既是关闭弹层/回书架的约定键, 又是设置面板「录入按键」的取消键
+ *  (见 ReadSettings 的 handleCaptureKeydown)。一旦被挪作他用, 用户会同时失去
+ *  「返回」和「退出录入」两个操作。
+ *
+ *  注意锁的只是**键**, 不是功能: 「返回」仍可以额外绑到侧键等别的键位 —— 多一个
+ *  返回入口不影响 Esc 的语义, 没必要一起禁掉。与 DEFAULT_HOTKEY_BINDINGS 分开表达,
+ *  因为默认值用户可以改, 固定值不可以。 */
+export const FIXED_HOTKEY_BINDINGS: HotkeyBindings = { Escape: ['back'] }
+
+const FIXED_HOTKEY_KEYS = new Set(Object.keys(FIXED_HOTKEY_BINDINGS))
+
+/** 该键是否被固定(不可解绑、不可改绑)。 */
+export function isFixedHotkeyKey(keyId: string): boolean {
+  return FIXED_HOTKEY_KEYS.has(keyId)
+}
+
 /** 修饰键前缀 + 主键 → 标识。顺序固定(见上), 保证同一组合只有一种写法。 */
 function withModifiers(
   base: string,
@@ -463,6 +481,12 @@ export function normalizeHotkeyBindings(raw: unknown): HotkeyBindings {
     if (!(keyId in source)) result[keyId] = [...DEFAULT_HOTKEY_BINDINGS[keyId]]
   })
 
+  // 固定键最后写入: 存储可能被手工改过(例如把 Esc 绑成别的动作), 一律拉回固定值,
+  // 否则设置界面显示的和运行时生效的会是两套。
+  Object.keys(FIXED_HOTKEY_BINDINGS).forEach((keyId) => {
+    result[keyId] = [...FIXED_HOTKEY_BINDINGS[keyId]]
+  })
+
   return result
 }
 
@@ -533,6 +557,8 @@ export function bindActionToKey(
   keyId: string,
   actionId: HotkeyActionId,
 ): HotkeyBindings {
+  // Esc 是固定键: 既不接受新动作, 也不能被解绑。往别的键上绑「返回」仍然允许。
+  if (isFixedHotkeyKey(keyId)) return bindings
   const current = bindings[keyId] || []
   const rest = current.filter((id) => id !== actionId && id !== 'none')
   return normalizeHotkeyBindings({ ...bindings, [keyId]: [...rest, actionId] })
@@ -544,6 +570,8 @@ export function unbindActionFromKey(
   keyId: string,
   actionId: HotkeyActionId,
 ): HotkeyBindings {
+  // 固定键不能解绑; 绑在别的键上的「返回」照常可以摘掉。
+  if (isFixedHotkeyKey(keyId)) return bindings
   const current = bindings[keyId] || []
   return normalizeHotkeyBindings({ ...bindings, [keyId]: current.filter((id) => id !== actionId) })
 }

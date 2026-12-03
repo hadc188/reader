@@ -1746,6 +1746,27 @@ describe('reader hotkeys', () => {
     expect(readerStore.hotkeyBindings.Escape).toEqual(['back'])
     expect(readerStore.hotkeyBindings.F11).toEqual(['fullscreen'])
   })
+
+  it('locks Esc to 返回 while still letting 返回 live on another key', () => {
+    const readerStore = useReaderStore()
+
+    // Esc 本身不可改: 换动作、解绑都会被拉回固定值。
+    readerStore.setHotkeyBinding('Escape', ['catalog'])
+    expect(readerStore.hotkeyBindings.Escape).toEqual(['back'])
+
+    readerStore.unbindHotkeyKey('Escape', 'back')
+    expect(readerStore.hotkeyBindings.Escape).toEqual(['back'])
+
+    // 「返回」是普通功能, 仍可额外绑到别的键, 也可以再摘掉。
+    readerStore.bindHotkeyKey('F2', 'back')
+    expect(readerStore.hotkeyBindings.F2).toEqual(['back'])
+
+    readerStore.unbindHotkeyKey('F2', 'back')
+    expect(readerStore.hotkeyBindings.F2).toEqual([])
+
+    // 固定键没被真正改动, 摘掉自建键后应回到完全默认。
+    expect(readerStore.hotkeysAreDefault).toBe(true)
+  })
 })
 
 describe('reader config storage hardening', () => {

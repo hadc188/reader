@@ -1410,13 +1410,22 @@
                 :key="keyId"
                 type="button"
                 class="key-chip"
-                :class="{ conflict: keyHasConflict(keyId) }"
-                :title="keyHasConflict(keyId) ? keyConflictTitle(keyId) : '点击解除绑定'"
+                :class="{
+                  conflict: keyHasConflict(keyId),
+                  locked: isFixedHotkeyKey(keyId),
+                }"
+                :title="keyChipTitle(keyId)"
+                :disabled="isFixedHotkeyKey(keyId)"
                 @click="unbindKey(action.id, keyId)"
               >
+                <span
+                  v-if="isFixedHotkeyKey(keyId)"
+                  class="key-chip-lock"
+                  aria-hidden="true"
+                ><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="7" width="10" height="7" rx="1.5" /><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0V7" /></svg></span>
                 {{ hotkeyLabel(keyId) }}
                 <span v-if="keyHasConflict(keyId)" class="key-chip-warn">!</span>
-                <span class="key-chip-remove">×</span>
+                <span v-else-if="!isFixedHotkeyKey(keyId)" class="key-chip-remove">×</span>
               </button>
               <!-- 录入按键: 点开后直接按键盘, 任意键都能绑。
                    平时只留一个「＋」, 悬停或键盘聚焦到该行才显形 —— 十四个功能
@@ -1533,6 +1542,7 @@ import {
   hotkeyIdFromMouseEvent,
   hotkeyIdFromWheelEvent,
   hotkeyLabel,
+  isFixedHotkeyKey,
   isMouseButtonKeyId,
   setHotkeyCaptureActive,
   type HotkeyActionId,
@@ -2007,7 +2017,14 @@ onBeforeUnmount(() => {
   window.removeEventListener('mouseup', handleCaptureMouseUp, true)
 })
 
+function keyChipTitle(keyId: string): string {
+  if (isFixedHotkeyKey(keyId)) return '内置固定键位，不可解绑或改绑'
+  return keyHasConflict(keyId) ? keyConflictTitle(keyId) : '点击解除绑定'
+}
+
 function unbindKey(actionId: HotkeyActionId, keyId: string) {
+  // 双保险: 按钮已禁用, 固定键也不允许从别的路径被解绑。
+  if (isFixedHotkeyKey(keyId)) return
   store.unbindHotkeyKey(keyId, actionId)
 }
 
@@ -3699,6 +3716,31 @@ onMounted(async () => {
 
 .key-chip:hover .key-chip-remove {
   opacity: 1;
+}
+
+/* 固定键位: 只展示、不可改 —— 不给危险色的悬停反馈, 也不画解绑符号。 */
+.key-chip.locked {
+  cursor: default;
+  opacity: 0.9;
+}
+
+/* 小锁: 明确说明这个键为什么不给解绑, 免得用户以为是坏了。 */
+.key-chip-lock {
+  display: inline-flex;
+  align-items: center;
+  color: var(--sk-muted);
+  opacity: 0.8;
+}
+
+.key-chip-lock svg {
+  width: 10px;
+  height: 10px;
+}
+
+.key-chip.locked:hover {
+  border-color: var(--settings-field-border);
+  background: var(--settings-field-bg);
+  color: inherit;
 }
 
 /* 冲突标记: 该键在当前模式下有多个动作, 只有第一个会执行。 */

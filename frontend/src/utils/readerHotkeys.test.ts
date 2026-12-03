@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   DEFAULT_HOTKEY_BINDINGS,
+  FIXED_HOTKEY_BINDINGS,
   HOTKEY_ACTIONS,
   HOTKEY_ACTION_MAP,
   HOTKEY_KEYS,
@@ -13,6 +14,7 @@ import {
   hotkeyLabel,
   isActionAllowedWhilePanelOpen,
   isDefaultHotkeyBindings,
+  isFixedHotkeyKey,
   isHotkeyCaptureActive,
   isMouseButtonHotkeyBlocked,
   isPointerHotkeyBlocked,
@@ -656,6 +658,54 @@ describe('bindActionToKey / unbindActionFromKey', () => {
     const bindings = bindActionToKey(normalizeHotkeyBindings(null), 'Control+', 'catalog')
 
     expect(Object.keys(bindings)).not.toContain('Control+')
+  })
+})
+
+describe('固定键位 (Esc = 返回)', () => {
+  // 锁的只是 Esc 这个键: 不能解绑、不能改绑到别的功能。但「返回」是普通功能,
+  // 仍可额外绑到侧键之类 —— 多一个返回入口不影响 Esc 的语义。
+  it('exposes the fixed pair as its own table', () => {
+    expect(FIXED_HOTKEY_BINDINGS.Escape).toEqual(['back'])
+    expect(isFixedHotkeyKey('Escape')).toBe(true)
+    expect(isFixedHotkeyKey('ArrowDown')).toBe(false)
+  })
+
+  it('restores Esc when storage tries to steal it', () => {
+    const bindings = normalizeHotkeyBindings({ Escape: ['catalog'] })
+
+    expect(bindings.Escape).toEqual(['back'])
+  })
+
+  it('still lets 返回 be bound to another key', () => {
+    expect(normalizeHotkeyBindings({ F2: ['back'] }).F2).toEqual(['back'])
+    expect(normalizeHotkeyBindings({ Mouse4: ['back', 'nextPage'] }).Mouse4)
+      .toEqual(['back', 'nextPage'])
+  })
+
+  it('ignores a runtime attempt to rebind Esc', () => {
+    const bindings = bindActionToKey(normalizeHotkeyBindings(null), 'Escape', 'catalog')
+
+    expect(bindings.Escape).toEqual(['back'])
+    expect(resolveHotkeyAction(bindings, 'Escape', 'paged')).toBe('back')
+  })
+
+  it('ignores an attempt to unbind 返回 from Esc', () => {
+    const bindings = unbindActionFromKey(normalizeHotkeyBindings(null), 'Escape', 'back')
+
+    expect(bindings.Escape).toEqual(['back'])
+  })
+
+  it('binds 返回 to a new key and unbinds it again', () => {
+    let bindings = bindActionToKey(normalizeHotkeyBindings(null), 'F2', 'back')
+    expect(bindings.F2).toEqual(['back'])
+    expect(bindings.Escape).toEqual(['back'])
+
+    bindings = unbindActionFromKey(bindings, 'F2', 'back')
+    expect(bindings.F2).toEqual([])
+  })
+
+  it('does not count a tampered Esc as a user change', () => {
+    expect(isDefaultHotkeyBindings(normalizeHotkeyBindings({ Escape: ['catalog'] }))).toBe(true)
   })
 })
 

@@ -554,6 +554,16 @@ export function isPageScrollAnimating(container: HTMLElement | null | undefined)
 
 /** 当前可视页底为了保住整行需要裁掉的高度。 */
 export function getReaderPageBottomClip(container: HTMLElement): number {
+  return getReaderPageBottomClipAt(container, container.scrollTop)
+}
+
+/** 指定滚动位置下的页底裁剪高度。
+ *
+ *  翻页补间在动画开始前用它按**目标位置**算一次，动画过程中不再逐帧改
+ *  容器上的 clip-path：那条裁剪每改一次都会让整屏正文重绘一遍，是上下翻页
+ *  掉帧的主要来源。按目标位置一次算好，补间期间裁剪框保持不变，落页时
+ *  正好是最终位置该有的值。 */
+export function getReaderPageBottomClipAt(container: HTMLElement, scrollTop: number): number {
   // 连续阅读会同时挂很多章，仍按视口窗口实时取，避免整份已加载内容全扫。
   // 非连续模式只有当前章：行盒是内容坐标、与 scrollTop 无关，直接用按布局
   // 签名缓存的结果。`getReaderPageBottomClip` 会在滚动和翻页补间的每一帧被
@@ -561,13 +571,13 @@ export function getReaderPageBottomClip(container: HTMLElement): number {
   const continuous = container.querySelector('.continuous-chapter')
   const boxes = continuous
     ? readReaderLineBoxes(container, {
-        top: container.scrollTop - container.clientHeight,
-        bottom: container.scrollTop + container.clientHeight * 1.5,
+        top: scrollTop - container.clientHeight,
+        bottom: scrollTop + container.clientHeight * 1.5,
       }, 0)
     : getCachedReaderLineBoxes(container)
   return findReaderPageBottomClip(
     boxes,
-    container.scrollTop,
+    scrollTop,
     container.clientHeight,
   )
 }

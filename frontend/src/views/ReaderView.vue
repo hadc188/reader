@@ -496,6 +496,7 @@ import {
   cancelPageScrollAnimation,
   clearContinuousPageHistory,
   getReaderPageBottomClip,
+  getReaderPageBottomClipAt,
   findContinuousPageTarget,
   findReaderPageTargetFrom,
   getPageScrollAnimationTarget,
@@ -1290,6 +1291,8 @@ function handleReaderImageLoad(event: Event) {
     settleReaderImageLayout(image)
     const container = scrollContainerRef.value
     invalidateReaderPageLayoutCache(container)
+    // 图片落位会改变下文位置，页底被切断的那一行也跟着变；等排版稳定后再补裁剪。
+    scheduleReaderPageBottomClipUpdate()
   }
   queueLoadedImagePagination(image)
 }
@@ -2219,6 +2222,9 @@ function captureProgressForSync() {
   if (!scrollContainerRef.value || !store.book || store.loading) return
   if (isHorizontalPageMode.value) return
   handleScroll()
+  // handleScroll 只是把进度压进节流队列；离开页面时后面的落盘/上报读的是
+  // store 里的值，必须当场兑现，否则最后 100ms 的滚动会丢。
+  flushScrollProgress()
 }
 
 async function jumpToRenderedContinuousChapter(targetIndex: number) {
@@ -2380,7 +2386,10 @@ function scrollToTop(behavior: ScrollBehavior = 'smooth') {
     return
   }
   if (behavior === 'smooth') {
-    animatePageScrollTo(container, 0, config.value.animateDuration)
+    updateReaderPageBottomClipAt(container, 0)
+    animatePageScrollTo(container, 0, config.value.animateDuration, () => {
+      updateReaderPageBottomClip(container)
+    })
     return
   }
   container.scrollTo({ top: 0, behavior })
@@ -2396,7 +2405,11 @@ function scrollToBottom() {
     syncHorizontalPageState()
     return
   }
-  animatePageScrollTo(container, container.scrollHeight, config.value.animateDuration)
+  const target = Math.max(0, container.scrollHeight - container.clientHeight)
+  updateReaderPageBottomClipAt(container, target)
+  animatePageScrollTo(container, target, config.value.animateDuration, () => {
+    updateReaderPageBottomClip(container)
+  })
 }
 
 function getPositionStorageKey() {
@@ -2528,6 +2541,8 @@ function loadSavedReadingPosition() {
 }
 
 function saveReadingPosition(options: { force?: boolean } = {}) {
+  // 位置保存必须拿最新进度：节流队列里可能还压着不足 100ms 的一次滚动值。
+  flushScrollProgress()
   const key = getPositionStorageKey()
   const container = scrollContainerRef.value
   const suppressed = !options.force && Date.now() < suppressPositionSaveUntil
@@ -3108,6 +3123,7 @@ function handleManualReadingInput() {
 
 function clearReaderPageBottomClip(cancelAnimation = false) {
   readerPageClipToken += 1
+  cancelScheduledReaderPageBottomClip()
   // 只有排版/正文真的重建时才作废在途补间：连续阅读跨章时 store.currentIndex
   // 会随滚动变化，但 DOM 和视口都没变，补间必须继续跑完，否则每次跨章只挪
   // 一小段，表现为卡在两章之间。
@@ -3121,12 +3137,19 @@ function clearReaderPageBottomClip(cancelAnimation = false) {
 }
 
 /** 页底裁剪高度写到滚动容器上；0 表示当前页底正好落在行边界。
- *  用 CSS 变量而不是 Vue ref，避免翻页时每帧触发组件重渲染。 */
+ *
+ *  用**内联 clip-path** 而不是常驻的 CSS 变量：值为 0 时直接不写，容器就是
+ *  普通的合成滚动层；只有页底真的压到半行时才加一条矩形裁剪。CSS 变量方案
+ *  会让容器常驻一个 clip 节点，滚动时整块内容都要过一遍裁剪。
+ *  内联样式也不受 Vue 的 class 补丁影响（`:class` 变化时不会把它冲掉）。 */
 function applyReaderPageBottomClip(container: HTMLElement | null | undefined, value: number) {
-  container?.style.setProperty(
-    '--reader-page-bottom-clip',
-    value > 0.5 ? `${Math.round(value * 10) / 10}px` : '0px',
-  )
+  if (!container) return
+  const next = value > 0.5
+    ? `inset(0 0 ${Math.round(value * 10) / 10}px 0)`
+    : ''
+  // 逐帧调用时值常常连续几帧不变（正好落在行边界），别重复写样式。
+  if (container.style.clipPath === next) return
+  container.style.clipPath = next
 }
 
 /** 计算正文区上下留白，使可视正文高度成为行高的整数倍。
@@ -3160,14 +3183,46 @@ function updateReaderPageBottomClip(container: HTMLElement | null | undefined) {
   applyReaderPageBottomClip(container, getReaderPageBottomClip(container))
 }
 
+/** 按指定滚动位置算出页底裁剪值。
+ *
+ *  翻页补间在启动前用它按**目标位置**预置裁剪框：补间期间裁剪值保持不变，
+ *  容器不再逐帧重绘（见 utils/readerPaging 的 getReaderPageBottomClipAt），
+ *  落页时正好是这次翻页该有的最终值。 */
+function updateReaderPageBottomClipAt(
+  container: HTMLElement | null | undefined,
+  scrollTop: number,
+) {
+  if (!container) return
+  if (isHorizontalPageMode.value) {
+    applyReaderPageBottomClip(container, 0)
+    return
+  }
+  applyReaderPageBottomClip(container, getReaderPageBottomClipAt(container, scrollTop))
+}
+
+/** 自由滚动时把页底裁剪更新跟到每一帧。
+ *
+ *  这里**必须**逐帧更新：只在停手后补算的话，停手那一瞬间页底半行会被一次性
+ *  裁掉，看起来就是"闪一下消失"，产品上不可接受。代价是每帧一次整屏重绘，
+ *  所以同一条 scroll 热路径上不能再叠别的每帧开销（进度写回已改成 100ms 合并，
+ *  见 queueScrollProgress；章节列表已做缓存）。 */
 let readerPageClipRaf: number | null = null
-/** 自由滚动时把遮罩更新节流到每帧一次，避免逐像素重排。 */
+
+function cancelScheduledReaderPageBottomClip() {
+  if (readerPageClipRaf === null) return
+  cancelAnimationFrame(readerPageClipRaf)
+  readerPageClipRaf = null
+}
+
 function scheduleReaderPageBottomClipUpdate() {
   if (readerPageClipRaf !== null) return
+  // 翻页补间自己按目标位置预置裁剪，帧内不用再跟。
+  if (isPageScrollAnimating(scrollContainerRef.value)) return
   readerPageClipRaf = requestAnimationFrame(() => {
     readerPageClipRaf = null
-    if (!scrollContainerRef.value || isPageScrollAnimating(scrollContainerRef.value)) return
-    updateReaderPageBottomClip(scrollContainerRef.value)
+    const container = scrollContainerRef.value
+    if (!container || isPageScrollAnimating(container)) return
+    updateReaderPageBottomClip(container)
   })
 }
 
@@ -3227,14 +3282,13 @@ function scrollPageToDirection(
   } else {
     lastContinuousPageTarget = null
   }
-  updateReaderPageBottomClip(container)
+  // 按**目标页底**预置裁剪值：补间期间不再逐帧改 clip-path（那会让整屏
+  // 正文每帧重绘一遍），落页时这个值正好等于最终位置应有的裁剪高度。
+  updateReaderPageBottomClipAt(container, target)
   animatePageScrollTo(container, target, config.value.animateDuration, () => {
     if (token !== readerPageClipToken) return
     updateReaderPageBottomClip(container)
-  }, () => {
-    if (token !== readerPageClipToken) return
-    updateReaderPageBottomClip(container)
-  }, true)
+  }, undefined, true)
 }
 
 // Click behavior
@@ -3560,9 +3614,56 @@ function clickZoneAction(zone: 'prev' | 'menu' | 'next') {
   }
 }
 
+/** 滚动进度的写回节流。
+ *
+ *  scroll 事件一秒能来上百次，而 `store.setChapterScrollProgress` 不只是写
+ *  一个数字：它会同步跟书架记录、序列化轻量进度写 localStorage，还会让
+ *  进度条组件重渲染。滚动时按 100ms 合并一次，滚动停止后由尾定时器补上
+ *  最后一次 —— 进度条与「关闭后仍停在原处」都不受影响。 */
+const SCROLL_PROGRESS_INTERVAL_MS = 100
+let pendingScrollProgress: number | null = null
+let scrollProgressTimer: number | null = null
+let lastScrollProgressAt = 0
+
+function flushScrollProgress() {
+  if (pendingScrollProgress === null) return
+  const value = pendingScrollProgress
+  pendingScrollProgress = null
+  lastScrollProgressAt = performance.now()
+  store.setChapterScrollProgress(value)
+}
+
+function resetScrollProgressQueue() {
+  if (scrollProgressTimer !== null) {
+    window.clearTimeout(scrollProgressTimer)
+    scrollProgressTimer = null
+  }
+  pendingScrollProgress = null
+}
+
+function queueScrollProgress(progress: number) {
+  pendingScrollProgress = progress
+  const elapsed = performance.now() - lastScrollProgressAt
+  if (elapsed >= SCROLL_PROGRESS_INTERVAL_MS) {
+    if (scrollProgressTimer !== null) {
+      window.clearTimeout(scrollProgressTimer)
+      scrollProgressTimer = null
+    }
+    flushScrollProgress()
+    return
+  }
+  if (scrollProgressTimer === null) {
+    scrollProgressTimer = window.setTimeout(() => {
+      scrollProgressTimer = null
+      flushScrollProgress()
+    }, SCROLL_PROGRESS_INTERVAL_MS - elapsed)
+  }
+}
+
 function handleScroll() {
   hideSelectionMenu()
   const container = scrollContainerRef.value
+  // 滚动时页底裁剪跟到每一帧，免得停手瞬间半行"闪一下消失"。
   if (container) scheduleReaderPageBottomClipUpdate()
   // 连续阅读里，只有「翻页补间还在跑」或「刚落在上一次翻页的目标上」才保留
   // 页起点历史；手动滚轮、自动阅读、跳章后的滚动都要把历史清掉，否则向上
@@ -3620,7 +3721,7 @@ function handleScroll() {
           }
           setContinuousActiveChapter(activeIndex, activeChapter.content, progress)
         } else {
-          store.setChapterScrollProgress(progress)
+          queueScrollProgress(progress)
         }
 
       }
@@ -3648,7 +3749,7 @@ function handleScroll() {
           return maxPage <= 0 ? 1 : horizontalPageIndex.value / maxPage
         })()
       : (container.scrollHeight <= container.clientHeight ? 1 : container.scrollTop / maxScroll)
-    store.setChapterScrollProgress(progress)
+    queueScrollProgress(progress)
     if (isHorizontalPageMode.value) {
       updateHorizontalMetrics()
       horizontalPageIndex.value = clampReaderPageIndex(
@@ -4413,6 +4514,7 @@ onUnmounted(() => {
   // 离开阅读器: PDF 文档不再需要, 释放它占的内存
   if (store.book?.bookUrl) void releasePdfBook(store.book.bookUrl)
   cancelPageScrollAnimation(scrollContainerRef.value)
+  resetScrollProgressQueue()
   window.removeEventListener('keydown', handleKeydown)
   window.removeEventListener('wheel', handleReaderWheel)
   window.removeEventListener('mousedown', handleReaderMouseDown, true)
@@ -4499,6 +4601,8 @@ watch(() => config.value.readMethod, async () => {
 })
 
 watch(() => store.currentIndex, () => {
+  // 上一章遗留的滚动进度不能再写进新章（切换瞬间事件与定时器仍在飞）。
+  resetScrollProgressQueue()
   const container = scrollContainerRef.value
   // 连续阅读的 currentIndex 是滚动反推出来的：跨章那一页的补间还在跑，但
   // DOM 和视口都没重建。此时清裁剪会把补间的收尾更新作废，表现就是卡在
@@ -4678,6 +4782,7 @@ watch(() => store.book?.bookUrl, (_next, previous) => {
   // 换书(阅读器内切书、不重挂载)时清掉上一本残留的跳过标记与落位意图。
   // 标记现在是"命中的那一次进入即作废"的计数消费, 没有时间兜底: 换书后若
   // 恰好进入同号章节, 残留标记会误豁免那一次本该恢复的位置。
+  resetScrollProgressQueue()
   skipPositionRestoreIndex = null
   clearPendingPrevChapterLanding()
   clearContinuousPageHistory(scrollContainerRef.value)
@@ -4874,15 +4979,14 @@ watch(
   scrollbar-width: none;
   -ms-overflow-style: none;
   z-index: 2;
-  /* 页底裁到整行边界：被切断的半行不绘制，露出的是外壳背景层。
-     clip-path 的裁剪框是 border box 坐标系，不随 scrollTop 移动。 */
-  clip-path: inset(0 0 var(--reader-page-bottom-clip, 0px) 0);
+  /* 页底裁到整行边界由 JS 以内联 clip-path 按需给出（只有页底压到半行时才加），
+     见 applyReaderPageBottomClip。这里不要写常驻的 clip-path：那会让滚动容器
+     一直带着一个裁剪节点，滚动时整屏内容都要过裁剪，上下翻页会明显掉帧。 */
 }
 
 /* 左右分页是"一屏一页"的分页快照，页内内容按测量切好，不存在被页底切断的行，
    所以关掉纵向的页底裁剪。 */
 .reader-scroll-container.horizontal-page-mode {
-  clip-path: none;
   overflow-x: hidden;
   overflow-y: hidden;
   touch-action: pan-y pinch-zoom;
@@ -5014,7 +5118,6 @@ watch(
   margin: 0 auto;
   padding: 80px 24px;
   min-height: 100%;
-  transition: all 0.3s ease;
 }
 
 .chapter-content.horizontal-page-article {

@@ -445,10 +445,25 @@ export function useContinuousReading(
     }
   }
 
+  /**
+   * `handleScroll` 每个 scroll 事件都要按当前章节定位，原来每次都
+   * `querySelectorAll` 扫一遍整棵滚动子树；连续阅读挂 3~5 章时那是几千个
+   * 节点，一秒上百次 scroll 事件下来全是白扫。章节列表只在
+   * `continuousChapters` 整体替换时变，按这个信号失效即可。
+   */
+  let continuousSectionsCache: HTMLElement[] | null = null
+  watch(continuousChapters, () => {
+    continuousSectionsCache = null
+  }, { flush: 'post' })
+
   function getContinuousSections() {
+    if (continuousSectionsCache) return continuousSectionsCache
     const container = scrollContainerRef.value
     if (!container) return [] as HTMLElement[]
-    return Array.from(container.querySelectorAll('.continuous-chapter')) as HTMLElement[]
+    continuousSectionsCache = Array.from(
+      container.querySelectorAll('.continuous-chapter'),
+    ) as HTMLElement[]
+    return continuousSectionsCache
   }
 
   function scrollToContinuousChapter(index: number, smooth = true, progress?: number) {

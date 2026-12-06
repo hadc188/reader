@@ -196,62 +196,6 @@
                 <span></span>
               </button>
             </div>
-            <div v-if="isDesktopApp" class="setting-switch-row">
-              <div class="setting-switch-copy">
-                <span>隐藏标题栏</span>
-                <small>{{ appStore.hideTitlebar ? '当前使用无标题栏窗口' : '保留窗口标题栏' }}</small>
-              </div>
-              <button
-                class="switch-control"
-                :class="{ on: appStore.hideTitlebar }"
-                type="button"
-                role="switch"
-                :aria-checked="appStore.hideTitlebar"
-                aria-label="隐藏标题栏"
-                @click="appStore.toggleTitlebar()"
-              ><span></span></button>
-            </div>
-          </section>
-
-          <section v-if="isDesktopApp" v-show="activeSettingsTab === 'app'" class="drawer-section">
-            <h3 class="section-title">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
-                <path d="M4 7h6l2 2h8v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Z" />
-                <path d="M8 13h8" />
-              </svg>
-              快捷键
-            </h3>
-            <div class="shortcut-card">
-              <div class="shortcut-row">
-                <div class="setting-switch-copy">
-                  <span>老板键</span>
-                </div>
-                <button
-                  class="switch-control"
-                  :class="{ on: appStore.bossKeyEnabled }"
-                  type="button"
-                  role="switch"
-                  :aria-checked="appStore.bossKeyEnabled"
-                  aria-label="老板键"
-                  @click="toggleBossKey"
-                ><span></span></button>
-              </div>
-              <button
-                class="boss-key-recorder"
-                :class="{ recording: recordingBossKey }"
-                type="button"
-                :disabled="!appStore.bossKeyEnabled"
-                aria-label="老板键快捷键"
-                @click="startBossKeyRecording"
-                @keydown="recordBossKey"
-                @blur="recordingBossKey = false"
-              >
-                <span class="boss-key-value">
-                  {{ recordingBossKey ? '请按下新的快捷键' : formatBossKey(appStore.bossKeyShortcut) }}
-                </span>
-                <span class="boss-key-hint">{{ recordingBossKey ? 'Esc 取消' : '点击修改' }}</span>
-              </button>
-            </div>
             <div v-if="appStore.borderlessKind === 'shadow'" class="shortcut-card">
               <div class="shortcut-row">
                 <div class="setting-switch-copy">
@@ -310,6 +254,37 @@
                   {{ recordingTitlebarShortcut ? '请按下新的快捷键' : formatBossKey(appStore.titlebarShortcut) }}
                 </span>
                 <span class="boss-key-hint">{{ recordingTitlebarShortcut ? 'Esc 取消' : '点击修改' }}</span>
+              </button>
+            </div>
+            <div class="shortcut-card">
+              <div class="shortcut-row">
+                <div class="setting-switch-copy">
+                  <span>老板键</span>
+                </div>
+                <button
+                  class="switch-control"
+                  :class="{ on: appStore.bossKeyEnabled }"
+                  type="button"
+                  role="switch"
+                  :aria-checked="appStore.bossKeyEnabled"
+                  aria-label="老板键"
+                  @click="toggleBossKey"
+                ><span></span></button>
+              </div>
+              <button
+                class="boss-key-recorder"
+                :class="{ recording: recordingBossKey }"
+                type="button"
+                :disabled="!appStore.bossKeyEnabled"
+                aria-label="老板键快捷键"
+                @click="startBossKeyRecording"
+                @keydown="recordBossKey"
+                @blur="recordingBossKey = false"
+              >
+                <span class="boss-key-value">
+                  {{ recordingBossKey ? '请按下新的快捷键' : formatBossKey(appStore.bossKeyShortcut) }}
+                </span>
+                <span class="boss-key-hint">{{ recordingBossKey ? 'Esc 取消' : '点击修改' }}</span>
               </button>
             </div>
           </section>

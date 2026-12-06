@@ -25,6 +25,9 @@
 !define READER_OLD_MANUPRODUCTKEY "Software\hadc188\Reader"
 !define READER_STABLE_MANUPRODUCTKEY "Software\hadc188\Reader"
 
+Var ReaderOldShortcutHandle
+Var ReaderOldShortcutName
+
 !macro ReaderLStopOldBuild
   ; The previous build may still be running and holding the SQLite database
   ; open, which would make moving the data directory fail. `MainBinaryName` is
@@ -165,36 +168,38 @@
   ${EndIf}
 
   ; Shortcuts are removed only when they still point into the old install
-  ; directory, so a `Reader*.lnk` belonging to Readwise Reader is left alone.
-  ; The glob also matches `Reader-L.lnk` created by this installer, whose target
-  ; is the new directory and therefore never matches.
+  ; directory, so a `Reader.lnk` belonging to Readwise Reader is left alone.
+  ; Match the old product name exactly: a `Reader*.lnk` glob also catches the
+  ; current `Reader-L.lnk`, which this installer has already created by now.
   ${If} $R9 = 1
   ${AndIf} $R4 != ""
-    FindFirst $R0 $R1 "$SMPROGRAMS\Reader*.lnk"
+    ; `IsShortcutTarget` clobbers $0-$3, so keep the FindFirst handle and file
+    ; name away from registers the macro touches.
+    FindFirst $ReaderOldShortcutHandle $ReaderOldShortcutName "$SMPROGRAMS\Reader.lnk"
     readerl_startmenu_loop:
-      StrCmp $R1 "" readerl_startmenu_done
-      !insertmacro IsShortcutTarget "$SMPROGRAMS\$R1" "$R4\reader-desktop.exe"
+      StrCmp $ReaderOldShortcutName "" readerl_startmenu_done
+      !insertmacro IsShortcutTarget "$SMPROGRAMS\$ReaderOldShortcutName" "$R4\reader-desktop.exe"
       Pop $R8
       ${If} $R8 = 1
-        Delete "$SMPROGRAMS\$R1"
+        Delete "$SMPROGRAMS\$ReaderOldShortcutName"
       ${EndIf}
-      FindNext $R0 $R1
+      FindNext $ReaderOldShortcutHandle $ReaderOldShortcutName
       Goto readerl_startmenu_loop
     readerl_startmenu_done:
-    FindClose $R0
+    FindClose $ReaderOldShortcutHandle
 
-    FindFirst $R0 $R1 "$DESKTOP\Reader*.lnk"
+    FindFirst $ReaderOldShortcutHandle $ReaderOldShortcutName "$DESKTOP\Reader.lnk"
     readerl_desktop_loop:
-      StrCmp $R1 "" readerl_desktop_done
-      !insertmacro IsShortcutTarget "$DESKTOP\$R1" "$R4\reader-desktop.exe"
+      StrCmp $ReaderOldShortcutName "" readerl_desktop_done
+      !insertmacro IsShortcutTarget "$DESKTOP\$ReaderOldShortcutName" "$R4\reader-desktop.exe"
       Pop $R8
       ${If} $R8 = 1
-        Delete "$DESKTOP\$R1"
+        Delete "$DESKTOP\$ReaderOldShortcutName"
       ${EndIf}
-      FindNext $R0 $R1
+      FindNext $ReaderOldShortcutHandle $ReaderOldShortcutName
       Goto readerl_desktop_loop
     readerl_desktop_done:
-    FindClose $R0
+    FindClose $ReaderOldShortcutHandle
   ${EndIf}
 
   readerl_migrate_done:

@@ -802,6 +802,15 @@ Section Uninstall
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
+  ; Delete the portable data directory before removing the main executable.
+  ; `RMDir /r` clears read-only attributes while recursing.
+  ${If} $DeleteAppDataCheckboxState = 1
+  ${AndIf} $UpdateMode <> 1
+    ${If} ${FileExists} "$INSTDIR\data\*.*"
+      RMDir /r "$INSTDIR\data"
+    ${EndIf}
+  ${EndIf}
+
   ; Delete the app directory and its content from disk
   ; Copy main executable
   Delete "$INSTDIR\${MAINBINARYNAME}.exe"

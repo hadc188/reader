@@ -525,14 +525,15 @@ export function parseCompatibleBackupArchive(
   }
 }
 
-/** 恢复前的清理: 把当前数据读出来再逐个删除。
+/** 恢复前的清理: 把当前数据读出来再逐个删除。返回保留的本地书（正文不在备份里，
+ *  不能写回书架，也不该删掉本机文件；失效记录由恢复末尾的 prune 清掉）。
  *
  *  这里**故意不吞异常**(此前的 `.catch(() => [])` 是错的): 一旦读取失败退回空数组,
  *  后面的清理就会被 `length` 守卫整块跳过, 而写入侧的分组/书签/替换规则都是
  *  **upsert 合并**语义(见 save_book_group / save_bookmarks / save_replace_rules),
  *  于是旧数据原地残留、和新数据混在一起 —— 恢复出来的是两批数据的并集,
  *  而且全程没有任何报错。宁可让恢复失败并报错, 也不要静默产生脏数据。 */
-async function clearCurrentData() {
+async function clearCurrentData(): Promise<Book[]> {
   const [groups, books, bookmarks, replaceRules, rssSources] = await Promise.all([
     getBookGroups(),
     getBookshelf(),
@@ -540,6 +541,10 @@ async function clearCurrentData() {
     getReplaceRules(),
     getRssSources(),
   ])
+
+  // 本地书不能走 deleteBooks：那会连带删掉 local_books/<id> 下的正文文件。
+  const localBooks = books.filter(isReaderLocalBook)
+  const networkBooks = books.filter((book) => !isReaderLocalBook(book))
 
   await Promise.all([
     // 必须一次批量删, 不能用 Promise.all(groups.map(deleteBookGroup)) 并发逐个删:
@@ -549,8 +554,8 @@ async function clearCurrentData() {
     groups.length
       ? deleteBookGroups(groups.map((group) => group.groupId))
       : Promise.resolve(),
-    books.length
-      ? deleteBooks(books.map((book) => ({ bookUrl: book.bookUrl, origin: book.origin })) as Book[])
+    networkBooks.length
+      ? deleteBooks(networkBooks.map((book) => ({ bookUrl: book.bookUrl, origin: book.origin })) as Book[])
       : Promise.resolve(),
     bookmarks.length ? deleteBookmarks(bookmarks) : Promise.resolve(),
     replaceRules.length ? deleteReplaceRules(replaceRules) : Promise.resolve(),
@@ -570,6 +575,7 @@ async function clearCurrentData() {
     // 一直留在字体目录里, 继续出现在字体列表里。
     clearCustomFonts(),
   ])
+  return localBooks
 }
 
 /** 清空全部自定义字体文件。 */
@@ -615,12 +621,19 @@ export interface RestoreOptions {
   onPhase?: (phase: RestorePhase) => void
 }
 
+export interface RestoreReport {
+  /** 备份里有、但正文不在备份中而未写回书架的本地书数量。 */
+  skippedLocalBooks: number
+  /** 恢复后从书架移除的失效本地书（本地正文文件已经不存在）。 */
+  removedLocalBooks: Array<{ name: string; bookUrl: string }>
+}
+
 export async function restoreWebdavBackup(
   payload: WebdavBackupPayload,
   options: RestoreOptions = {},
-) {
+): Promise<RestoreReport> {
   options.onPhase?.('clear')
-  await clearCurrentData()
+  const keptLocalBooks = await clearCurrentData()
 
   options.onPhase?.('write')
 
@@ -628,6 +641,19 @@ export async function restoreWebdavBackup(
     // 本地书内容文件先落盘, 再写书架记录, 保证记录指向的文件已存在。
     await importLocalBooks(payload.localBooks)
   }
+
+  // 只有正文随本次恢复写回来的本地书（v1 备份）能写回书架，其余记录跳过。
+  const importedLocalBookIds = new Set((payload.localBooks ?? []).map((book) => book.id))
+  const backupBooks = payload.bookshelf.books.filter((book) =>
+    !isReaderLocalBook(book) || importedLocalBookIds.has(localBookIdOf(book)),
+  )
+  const skippedLocalBooks = payload.bookshelf.books.length - backupBooks.length
+
+  // 本机已有、正文还在的本地书记录要合并回来（手机端恢复同样是合并不是删除）。
+  const booksByUrl = new Map<string, Book>()
+  for (const book of keptLocalBooks) booksByUrl.set(book.bookUrl, book)
+  for (const book of backupBooks) booksByUrl.set(book.bookUrl, book)
+  const restoredBooks = [...booksByUrl.values()]
 
   if (payload.bookSources.length) {
     await saveBookSources(payload.bookSources)
@@ -640,9 +666,8 @@ export async function restoreWebdavBackup(
   if (payload.bookshelf.groups.length) {
     await saveBookGroupOrder(normalizeGroupIds(payload.bookshelf.groups))
   }
-  if (payload.bookshelf.books.length) {
-    await saveBooks(payload.bookshelf.books)
-  }
+  // 整表写入：空备份也要清掉旧记录，本机本地书已合并进 restoredBooks。
+  await saveBooks(restoredBooks)
   if (payload.bookmarks.length) {
     await saveBookmarks(payload.bookmarks)
   }
@@ -665,6 +690,33 @@ export async function restoreWebdavBackup(
   // 书架会重新出现「一本书同时在多个分组」的串扰。迁移只在启动时跑, 这里
   // 立即修一次, 免得用户以为修复无效; 失败静默 —— 下次启动还会兜底重试。
   await invokeEnvelope('repair_book_groups', {}).catch(() => undefined)
+
+  // 清掉合并回来的本地书里正文已经不在的失效记录。
+  const removedLocalBooks = await pruneMissingLocalBooks()
+
+  return { skippedLocalBooks, removedLocalBooks }
+}
+
+/** 只保留能从 bookUrl 识别出本地书 id 的那部分。 */
+function localBookIdOf(book: Book | null | undefined) {
+  const bookUrl = typeof book?.bookUrl === 'string' ? book.bookUrl.trim() : ''
+  for (const prefix of ['local-txt:', 'local-epub:', 'local-pdf:']) {
+    if (bookUrl.startsWith(prefix)) {
+      return bookUrl.slice(prefix.length).split('#')[0]
+    }
+  }
+  return ''
+}
+
+/** 清掉书架里正文文件已经不在的本地书；返回被移除的条目。 */
+async function pruneMissingLocalBooks(): Promise<Array<{ name: string; bookUrl: string }>> {
+  const result = await invokeEnvelope<{
+    removed?: Array<{ name?: string; bookUrl?: string }>
+  }>('prune_missing_local_books', {}).catch(() => undefined)
+  return (result?.removed ?? []).map((book) => ({
+    name: book.name ?? '',
+    bookUrl: book.bookUrl ?? '',
+  }))
 }
 
 function parseArchiveList(files: Record<string, string>, name: string): JsonRecord[] {

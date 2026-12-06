@@ -2,15 +2,17 @@ use crate::api::commands::{decode_header_file_name, decode_upload_body};
 use crate::api::AppState;
 use crate::error::error::{ApiResponse, AppError};
 use crate::model::{book::Book, book_chapter::BookChapter, book_source::BookSource, cache_manifest::{CacheFailedEntry, CacheManifest}, search::SearchBook};
+use crate::service::book_service::BookService;
 use crate::service::local_epub_book::{
-    is_local_epub_origin, is_local_epub_url, LOCAL_EPUB_ORIGIN, MAX_EPUB_UPLOAD_BYTES,
+    is_local_epub_origin, is_local_epub_url, LocalEpubBookService, LOCAL_EPUB_ORIGIN,
+    MAX_EPUB_UPLOAD_BYTES,
 };
 use crate::service::local_pdf_book::{
-    is_local_pdf_origin, is_local_pdf_url, MAX_PDF_UPLOAD_BYTES,
+    is_local_pdf_origin, is_local_pdf_url, LocalPdfBookService, MAX_PDF_UPLOAD_BYTES,
 };
 use crate::service::local_txt_book::{
-    is_local_txt_origin, is_local_txt_url, RebuiltTxtToc, TxtTocRule, LOCAL_TXT_ORIGIN,
-    MAX_TXT_UPLOAD_BYTES,
+    is_local_txt_origin, is_local_txt_url, LocalTxtBookService, RebuiltTxtToc, TxtTocRule,
+    LOCAL_TXT_ORIGIN, MAX_TXT_UPLOAD_BYTES,
 };
 use crate::service::local_txt_default_rules::default_txt_toc_rules;
 use crate::util::text::{normalize_source_url, repair_encoded_url};
@@ -2161,6 +2163,68 @@ pub async fn set_book_source(
 
     Ok(ApiResponse::ok(
         serde_json::to_value(saved).unwrap_or_default(),
+    ))
+}
+
+/// 移除书架里正文文件已不存在的本地书（网络书与可读的本地书保留）。
+pub async fn prune_missing_local_books_core(state: &AppState) -> Result<Value, AppError> {
+    prune_missing_local_books_with(
+        &state.book_service,
+        &state.local_txt_book_service,
+        &state.local_epub_book_service,
+        &state.local_pdf_book_service,
+    )
+    .await
+}
+
+/// `prune_missing_local_books_core` 的显式依赖版本，便于单测与复用。
+pub async fn prune_missing_local_books_with(
+    book_service: &BookService,
+    local_txt: &LocalTxtBookService,
+    local_epub: &LocalEpubBookService,
+    local_pdf: &LocalPdfBookService,
+) -> Result<Value, AppError> {
+    let user_ns = "default";
+    let mut removed: Vec<Value> = Vec::new();
+    book_service
+        .update_books_in_place(user_ns, |books| {
+            let before = books.len();
+            books.retain(|book| {
+                let exists = if is_local_txt_origin(&book.origin)
+                    || is_local_txt_url(&book.book_url)
+                {
+                    local_txt.has_content_file(user_ns, &book.book_url)
+                } else if is_local_epub_origin(&book.origin)
+                    || is_local_epub_url(&book.book_url)
+                {
+                    local_epub.has_content_file(user_ns, &book.book_url)
+                } else if is_local_pdf_origin(&book.origin)
+                    || is_local_pdf_url(&book.book_url)
+                {
+                    local_pdf.has_content_file(user_ns, &book.book_url)
+                } else {
+                    true
+                };
+                if !exists {
+                    removed.push(serde_json::json!({
+                        "name": book.name,
+                        "bookUrl": book.book_url,
+                    }));
+                }
+                exists
+            });
+            Ok(books.len() != before)
+        })
+        .await?;
+    Ok(serde_json::json!({ "removed": removed }))
+}
+
+#[tauri::command]
+pub async fn prune_missing_local_books(
+    state: tauri::State<'_, AppState>,
+) -> Result<ApiResponse<Value>, AppError> {
+    Ok(ApiResponse::ok(
+        prune_missing_local_books_core(&state).await?,
     ))
 }
 

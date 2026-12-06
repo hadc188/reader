@@ -711,6 +711,137 @@ describe('backup payload v2', () => {
     }
   })
 
+  it('skips local book records whose content is not in the backup', async () => {
+    // 本地书正文不进备份: 备份里只有元数据的本地书不能写回书架 —— 写回去就是
+    // 一本点开必报错的书。手机端读同一份 bookshelf.json 时本来也看不到它们。
+    const store: Record<string, string> = {}
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store[key] ?? null,
+      setItem: (key: string, value: string) => { store[key] = value },
+      removeItem: (key: string) => { delete store[key] },
+    })
+    try {
+      const shelf = await import('../api/bookshelf')
+      vi.mocked(shelf.saveBooks).mockClear()
+
+      const report = await restoreWebdavBackup(createPayload())
+
+      const written = vi.mocked(shelf.saveBooks).mock.calls[0]?.[0] ?? []
+      expect(written.some((book) => book.bookUrl === 'local-txt:test')).toBe(false)
+      expect(report.skippedLocalBooks).toBe(1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('keeps local books already on this machine instead of deleting their records or files', async () => {
+    // 恢复是整表覆盖，但本地书正文不在备份里: 已经在本机、文件还在的本地书
+    // 要合并回书架；deleteBooks 会连带删 local_books/<id> 下的正文文件，
+    // 所以清理阶段不能把本地书交给它。
+    const store: Record<string, string> = {}
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store[key] ?? null,
+      setItem: (key: string, value: string) => { store[key] = value },
+      removeItem: (key: string) => { delete store[key] },
+    })
+    try {
+      const shelf = await import('../api/bookshelf')
+      vi.mocked(shelf.getBookshelf).mockResolvedValueOnce([
+        { name: '本机本地书', author: '', bookUrl: 'local-txt:keep', origin: 'local-txt' },
+      ] as never)
+      vi.mocked(shelf.deleteBooks).mockClear()
+      vi.mocked(shelf.saveBooks).mockClear()
+
+      await restoreWebdavBackup(createPayload())
+
+      expect(shelf.deleteBooks).not.toHaveBeenCalled()
+      const written = vi.mocked(shelf.saveBooks).mock.calls[0]?.[0] ?? []
+      expect(written).toEqual(expect.arrayContaining([
+        expect.objectContaining({ bookUrl: 'local-txt:keep', origin: 'local-txt' }),
+      ]))
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('restores v1 local book files together with their shelf records', async () => {
+    // v1 备份带本地书正文: 内容落盘后记录可以写回书架，属于同一批数据。
+    const store: Record<string, string> = {}
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store[key] ?? null,
+      setItem: (key: string, value: string) => { store[key] = value },
+      removeItem: (key: string) => { delete store[key] },
+    })
+    try {
+      const shelf = await import('../api/bookshelf')
+      vi.mocked(shelf.saveBooks).mockClear()
+      const payload = createPayload()
+      payload.localBooks = [{ id: 'with-content', files: [{ path: 'book.txt', base64: 'dGVzdA==' }] }]
+      payload.bookshelf.books = [
+        { name: '本地书', author: '', bookUrl: 'local-txt:with-content', origin: 'local-txt' },
+      ] as never
+
+      const report = await restoreWebdavBackup(payload)
+
+      expect(importLocalBooks).toHaveBeenCalledWith(payload.localBooks)
+      expect(report.skippedLocalBooks).toBe(0)
+      const written = vi.mocked(shelf.saveBooks).mock.calls[0]?.[0] ?? []
+      expect(written).toEqual(expect.arrayContaining([
+        expect.objectContaining({ bookUrl: 'local-txt:with-content' }),
+      ]))
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('clears the shelf even when the backup contains no books', async () => {
+    // 空备份也要整表写入空列表, 否则恢复前保留下来的本地书记录会变成孤儿。
+    const store: Record<string, string> = {}
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store[key] ?? null,
+      setItem: (key: string, value: string) => { store[key] = value },
+      removeItem: (key: string) => { delete store[key] },
+    })
+    try {
+      const shelf = await import('../api/bookshelf')
+      vi.mocked(shelf.saveBooks).mockClear()
+      const payload = createPayload()
+      payload.bookshelf.books = []
+
+      await restoreWebdavBackup(payload)
+
+      expect(shelf.saveBooks).toHaveBeenCalledWith([])
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+
+  it('reports invalid local books removed by the post-restore prune', async () => {
+    const store: Record<string, string> = {}
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store[key] ?? null,
+      setItem: (key: string, value: string) => { store[key] = value },
+      removeItem: (key: string) => { delete store[key] },
+    })
+    try {
+      const { invokeEnvelope } = await import('../api/invoke')
+      vi.mocked(invokeEnvelope)
+        .mockResolvedValueOnce({ migrated: false } as never)
+        .mockResolvedValueOnce({
+          removed: [{ name: '旧本地书', bookUrl: 'local-txt:old' }],
+        } as never)
+
+      const report = await restoreWebdavBackup(createPayload())
+
+      expect(report.removedLocalBooks).toEqual([
+        { name: '旧本地书', bookUrl: 'local-txt:old' },
+      ])
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('clears existing groups with a bulk overwrite instead of upserting one by one', async () => {
     // 回归测试: 用户反馈「备份恢复后书架分组不会被删除」。
     // saveBookGroup 是 upsert —— groupId 为 0 时后端会另分配一个新 id 再 push,

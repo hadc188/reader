@@ -120,7 +120,7 @@ pub async fn build_state(cfg: &AppConfig) -> anyhow::Result<AppState> {
         format!("v{}", env!("CARGO_PKG_VERSION")),
     ));
 
-    Ok(AppState {
+    let state = AppState {
         config: cfg.clone(),
         book_service,
         book_source_service,
@@ -133,5 +133,28 @@ pub async fn build_state(cfg: &AppConfig) -> anyhow::Result<AppState> {
         reading_stats_service,
         update_service,
         http_tts_service,
-    })
+    };
+
+    // 本地书正文不进备份，旧版恢复可能留下「记录在、正文没了」的失效书，启动时清掉。
+    // 失败只记日志，不阻断启动。
+    match crate::api::commands::book::prune_missing_local_books_core(&state).await {
+        Ok(report) => {
+            let removed = report.get("removed").and_then(|value| value.as_array());
+            let count = removed.map(Vec::len).unwrap_or(0);
+            if count > 0 {
+                let names: Vec<&str> = removed
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.get("name").and_then(|name| name.as_str()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                tracing::warn!(count, ?names, "removed local books whose content file is missing");
+            }
+        }
+        Err(err) => tracing::error!("清理失效本地书失败(不阻断启动, 下次启动重试): {err}"),
+    }
+
+    Ok(state)
 }

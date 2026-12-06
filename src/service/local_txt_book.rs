@@ -594,6 +594,13 @@ impl LocalTxtBookService {
         String::from_utf8(buf).map_err(|_| AppError::BadRequest("章节索引无效".to_string()))
     }
 
+    /// 本地正文文件是否存在（只 stat，不解析索引）。
+    pub fn has_content_file(&self, user_ns: &str, book_url: &str) -> bool {
+        self.book_dir(user_ns, book_url)
+            .map(|dir| dir.join("book.txt").is_file())
+            .unwrap_or(false)
+    }
+
     pub async fn delete_book_files(&self, user_ns: &str, book_url: &str) -> Result<bool, AppError> {
         self.invalidate_index(user_ns, book_url).await;
         let book_dir = self.book_dir(user_ns, book_url)?;

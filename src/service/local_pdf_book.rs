@@ -1000,6 +1000,13 @@ impl LocalPdfBookService {
         Ok((bytes, content_type.to_string()))
     }
 
+    /// 原始 PDF 是否还在（封面/索引可重建，`book.pdf` 没了才真读不了）。
+    pub fn has_content_file(&self, user_ns: &str, book_url: &str) -> bool {
+        self.book_dir(user_ns, book_url)
+            .map(|dir| dir.join("book.pdf").is_file())
+            .unwrap_or(false)
+    }
+
     pub async fn delete_book_files(&self, user_ns: &str, book_url: &str) -> Result<bool, AppError> {
         let book_dir = self.book_dir(user_ns, book_url)?;
         match fs::remove_dir_all(book_dir).await {

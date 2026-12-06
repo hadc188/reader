@@ -425,6 +425,13 @@ impl LocalEpubBookService {
         })
     }
 
+    /// 原始 EPUB 是否还在（manifest/正文可以重建，`original.epub` 没了才真读不了）。
+    pub fn has_content_file(&self, user_ns: &str, book_url: &str) -> bool {
+        self.book_dir(user_ns, book_url)
+            .map(|dir| dir.join("original.epub").is_file())
+            .unwrap_or(false)
+    }
+
     pub async fn delete_book_files(&self, user_ns: &str, book_url: &str) -> Result<bool, AppError> {
         // 先丢缓存句柄: 否则 Windows 上目录会因文件被占用而删不掉。
         self.invalidate_archive(book_url).await;

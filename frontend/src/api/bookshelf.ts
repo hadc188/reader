@@ -143,6 +143,8 @@ export function getBookContent(params: {
   bookSourceUrl?: string
   /** 本章标题：后端据此剥掉正文开头自带的重复标题（见 strip_leading_content_title） */
   chapterTitle?: string
+  /** 卷标题章标记：后端遇到 `isVolume && url.startsWith(title)` 的合成地址直接回空串 */
+  isVolume?: boolean
   index?: number
   refresh?: number
   /** 加载阶段回调：让「书源脚本 / 段评解析」这类长耗时可见 */

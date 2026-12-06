@@ -3979,6 +3979,11 @@ export const useReaderStore = defineStore('reader', () => {
   async function fetchChapterContent(index: number, forceRefresh = false, reportStage = false) {
     if (!book.value || !chapters.value[index]) return null
 
+    const chapter = chapters.value[index]
+    // 卷标题章不解析正文：合成地址不是章节页，跑正文脚本会抛「参数错误」。
+    // 必须在缓存判断之前短路 —— 卷章缓存的值就是空串，`get(...) || null` 会当失败。
+    if (chapter.isVolume && chapter.url.startsWith(chapter.title)) return ''
+
     // 命中已预加载内容 / 在途的预加载请求时都不会发请求，也就没有阶段可言。
     // 这两个提前返回必须发生在设置 stage **之前**：否则设了提示却走不到 finally，
     // 提示会永久卡在「正在获取章节…」。
@@ -3992,7 +3997,6 @@ export const useReaderStore = defineStore('reader', () => {
       if (pending) return pending
     }
 
-    const chapter = chapters.value[index]
     // 本次请求发起时的代次。换书/关闭预载会递增它, 迟到的响应据此放弃写缓存。
     const generation = chapterPreloadGeneration
 
@@ -4021,6 +4025,8 @@ export const useReaderStore = defineStore('reader', () => {
         // 正文里那行没有（`第六十七章 荒塔与绿铜` vs `第六十七章荒塔与绿铜`），
         // 后端按 `\s*` 匹配，与 legado 的「去除重复标题」一致。
         chapterTitle: chapter.title,
+        // 卷标题章标记：后端据此跳过正文规则。
+        isVolume: chapter.isVolume === true,
         refresh: forceRefresh ? 1 : 0,
         // 只有仍持有提示的那次加载才能更新阶段（并发加载时避免互相覆盖）
         onStage: reportStage && !localBook

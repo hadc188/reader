@@ -113,6 +113,10 @@ pub struct BookContentRequest {
     /// `strip_leading_content_title`。
     #[serde(rename = "chapterTitle")]
     pub chapter_title: Option<String>,
+    /// 卷标题章（一级目录）。为 `true` 且地址是「标题 + 序号」的合成地址时，
+    /// 正文直接返回空串。
+    #[serde(rename = "isVolume")]
+    pub is_volume: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1137,6 +1141,11 @@ pub async fn get_chapter_list(
     get_chapter_list_core(&state, req).await
 }
 
+/// 卷标题章的地址是否为目录解析拼出的**合成地址**（`finalize_chapter_url` 的「标题 + 序号」）。
+fn is_volume_placeholder_url(chapter_url: &str, chapter_title: &str) -> bool {
+    !chapter_title.trim().is_empty() && chapter_url.starts_with(chapter_title)
+}
+
 /// `get_book_content` 的共享实现。
 ///
 /// `on_stage` 是加载阶段回调。Tauri 侧传 `ipc::Channel`, Web 侧传 `None`
@@ -1232,6 +1241,18 @@ pub async fn get_book_content_core(
         return Ok(ApiResponse::ok(serde_json::Value::String(content)));
     }
 
+    // 卷标题章不跑正文规则（对齐 legado `isVolume && url.startsWith(title)`）：
+    // 合成地址不是章节页，正文脚本会抛「参数错误」。
+    if req.is_volume == Some(true)
+        && req.chapter_url.as_deref().is_some_and(|url| {
+            req.chapter_title
+                .as_deref()
+                .is_some_and(|title| is_volume_placeholder_url(url, title))
+        })
+    {
+        return Ok(ApiResponse::ok(serde_json::Value::String(String::new())));
+    }
+
     // Determine book_url and chapter_url
     let (book_url, chapter_url) = if let Some(url) = &req.chapter_url {
         // Check if url looks like a book URL (not a chapter URL) and we have an index
@@ -1298,7 +1319,12 @@ pub async fn get_book_content_core(
                     )));
                 }
             }
-            (url.clone(), chapters[idx].url.clone())
+            // 按 index 取章时同样跳过卷标题章。
+            let target = &chapters[idx];
+            if target.is_volume && is_volume_placeholder_url(&target.url, &target.title) {
+                return Ok(ApiResponse::ok(serde_json::Value::String(String::new())));
+            }
+            (url.clone(), target.url.clone())
         } else {
             // Prefer the explicit book URL so offline reads use the same cache
             // directory that was used when the chapter was cached.
@@ -4630,6 +4656,7 @@ mod tests {
         take_available_source_sse_matches, GetAvailableBookSourceRequest,
         SearchCancellationGuard, SEARCH_CANCELLATIONS, SEARCH_CANCEL_REQUESTS,
         SEARCH_CANCEL_REQUEST_TTL,
+        is_volume_placeholder_url,
     };
     use crate::error::error::AppError;
     use crate::model::book_chapter::BookChapter;
@@ -4648,6 +4675,20 @@ mod tests {
             enable,
             order: id.unsigned_abs() as i64,
         }
+    }
+
+    /// 卷标题章的合成地址（`finalize_chapter_url` 拼出来的「标题 + 序号」）必须能被认出：
+    /// 认不出就会把它当章节页去抓、去跑正文脚本，番茄一类书源会抛「参数错误」。
+    #[test]
+    fn detects_volume_placeholder_chapter_urls() {
+        assert!(is_volume_placeholder_url("第一卷：默认0", "第一卷：默认"));
+        assert!(!is_volume_placeholder_url(
+            "https://fanqienovel.com/page/7665193065501445145#7670031790517518872",
+            "第1章 雷火馆"
+        ));
+        // 标题为空时不能判成卷章（否则真实章节会被整章跳过）。
+        assert!(!is_volume_placeholder_url("第一卷：默认0", ""));
+        assert!(!is_volume_placeholder_url("https://example.test/1", "第一卷：默认"));
     }
 
     #[test]

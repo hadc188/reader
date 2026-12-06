@@ -107,6 +107,7 @@ describe('reader local txt chapters', () => {
       chapterUrl: 'local-txt:abc123#0',
       bookSourceUrl: 'local-txt',
       chapterTitle: '第一章',
+      isVolume: false,
       refresh: 0,
     })
   })
@@ -129,6 +130,33 @@ describe('reader local txt chapters', () => {
     // 卷标题章正文天然为空，必须原样返回空串交给渲染层画标题页，
     // 而不是抛「书源正文解析为空」（issue #33）。
     await expect(readerStore.fetchChapterContent(0)).resolves.toBe('')
+  })
+
+  it('does not run the content rule for a synthetic volume chapter url', async () => {
+    // 番茄这类书源把卷名的 url 留空，目录解析会拼出「标题 + 序号」的合成地址。
+    // 拿它去请求会跑正文脚本并抛「参数错误」（线上报错就是
+    // `bad request: 参数错误 at <anonymous> (eval_script:2:155)`）。
+    const appStore = useAppStore()
+    const readerStore = useReaderStore()
+    appStore.setOnlineStatus(true)
+    readerStore.book = {
+      name: '神通者',
+      author: '天蚕土豆',
+      origin: 'https://fanqienovel.com',
+      bookUrl: 'https://fanqienovel.com/page/7665193065501445145',
+    }
+    readerStore.chapters = [
+      { title: '第一卷：默认', url: '第一卷：默认0', index: 0, isVolume: true },
+      {
+        title: '第0章 新书感言',
+        url: 'https://fanqienovel.com/page/7665193065501445145#7665231561104556569',
+        index: 1,
+      },
+    ]
+
+    await expect(readerStore.fetchChapterContent(0)).resolves.toBe('')
+    // 合成地址不是章节页：一次请求都不该发。
+    expect(getBookContent).not.toHaveBeenCalled()
   })
 
   it('allows an empty non-volume local txt chapter', async () => {
@@ -266,6 +294,7 @@ describe('reader local txt chapters', () => {
       chapterUrl: 'chapter-1',
       bookSourceUrl: 'test-source',
       chapterTitle: '第二章',
+      isVolume: false,
       refresh: 0,
     })
   })
@@ -1537,6 +1566,7 @@ describe('reader in-place chapter refresh', () => {
       chapterUrl: 'chapter-8',
       bookSourceUrl: 'test-source',
       chapterTitle: '第9章',
+      isVolume: false,
       refresh: 1,
       onStage: expect.any(Function),
     })

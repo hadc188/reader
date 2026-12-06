@@ -5,16 +5,21 @@ use crate::util::time::now_ts;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::time::Duration;
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 use tauri_plugin_dialog::DialogExt;
 use tokio::fs;
 
 const MAX_BACKUP_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_BACKUP_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_BACKUP_CONTENT_BYTES: u64 = 128 * 1024 * 1024;
+const WEBDAV_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const WEBDAV_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const WEBDAV_DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const WEBDAV_DOWNLOAD_ATTEMPTS: usize = 3;
+const WEBDAV_RETRY_DELAY: Duration = Duration::from_millis(700);
 const COMPATIBLE_BACKUP_FILES: [&str; 7] = [
     "reader-rust.json",
     "bookshelf.json",
@@ -113,6 +118,53 @@ pub struct BackupArchiveFile {
 pub struct BinaryResponse {
     pub bytes: Vec<u8>,
     pub content_type: Option<String>,
+}
+
+/// 下载失败的原始原因。`reqwest::Error` 的 `Display` 只给 "error decoding response
+/// body"，容易误判成网盘不可用；这里保留完整错误链用于重试与报错。
+#[derive(Debug)]
+enum WebdavDownloadError {
+    Status(AppError),
+    Transport(reqwest::Error),
+    Body(reqwest::Error),
+    Incomplete(String),
+}
+
+impl WebdavDownloadError {
+    fn is_retryable(&self) -> bool {
+        match self {
+            Self::Status(error) => matches!(
+                error,
+                AppError::BadRequest(message)
+                    if (500..=599).any(|status| message.contains(&format!("状态码 {status}")))
+                    || message.contains("状态码 408")
+                    || message.contains("状态码 429")
+            ),
+            Self::Transport(error) => {
+                error.is_timeout() || error.is_connect() || error.is_request() || error.is_decode()
+            }
+            Self::Body(_) => true,
+            Self::Incomplete(_) => true,
+        }
+    }
+
+    fn into_app_error(self) -> AppError {
+        match self {
+            Self::Status(error) => error,
+            Self::Transport(error) | Self::Body(error) => {
+                if error.is_timeout() {
+                    AppError::BadRequest(
+                        "远端备份下载超时，网络可能在传输中断开，请重试".to_string(),
+                    )
+                } else if error.is_body() || error.is_decode() {
+                    AppError::BadRequest("远端备份传输中断（响应体不完整），请重试".to_string())
+                } else {
+                    AppError::Http(error)
+                }
+            }
+            Self::Incomplete(detail) => AppError::BadRequest(detail),
+        }
+    }
 }
 
 #[tauri::command]
@@ -586,21 +638,36 @@ pub async fn download_legado_webdav_backup(
     req: LegadoWebdavBackupRequest,
 ) -> Result<BinaryResponse, AppError> {
     validate_archive_filename(&req.filename)?;
-    let client = webdav_client()?;
     let (_, root_url) = legado_root_webdav_urls(&req.config)?;
     let file_url = format!("{}{}", root_url, encode_webdav_filename(&req.filename));
-    let response = authorized_request(&client, reqwest::Method::GET, &file_url, &req.config)
-        .send()
-        .await?;
-    let response = ensure_webdav_status(response, &[200]).await?;
-    if response.content_length().is_some_and(|size| size > MAX_BACKUP_ARCHIVE_BYTES) {
-        return Err(AppError::BadRequest("远端备份压缩包超过 128 MB".to_string()));
+    let client = webdav_download_client()?;
+    let mut last_error = None;
+
+    for attempt in 1..=WEBDAV_DOWNLOAD_ATTEMPTS {
+        match download_webdav_file_with_client(&client, &file_url, &req.config).await {
+            Ok(bytes) => {
+                return Ok(BinaryResponse {
+                    bytes,
+                    content_type: Some("application/zip".to_string()),
+                });
+            }
+            Err(error) if error.is_retryable() && attempt < WEBDAV_DOWNLOAD_ATTEMPTS => {
+                tracing::warn!(
+                    "WebDAV 备份下载失败，正在重试 {}/{}: {}: {error:?}",
+                    attempt + 1,
+                    WEBDAV_DOWNLOAD_ATTEMPTS,
+                    req.filename
+                );
+                last_error = Some(error);
+                tokio::time::sleep(WEBDAV_RETRY_DELAY * attempt as u32).await;
+            }
+            Err(error) => return Err(error.into_app_error()),
+        }
     }
-    let bytes = response.bytes().await?;
-    if bytes.len() as u64 > MAX_BACKUP_ARCHIVE_BYTES {
-        return Err(AppError::BadRequest("远端备份压缩包超过 128 MB".to_string()));
-    }
-    Ok(BinaryResponse { bytes: bytes.to_vec(), content_type: Some("application/zip".to_string()) })
+
+    Err(last_error
+        .map(WebdavDownloadError::into_app_error)
+        .unwrap_or_else(|| AppError::BadRequest("远端备份下载失败，请重试".to_string())))
 }
 
 #[tauri::command]
@@ -660,9 +727,107 @@ pub async fn delete_legado_webdav_backup(
 
 fn webdav_client() -> Result<reqwest::Client, AppError> {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
+        .connect_timeout(WEBDAV_CONNECT_TIMEOUT)
+        .timeout(WEBDAV_REQUEST_TIMEOUT)
         .build()
         .map_err(AppError::Http)
+}
+
+fn webdav_download_client() -> Result<reqwest::Client, AppError> {
+    reqwest::Client::builder()
+        .connect_timeout(WEBDAV_CONNECT_TIMEOUT)
+        .read_timeout(WEBDAV_DOWNLOAD_IDLE_TIMEOUT)
+        .gzip(false)
+        .brotli(false)
+        .deflate(false)
+        .build()
+        .map_err(AppError::Http)
+}
+
+async fn download_webdav_file_with_client(
+    client: &reqwest::Client,
+    file_url: &str,
+    config: &LegadoWebdavConfig,
+) -> Result<Vec<u8>, WebdavDownloadError> {
+    let response = authorized_request(client, reqwest::Method::GET, file_url, config)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+        .map_err(WebdavDownloadError::Transport)?;
+
+    if response.status() != reqwest::StatusCode::OK {
+        let status = response.status().as_u16();
+        let message = response.text().await.unwrap_or_default();
+        let detail = message.trim().chars().take(160).collect::<String>();
+        let error = AppError::BadRequest(if detail.is_empty() {
+            format!("网盘请求失败（状态码 {status}）")
+        } else {
+            format!("网盘请求失败（状态码 {status}）：{detail}")
+        });
+        return Err(WebdavDownloadError::Status(error));
+    }
+
+    let expected = response.content_length();
+    if expected.is_some_and(|size| size > MAX_BACKUP_ARCHIVE_BYTES) {
+        return Err(WebdavDownloadError::Status(AppError::BadRequest(
+            "远端备份压缩包超过 128 MB".to_string(),
+        )));
+    }
+    let bytes = read_download_body(response, MAX_BACKUP_ARCHIVE_BYTES).await?;
+    if bytes.len() as u64 > MAX_BACKUP_ARCHIVE_BYTES {
+        return Err(WebdavDownloadError::Status(AppError::BadRequest(
+            "远端备份压缩包超过 128 MB".to_string(),
+        )));
+    }
+    if let Some(expected_size) = expected.filter(|size| *size != bytes.len() as u64) {
+        return Err(WebdavDownloadError::Incomplete(format!(
+            "远端备份下载不完整（应为 {expected_size} 字节，实际收到 {} 字节）",
+            bytes.len()
+        )));
+    }
+    if !has_zip_end_record(&bytes) {
+        return Err(WebdavDownloadError::Incomplete(
+            "远端备份下载不完整，ZIP 文件缺少结尾记录，请重试".to_string(),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// ZIP 的 EOCD 记录在文件末尾；缺失说明下载被截断，必须走重试。
+fn has_zip_end_record(bytes: &[u8]) -> bool {
+    const EOCD_WITHOUT_COMMENT: usize = 22;
+    const MAX_COMMENT: usize = 65_535;
+    if bytes.len() < EOCD_WITHOUT_COMMENT {
+        return false;
+    }
+    bytes[bytes
+        .len()
+        .saturating_sub(MAX_COMMENT + EOCD_WITHOUT_COMMENT)..]
+        .windows(4)
+        .any(|window| window == b"PK\x05\x06")
+}
+
+async fn read_download_body(
+    response: reqwest::Response,
+    max_bytes: u64,
+) -> Result<Vec<u8>, WebdavDownloadError> {
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
+        let chunk = chunk.map_err(WebdavDownloadError::Body)?;
+        let new_len = bytes.len().checked_add(chunk.len()).ok_or_else(|| {
+            WebdavDownloadError::Status(AppError::BadRequest(
+                "远端备份压缩包超过 128 MB".to_string(),
+            ))
+        })?;
+        if new_len as u64 > max_bytes {
+            return Err(WebdavDownloadError::Status(AppError::BadRequest(
+                "远端备份压缩包超过 128 MB".to_string(),
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 fn authorized_request(
@@ -1447,6 +1612,65 @@ fn read_backup_archive(bytes: Vec<u8>) -> Result<HashMap<String, String>, AppErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_truncated_zip_server() -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let body = build_backup_archive(vec![BackupArchiveFile {
+            name: "bookshelf.json".to_string(),
+            content: "[{\"name\":\"测试\"}]".to_string(),
+        }])
+        .unwrap();
+
+        tokio::spawn(async move {
+            for attempt in 1..=3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                seen.fetch_add(1, Ordering::SeqCst);
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/zip\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                let partial = if attempt < 3 {
+                    body.len() / 2
+                } else {
+                    body.len()
+                };
+                socket.write_all(&body[..partial]).await.unwrap();
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        (format!("http://{address}/dav/"), requests)
+    }
+
+    #[tokio::test]
+    async fn webdav_backup_download_retries_truncated_body() {
+        let (base_url, requests) = spawn_truncated_zip_server().await;
+        let config = LegadoWebdavConfig {
+            url: base_url,
+            account: "reader".to_string(),
+            password: "secret".to_string(),
+            directory: Some("legado".to_string()),
+        };
+
+        let result = download_legado_webdav_backup(LegadoWebdavBackupRequest {
+            config,
+            filename: "backup-test.zip".to_string(),
+        })
+        .await;
+
+        assert!(result.is_ok());
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+    }
 
     /// 目标目录走 header。缺失/空/中文/空格的还原，以及"根目录"回退，
     /// 都必须与原先 `path: Option<String>`（None → "/"）行为一致。
@@ -1517,6 +1741,7 @@ mod tests {
         ])
         .unwrap();
 
+        assert!(has_zip_end_record(&bytes));
         let contents = read_backup_archive(bytes).unwrap();
 
         assert_eq!(contents["bookshelf.json"], "[{\"name\":\"测试书籍\"}]");
@@ -1536,6 +1761,17 @@ mod tests {
         let error = read_backup_archive(bytes).unwrap_err();
 
         assert!(matches!(error, AppError::BadRequest(message) if message.contains("未找到可恢复的数据")));
+    }
+
+    #[test]
+    fn truncated_zip_is_detected_without_content_length() {
+        let bytes = build_backup_archive(vec![BackupArchiveFile {
+            name: "bookshelf.json".to_string(),
+            content: "[{\"name\":\"测试书籍\"}]".to_string(),
+        }])
+        .unwrap();
+        assert!(has_zip_end_record(&bytes));
+        assert!(!has_zip_end_record(&bytes[..bytes.len() / 2]));
     }
 
     #[test]

@@ -2363,9 +2363,8 @@ async function loadMsTtsVoices() {
     msVoices.value = await listMsTtsVoices()
     syncMsStyles()
   } catch (error) {
-    // 音色列表拉不到不该阻断其它通道：保留默认音色，只提示一行可读错误。
+    // 音色列表拉不到不该阻断其它通道：保留默认音色，只在设置项下方提示可读错误。
     msVoiceError.value = (error as Error).message || '读取微软朗读音色失败'
-    appStore.showToast(msVoiceError.value, 'error')
   } finally {
     msVoicesLoading.value = false
   }

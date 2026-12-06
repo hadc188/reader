@@ -370,6 +370,45 @@ describe('compatible backup archives', () => {
     expect(result.payload.localState).toEqual({})
   })
 
+  it('drops phone-local cover paths when restoring a Legado archive', () => {
+    // 手机端自定义封面存的是本地文件路径, 桌面端取不到; 留着会让书架卡片
+    // 永远停在书名兜底图, 而且优先级高于「刷新信息」找回的书源封面。
+    const result = parseCompatibleBackupArchive({
+      'bookshelf.json': JSON.stringify([
+        {
+          name: '有自定义封面',
+          author: '作者',
+          bookUrl: 'https://example.test/a',
+          origin: 'https://source.test',
+          coverUrl: 'https://img.example/rule.jpg',
+          customCoverUrl: '/storage/emulated/0/Android/data/io.legado.app/cache/cover/a.jpg',
+        },
+        {
+          name: '用默认封面',
+          author: '作者',
+          bookUrl: 'https://example.test/b',
+          origin: 'https://source.test',
+          coverUrl: 'https://img.example/b.jpg',
+          customCoverUrl: 'use_default_cover',
+        },
+        {
+          name: '保留网络封面',
+          author: '作者',
+          bookUrl: 'https://example.test/c',
+          origin: 'https://source.test',
+          coverUrl: 'https://img.example/c.jpg',
+          customCoverUrl: 'https://img.example/custom.jpg',
+        },
+      ]),
+    })
+
+    const [custom, defaultCover, remote] = result.payload.bookshelf.books
+    expect(custom?.customCoverUrl).toBeUndefined()
+    expect(custom?.coverUrl).toBe('https://img.example/rule.jpg')
+    expect(defaultCover?.customCoverUrl).toBeUndefined()
+    expect(remote?.customCoverUrl).toBe('https://img.example/custom.jpg')
+  })
+
   it('prefers the embedded reader backup when it is available', () => {
     const payload = createPayload()
     const result = parseCompatibleBackupArchive({

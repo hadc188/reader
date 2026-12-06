@@ -237,6 +237,14 @@ export function setBooksGroupMask(bookUrls: string[], groupMask: number) {
   ).then((r) => r.data)
 }
 
+/**
+ * 重拉书源详情并写回书架（手机端详情页「刷新」）。
+ * `getBookInfo` 只返回详情，不落库。
+ */
+export function refreshBookInfo(url: string, origin?: string) {
+  return post<Book>('/refreshBookInfo', { url, bookSourceUrl: origin }).then((r) => r.data)
+}
+
 export function setBookSource(params: {
   bookUrl: string
   newUrl: string
@@ -256,6 +264,22 @@ export function setBookSource(params: {
 }
 
 // ─── Cover helper ───
+/**
+ * 封面地址在本机是否可用。
+ *
+ * 手机端自定义封面是本地文件路径（`/storage/...`、`content://`），
+ * `use_default_cover` 是 Legado 的「默认封面」魔法值 —— 桌面端都取不到，
+ * 按「没有封面」处理；http(s) 与本应用自己的资源路径可用。
+ */
+export function isUsableCoverUrl(coverUrl?: string) {
+  const value = (coverUrl ?? '').trim()
+  if (!value || value === 'use_default_cover') return false
+  if (value.startsWith('http://') || value.startsWith('https://')) return true
+  return value.startsWith('/reader3/')
+    || value.startsWith('/local-pdf/')
+    || value.startsWith('/files?')
+}
+
 /**
  * 把书源封面地址转成 reader 协议的 `/cover` 地址。
  *

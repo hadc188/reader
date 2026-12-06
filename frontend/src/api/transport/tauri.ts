@@ -71,6 +71,7 @@ export const COMMAND_BY_PATH: Record<string, string> = {
   '/reader3/deleteBooks': 'delete_books',
   '/reader3/saveBookProgress': 'save_book_progress',
   '/reader3/getBookInfo': 'get_book_info',
+  '/reader3/refreshBookInfo': 'refresh_book_info',
   '/reader3/getChapterList': 'get_chapter_list',
   '/reader3/getCacheOverview': 'get_cache_overview',
   '/reader3/getCacheManifest': 'get_cache_manifest',

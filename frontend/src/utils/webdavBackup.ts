@@ -739,13 +739,25 @@ function toFiniteNumber(value: unknown, fallback = 0) {
   return Number.isFinite(number) ? number : fallback
 }
 
+/** 本机可用的封面地址；手机本地路径与 `use_default_cover` 返回 `undefined`。 */
+function desktopUsableCoverUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const url = value.trim()
+  if (!url || url === 'use_default_cover') return undefined
+  if (url.startsWith('http://') || url.startsWith('https://')) return url
+  return undefined
+}
+
 function toBook(value: JsonRecord): Book | null {
   const name = typeof value.name === 'string' ? value.name : ''
   const author = typeof value.author === 'string' ? value.author : ''
   const bookUrl = typeof value.bookUrl === 'string' ? value.bookUrl : ''
   const origin = typeof value.origin === 'string' ? value.origin : ''
   if (!bookUrl || !origin) return null
-  return { ...value, name, author, bookUrl, origin } as unknown as Book
+  const book = { ...value, name, author, bookUrl, origin } as unknown as Book
+  book.coverUrl = desktopUsableCoverUrl(value.coverUrl)
+  book.customCoverUrl = desktopUsableCoverUrl(value.customCoverUrl)
+  return book
 }
 
 function toBookGroup(value: JsonRecord): BookGroup | null {

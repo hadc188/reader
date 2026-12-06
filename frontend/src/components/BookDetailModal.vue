@@ -6,6 +6,26 @@
     <Transition name="scale">
       <div v-if="modelValue && book" :key="detailKey" class="modal-container" @click.self="close">
         <div class="detail-modal">
+          <!-- 小刷新按钮：重拉书源详情并写回书架，替代换源来修封面。 -->
+          <button
+            v-if="!isEditing && !isLocal && isShelfBook()"
+            class="modal-refresh"
+            type="button"
+            :disabled="refreshingInfo"
+            aria-label="刷新书籍信息"
+            :title="refreshingInfo ? '正在刷新书籍信息…' : '刷新书籍信息（重新获取封面与简介）'"
+            @click="refreshDetail"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              :class="{ spinning: refreshingInfo }"
+            >
+              <path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6" />
+            </svg>
+          </button>
           <button class="modal-close" @click="close">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M18 6 6 18M6 6l12 12" />
@@ -92,6 +112,7 @@
           <div class="book-header">
             <div class="book-cover-lg">
               <BookCover
+                :key="`detail-cover-${coverReloadNonce}`"
                 :name="displayBook.name"
                 :author="displayBook.author"
                 :cover-url="coverRawUrl"
@@ -348,7 +369,7 @@
 <script setup lang="ts">
 import { ref, watch, computed, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
-import { getChapterList, saveBook, setBookSource, getBookInfo } from '../api/bookshelf'
+import { getChapterList, saveBook, setBookSource, getBookInfo, refreshBookInfo, isUsableCoverUrl } from '../api/bookshelf'
 import BookCover from './BookCover.vue'
 import { getAvailableBookSourceSSE } from '../api/search'
 import { deleteBookSource } from '../api/source'
@@ -474,11 +495,16 @@ const coverRawUrl = computed(() => {
   // 用户点「恢复原始封面」时保存的是**空串**(表示回落到书源封面), 空串是 falsy,
   // 会被 `||` 跳过而回落到 `props.book.customCoverUrl` —— 那正是刚被删除的旧封面
   // 文件, 图片 404 → 显示文字兜底, 用户刚点完还原却看不到书源封面。
-  return isEditing.value
-    ? (draft.value.customCoverUrl || props.book.coverUrl || detailCover.value || '')
-    : savedOverride.value
-    ? (savedOverride.value.customCoverUrl || props.book.coverUrl || detailCover.value || '')
-    : ((props.book as Book).customCoverUrl || props.book.coverUrl || detailCover.value || '')
+  if (isEditing.value) {
+    return draft.value.customCoverUrl || props.book.coverUrl || detailCover.value || ''
+  }
+  const rawCustomCover = savedOverride.value
+    ? savedOverride.value.customCoverUrl
+    : (props.book as Book).customCoverUrl
+  // 手机本地路径的自定义封面在本机取不到，按「没有自定义封面」处理。
+  const customCover = isUsableCoverUrl(rawCustomCover) ? rawCustomCover : ''
+  // 自定义封面 > 刷新结果 > 书架地址 > 详情页兜底。
+  return customCover || refreshedCover.value || props.book.coverUrl || detailCover.value || ''
 })
 
 const displayChapters = computed(() => {
@@ -503,6 +529,15 @@ const detailIntro = ref('')
  *  点进详情弹窗却是空封面」—— 后台 `/cover` 其实能拿到图，只是前端从没
  *  请求过它。 */
 const detailCover = ref('')
+
+/** 手动刷新拿回的封面：优先级高于 `props.book.coverUrl`，因为刷新就是换掉失效地址。 */
+const refreshedCover = ref('')
+
+/** 刷新请求进行中（按钮旋转）。 */
+const refreshingInfo = ref(false)
+
+/** 刷新时新旧地址可能相同，换 key 让 `<img>` 重新请求。 */
+const coverReloadNonce = ref(0)
 
 /** 非编辑态展示用的书籍信息: 优先用刚保存的结果, 其次才是 props。
  *  props.book 是打开弹窗时的对象引用, 保存后不会自动更新。 */
@@ -645,6 +680,8 @@ function resetDetailState() {
   loadedCatalogIdentity.value = ''
   detailIntro.value = ''
   detailCover.value = ''
+  refreshedCover.value = ''
+  refreshingInfo.value = false
 }
 
 /** 补拉书源详情页的完整简介与封面（搜索结果的 intro 通常只是站点摘要，
@@ -655,12 +692,65 @@ async function loadDetailIntro(loadId: number, bookKey: string) {
   try {
     const info = await getBookInfo(b.bookUrl, b.origin)
     if (!isCurrentDetail(loadId, bookKey)) return
-    if (info?.coverUrl && !b.coverUrl) {
+    const hasCover = isUsableCoverUrl(b.coverUrl)
+      || isUsableCoverUrl((b as Book).customCoverUrl)
+    if (info?.coverUrl && !hasCover) {
       detailCover.value = info.coverUrl
+      // 详情页已经找到了封面就顺手落库 —— 手机端 `upCoverByRule` 同样会把找到的
+      // 封面写回书架。不写的话书架卡片永远停在书名兜底图，用户必须每次点进
+      // 详情才看得到封面（WebDAV 恢复后尤其明显：备份里没有封面文件的缓存）。
+      void persistCoverForShelf(bookKey, info.coverUrl)
     }
     if (info?.intro) detailIntro.value = info.intro
   } catch {
     // 详情页拉取失败就退回搜索结果里的简介，不打扰用户。
+  }
+}
+
+/** 把详情页刚拿到的封面写回书架；只补空，不覆盖已有封面。 */
+async function persistCoverForShelf(bookKey: string, coverUrl: string) {
+  const shelfBook = findShelfBook()
+  if (!shelfBook || isUsableCoverUrl(shelfBook.customCoverUrl)) return
+  // 已有可用的书源封面时不覆盖：这是一次「补空」，不是刷新。
+  if (isUsableCoverUrl(shelfBook.coverUrl)) return
+  if (shelfBook.coverUrl === coverUrl) return
+  try {
+    await saveBook({ ...shelfBook, coverUrl })
+    if (detailKey.value === bookKey) await shelfStore.fetchBooks()
+  } catch {
+    // 补封面失败不影响阅读，静默即可 —— 下次打开详情会再试一次。
+  }
+}
+
+/** 「刷新信息」：重拉书源详情并写回书架，与打开弹窗时的补拉不同，会覆盖已有封面地址。 */
+async function refreshDetail() {
+  const b = props.book as Book | null
+  if (!b || !b.bookUrl || isLocal.value || refreshingInfo.value) return
+  const loadId = detailLoadId
+  const bookKey = detailKey.value
+  refreshingInfo.value = true
+  try {
+    const fresh = await refreshBookInfo(b.bookUrl, b.origin)
+    if (!isCurrentDetail(loadId, bookKey)) return
+    if (fresh?.coverUrl) {
+      refreshedCover.value = fresh.coverUrl
+      detailCover.value = fresh.coverUrl
+    }
+    // 简介也要跟着换：详情页的简介比搜索结果摘要完整，刷新就该拿到最新那份。
+    if (fresh?.intro) detailIntro.value = fresh.intro
+    // 地址没变时 `<img>` 不会重新请求，换 key 强制重建。
+    coverReloadNonce.value += 1
+    await shelfStore.fetchBooks().catch(() => undefined)
+    appStore.showToast(
+      fresh?.coverUrl ? '已刷新书籍信息' : '已刷新其它信息，书源没有提供封面',
+      fresh?.coverUrl ? 'success' : 'warning',
+    )
+  } catch (error) {
+    if (isCurrentDetail(loadId, bookKey)) {
+      appStore.showToast((error as Error).message || '刷新失败', 'error')
+    }
+  } finally {
+    refreshingInfo.value = false
   }
 }
 
@@ -1485,6 +1575,37 @@ async function removeFromShelf() {
   z-index: 1;
 }
 
+/* 小刷新按钮：和关闭按钮并排。 */
+.modal-refresh {
+  position: absolute;
+  top: max(var(--space-4), calc(var(--safe-area-top) * 0.35));
+  right: calc(var(--space-4) + 36px);
+  width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-md);
+  color: var(--color-text-tertiary);
+  transition: all var(--duration-fast);
+  z-index: 1;
+}
+
+.modal-refresh:hover:not(:disabled) {
+  background: var(--color-bg-hover);
+  color: var(--color-text);
+}
+
+.modal-refresh:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.modal-refresh svg {
+  width: 17px;
+  height: 17px;
+}
+
 .modal-close:hover {
   background: var(--color-bg-hover);
   color: var(--color-text);
@@ -1521,6 +1642,8 @@ async function removeFromShelf() {
   font-weight: 700;
   margin-bottom: var(--space-2);
   line-height: var(--leading-tight);
+  /* 右上角有刷新/关闭两个图标按钮，标题留出空间避免被压住。 */
+  padding-right: 56px;
 }
 
 .author {
@@ -1983,10 +2106,14 @@ async function removeFromShelf() {
   margin-top: var(--space-6);
   padding-top: var(--space-5);
   border-top: 1px solid var(--color-divider);
+/* 窗口很窄时整颗按钮换行，不让中文在按钮内部断行。 */
+  flex-wrap: wrap;
 }
 
 .action-btn {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 96px;
+  white-space: nowrap;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2146,5 +2273,24 @@ async function removeFromShelf() {
 .action-btn:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+}
+
+/* 刷新请求期间图标旋转，避免用户以为按钮没响应。 */
+.action-btn svg.spinning,
+.modal-refresh svg.spinning {
+  animation: action-btn-spin 0.9s linear infinite;
+}
+
+@keyframes action-btn-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .action-btn svg.spinning,
+  .modal-refresh svg.spinning {
+    animation: none;
+  }
 }
 </style>

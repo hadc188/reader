@@ -5,6 +5,7 @@ import {
   getBookshelfWithCacheInfo,
   getCoverUrl,
   importLocalBookFolder,
+  isUsableCoverUrl,
 } from './bookshelf'
 
 // bookshelf.ts 依赖 invoke 层, 这里只测纯函数 getCoverUrl, 不需要真的发请求。
@@ -70,6 +71,26 @@ describe('getCoverUrl', () => {
    *  这里确认前缀判断没有宽松到吞掉任意相对路径。 */
   it('does not treat an arbitrary relative path as a local asset', () => {
     expect(getCoverUrl('covers/local.png')).toBe('covers/local.png')
+  })
+})
+
+describe('isUsableCoverUrl', () => {
+  /** 手机端自定义封面是本地文件路径, 桌面端永远取不到；`use_default_cover`
+   *  是 Legado 的魔法值，同样按「没有封面」处理。 */
+  it('rejects phone-local cover paths restored from a Legado backup', () => {
+    expect(isUsableCoverUrl('/storage/emulated/0/Android/data/io.legado.app/cache/cover/a.jpg'))
+      .toBe(false)
+    expect(isUsableCoverUrl('content://media/external/images/1')).toBe(false)
+    expect(isUsableCoverUrl('use_default_cover')).toBe(false)
+    expect(isUsableCoverUrl('')).toBe(false)
+    expect(isUsableCoverUrl(undefined)).toBe(false)
+  })
+
+  it('keeps remote covers and this app own assets', () => {
+    expect(isUsableCoverUrl('https://img.example/a.jpg')).toBe(true)
+    expect(isUsableCoverUrl(`${readerOrigin}/files?path=default/covers/a.png`)).toBe(true)
+    expect(isUsableCoverUrl('/reader3/localEpubAsset?bookUrl=x&path=y')).toBe(true)
+    expect(isUsableCoverUrl('/local-pdf/abc/cover.jpg')).toBe(true)
   })
 })
 

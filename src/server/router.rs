@@ -99,6 +99,7 @@ pub fn build(state: AppState, _options: WebOptions, static_source: Option<Static
             get(get_shelf_book_with_cache_info),
         )
         .route("/reader3/getBookInfo", post(get_book_info))
+        .route("/reader3/refreshBookInfo", post(refresh_book_info))
         .route("/reader3/getChapterList", post(get_chapter_list))
         .route("/reader3/getBookContent", post(get_book_content))
         .route("/reader3/saveBook", post(save_book))
@@ -243,6 +244,14 @@ async fn get_book_info(
     Json(req): Json<book_cmd::BookInfoRequest>,
 ) -> Response {
     envelope(book_cmd::get_book_info_core(&state, req).await)
+}
+
+/// 刷新书籍详情并写回书架（桌面详情页「刷新信息」按钮的同一条路径）。
+async fn refresh_book_info(
+    State(state): State<AppState>,
+    Json(req): Json<book_cmd::BookInfoRequest>,
+) -> Response {
+    envelope(book_cmd::refresh_book_info_core(&state, req).await)
 }
 
 async fn get_chapter_list(

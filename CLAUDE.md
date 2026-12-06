@@ -128,4 +128,8 @@ reader-rust 是「阅读3.0」的 Rust 实现，主形态是 **Tauri v2 桌面�
 - **字段规则里「脚本段 + 后续选择器段」也要串联**：详情页字段有一类写法是「`<js>` 先另抓一页，后面再跟选择器」（例如 `<js>java.ajax(另一个页面地址)</js>` 配一段 `tag.p.1:2@text`）—— 先用脚本换掉内容，再**在新内容上**选元素。`eval_field_rule_chain` 负责这条链（中间规则段保留 HTML 结构、末段按 `@text`/`@html` 取值）。**别退回只认 `</js>` 之前的部分**：那样脚本输出会被原样当成字段值，症状是**简介显示成一整页 HTML 源码**（详情弹窗里那屏 `<!DOCTYPE html…`）。
 - **脚本求值要模拟 Rhino 的 `lastResult`，不能只看 ECMAScript 完成值**：Rhino 返回「最后一条**有值**的语句」，ECMAScript 返回「完成值」。差别只在末尾是空完成语句时暴露 —— 书源正文规则常写 `result = decode(raw); if (result.length < 500) { result += "…" }`，条件为假时 QuickJS 的完成值是 `undefined`，前面算好的正文被整个丢掉，症状是**正文恒空且日志里没有任何异常**。`eval_js_inner_with_source` 因此在结果为 `undefined` 时回退「脚本是否改写过 `result`」：改写过就用它，没改写就返回空（不把输入原文当输出）。
 - **详情弹窗要补拉封面**：很多书源的 `ruleSearch.coverUrl` 是空的（搜索列表页没有封面图），封面只写在 `ruleBookInfo.coverUrl` 里。`BookDetailModal` 的 `loadDetailIntro` 除了补简介，也要把详情页的 `coverUrl` 存进 `detailCover` 并参与 `coverSrc` 的兜底链，否则「搜索结果有、点进详情弹窗就是空封面」。
+- **封面「有值但失效」只能重新拉详情，不能只补空**：WebDAV 备份里只有 `coverUrl` 字符串，手机端下载过的封面文件不在备份内。地址为空或过期（图床签名、换域名、防盗链）时书架上就只剩书名兜底图。两条修复路径都别删：
+  - `BookDetailModal` 打开时补拉详情，**找到封面且书架没有封面**就 `saveBook` 落库（对齐手机端 `upCoverByRule`），否则书架卡片永远停在兜底图；
+  - 详情页的「刷新信息」按钮走 `refresh_book_info`（`refresh_book_info_core`），与 `get_book_info` 的差别是**结果写回书架、且封面覆盖旧值** —— 这正是手机端详情页下拉刷新的语义。合并规则在 `apply_refreshed_book_info`：封面永远以详情为准，但 `original_intro` 有值（用户改过简介）时不覆盖简介，书名/作者只补空，`custom_cover_url` 只更新它背后的 `cover_url`（保住「恢复原始封面」），`toc_url` 只补空（换目录走换源，刷新封面不该作废目录缓存）。
+  - `webdavBackup.ts` 的 `toBook` 会丢掉 Legado 备份里的**手机本地封面路径**（`/storage/...`、`content://`、`use_default_cover`）：这类值在桌面端必然 404，而且自定义封面优先级最高，留着会让「刷新信息」也盖不过它。只保留 http(s) 地址。
 

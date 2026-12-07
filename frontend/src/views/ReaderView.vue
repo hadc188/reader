@@ -486,6 +486,7 @@ import {
   processSourceImageOptions,
   reserveImageSpace,
   settleReaderImageLayout,
+  rewriteSourceImageUrls,
 } from '../utils/sourceImageOptions'
 import { repairSourceImageHtml } from '../utils/sourceImageHtml'
 import { sanitizeEpubChapterHtml, sanitizeSourceChapterHtml } from '../utils/readerHtmlSanitize'
@@ -1427,6 +1428,11 @@ function formatChapterHtml(rawText: string) {
 
   rewriteLocalEpubAssetSrcs(wrapper)
   processSourceImageOptions(wrapper)
+  rewriteSourceImageUrls(
+    wrapper,
+    store.book?.origin || '',
+    store.currentChapter?.url || '',
+  )
   reserveImageSpace(wrapper)
   highlightSearchText(wrapper)
   return wrapper.innerHTML

@@ -2914,6 +2914,10 @@ impl BookService {
                 .filter(|hit| !hit.trim().is_empty())
         };
         if let Some(hit) = cached {
+            crate::api::protocol::remember_chapter_image_hosts(
+                &source.book_source_url,
+                &hit,
+            );
             tracing::debug!("get_content returning cached content, len={}", hit.len());
             return Ok(strip_leading_content_title(&hit, chapter_title));
         }
@@ -2956,6 +2960,10 @@ impl BookService {
                     book_ctx.clone(),
                 )
                 .await?;
+            crate::api::protocol::remember_chapter_image_hosts(
+                &source.book_source_url,
+                &content,
+            );
             tracing::debug!("get_content parsed content len={}", content.len());
 
             if !content.is_empty() {

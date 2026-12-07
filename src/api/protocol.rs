@@ -14,6 +14,7 @@ use crate::model::book_source::BookSource;
 use crate::util::text::{normalize_source_url, repair_encoded_url};
 use regex::{Captures, Regex};
 use std::collections::HashMap;
+use std::sync::Mutex;
 use tauri::http;
 use tauri::Manager;
 use url::Url;
@@ -58,6 +59,7 @@ async fn route(
         "/sourcePanelBridge" => source_panel_bridge_route(state, query, &request).await,
         "/sourcePanel" => source_panel_route(state, query, &request).await,
         "/cover" => cover_route(state, query).await,
+        "/chapterImage" => chapter_image_route(state, query).await,
         "/epub" => epub_route(state, query).await,
         "/pdf" => pdf_route(state, query).await,
         "/files" => files_route(state, query).await,
@@ -775,6 +777,211 @@ pub async fn cover_route(state: &AppState, query: &str) -> tauri::http::Response
                 .unwrap_or_default()
         }
     }
+}
+
+/// 正文图片代理：带书源请求头、Cookie 和章节页 Referer 取图，绕过图床防盗链。
+pub async fn chapter_image_route(
+    state: &AppState,
+    query: &str,
+) -> tauri::http::Response<Vec<u8>> {
+    let params: HashMap<String, String> =
+        serde_urlencoded::from_str(query).unwrap_or_default();
+    let url = params.get("path").map(String::as_str).unwrap_or_default();
+    let source_url = params.get("source").map(String::as_str).unwrap_or_default();
+    let chapter_url = params.get("chapter").map(String::as_str).unwrap_or_default();
+    if url.is_empty() || source_url.is_empty() {
+        return http::Response::builder()
+            .status(400)
+            .body(Vec::new())
+            .unwrap_or_default();
+    }
+    let target = match url::Url::parse(url) {
+        Ok(target) if matches!(target.scheme(), "http" | "https") => target,
+        _ => {
+            return http::Response::builder()
+                .status(400)
+                .body(Vec::new())
+                .unwrap_or_default()
+        }
+    };
+    if !chapter_image_host_allowed(source_url, target.host_str().unwrap_or_default()) {
+        return http::Response::builder()
+            .status(403)
+            .body(Vec::new())
+            .unwrap_or_default();
+    }
+
+    let source = match state.book_source_service.get("default", source_url).await {
+        Ok(Some(source)) => source,
+        Ok(None) => {
+            return http::Response::builder()
+                .status(404)
+                .body(Vec::new())
+                .unwrap_or_default()
+        }
+        Err(_) => {
+            return http::Response::builder()
+                .status(500)
+                .body(Vec::new())
+                .unwrap_or_default()
+        }
+    };
+    let context = match crate::parser::js::source_http_context(source_url) {
+        Ok(context) => context,
+        Err(_) => {
+            return http::Response::builder()
+                .status(500)
+                .body(Vec::new())
+                .unwrap_or_default()
+        }
+    };
+    let header_source = source.clone();
+    let header_context = context.clone();
+    let header_spec = tokio::task::spawn_blocking(move || {
+        crate::parser::js::with_http_context(header_context, || {
+            crate::parser::js::with_source(&header_source, || {
+                crate::crawler::url_analyzer::source_header_spec(&header_source)
+            })
+        })
+    })
+    .await;
+    let header_spec = match header_spec {
+        Ok(Ok(spec)) => spec,
+        _ => {
+            return http::Response::builder()
+                .status(400)
+                .body(Vec::new())
+                .unwrap_or_default()
+        }
+    };
+    let client = match header_spec.proxy.as_deref() {
+        Some(proxy) => crate::crawler::http_client::build_source_client(
+            context.timeout_secs,
+            Some(proxy),
+            context.session.cookies.clone(),
+        ),
+        None => Ok(context.client.clone()),
+    };
+    let client = match client {
+        Ok(client) => client,
+        Err(_) => {
+            return http::Response::builder()
+                .status(500)
+                .body(Vec::new())
+                .unwrap_or_default()
+        }
+    };
+
+    let headers = chapter_image_headers(header_spec.headers, chapter_url);
+    let request = client.get(target).headers(headers);
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(_) => {
+            return http::Response::builder()
+                .status(502)
+                .body(Vec::new())
+                .unwrap_or_default()
+        }
+    };
+    let status = response.status();
+    if !status.is_success() {
+        return http::Response::builder()
+            .status(status.as_u16())
+            .body(Vec::new())
+            .unwrap_or_default();
+    }
+    let content_type = response
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    if !content_type.to_ascii_lowercase().starts_with("image/") {
+        return http::Response::builder()
+            .status(415)
+            .body(Vec::new())
+            .unwrap_or_default();
+    }
+    let bytes = match response.bytes().await {
+        Ok(bytes) => bytes.to_vec(),
+        Err(_) => {
+            return http::Response::builder()
+                .status(502)
+                .body(Vec::new())
+                .unwrap_or_default()
+        }
+    };
+    bytes_response(bytes, &content_type, Some("86400"))
+}
+
+fn chapter_image_headers(
+    source_headers: Vec<(String, String)>,
+    chapter_url: &str,
+) -> http::HeaderMap {
+    let mut headers = http::HeaderMap::new();
+    for (name, value) in source_headers {
+        let Ok(name) = http::HeaderName::from_bytes(name.as_bytes()) else {
+            continue;
+        };
+        let Ok(value) = http::HeaderValue::from_str(&value) else {
+            continue;
+        };
+        headers.insert(name, value);
+    }
+    if !chapter_url.trim().is_empty() {
+        if let Ok(value) = http::HeaderValue::from_str(chapter_url) {
+            headers.insert(http::header::REFERER, value);
+        }
+    }
+    headers
+}
+
+fn chapter_image_hosts() -> &'static Mutex<HashMap<String, std::collections::HashSet<String>>> {
+    static HOSTS: std::sync::OnceLock<
+        Mutex<HashMap<String, std::collections::HashSet<String>>>,
+    > = std::sync::OnceLock::new();
+    HOSTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 登记正文里出现过的图片域名，作为图片代理的白名单。
+pub fn remember_chapter_image_hosts(source_url: &str, html: &str) {
+    let image_tag = Regex::new(r#"(?is)<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>"#)
+        .expect("image tag pattern");
+    let base = url::Url::parse(source_url).ok();
+    let hosts: std::collections::HashSet<String> = image_tag
+        .captures_iter(html)
+        .filter_map(|capture| capture.get(1))
+        .filter_map(|value| {
+            let value = value.as_str().trim();
+            if let Ok(url) = url::Url::parse(value) {
+                return url.host_str().map(str::to_ascii_lowercase);
+            }
+            base.as_ref()?
+                .join(value)
+                .ok()?
+                .host_str()
+                .map(str::to_ascii_lowercase)
+        })
+        .collect();
+    if hosts.is_empty() {
+        return;
+    }
+    if let Ok(mut registry) = chapter_image_hosts().lock() {
+        registry
+            .entry(source_url.to_string())
+            .or_default()
+            .extend(hosts);
+    }
+}
+
+fn chapter_image_host_allowed(source_url: &str, host: &str) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    let Ok(registry) = chapter_image_hosts().lock() else {
+        return false;
+    };
+    registry
+        .get(source_url)
+        .is_some_and(|hosts| hosts.contains(&host))
 }
 
 /// 按失效的封面地址反查书架书，重新拉详情页并试取新地址的图。
@@ -2990,6 +3197,91 @@ mod tests {
             params.get("source").map(String::as_str),
             Some("https://18mh.net/novel")
         );
+    }
+
+    #[test]
+    fn chapter_image_uses_source_headers_and_chapter_referer() {
+        let headers = chapter_image_headers(
+            vec![
+                ("User-Agent".to_string(), "Legado/3.0".to_string()),
+                (
+                    "Referer".to_string(),
+                    "https://source.example/".to_string(),
+                ),
+            ],
+            "https://source.example/novel/1/2.html",
+        );
+        assert_eq!(headers.get("user-agent").unwrap(), "Legado/3.0");
+        assert_eq!(
+            headers.get("referer").unwrap(),
+            "https://source.example/novel/1/2.html",
+            "正文图片应使用章节页 Referer"
+        );
+    }
+
+    #[test]
+    fn chapter_image_hosts_follow_parsed_content() {
+        let source = "https://chapter-image-host-test.invalid";
+        remember_chapter_image_hosts(
+            source,
+            r#"<img src="https://img3.readpai.com/3/3928/216193/234224.jpg">"#,
+        );
+        assert!(chapter_image_host_allowed(source, "img3.readpai.com"));
+        assert!(!chapter_image_host_allowed(source, "127.0.0.1"));
+        remember_chapter_image_hosts(
+            "https://source.example/",
+            r#"<img src="/images/cover.jpg">"#,
+        );
+        assert!(chapter_image_host_allowed("https://source.example/", "source.example"));
+    }
+
+    #[tokio::test]
+    async fn chapter_image_headers_drive_real_request() {
+        use axum::response::IntoResponse;
+        use axum::{routing::get, Router};
+
+        let app = Router::new().route(
+            "/image.jpg",
+            get(|headers: http::HeaderMap| async move {
+                if headers.get("referer").and_then(|value| value.to_str().ok())
+                    != Some("https://source.example/novel/1/2.html")
+                    || headers.get("cookie").and_then(|value| value.to_str().ok())
+                        != Some("night=0")
+                {
+                    return http::StatusCode::FORBIDDEN.into_response();
+                }
+                (
+                    [(http::header::CONTENT_TYPE, "image/jpeg")],
+                    [0xff_u8, 0xd8, 0xff, 0xd9],
+                )
+                    .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let headers = chapter_image_headers(
+            vec![
+                ("Referer".to_string(), "https://wrong.example/".to_string()),
+                ("Cookie".to_string(), "night=0".to_string()),
+            ],
+            "https://source.example/novel/1/2.html",
+        );
+        let response = reqwest::Client::new()
+            .get(format!("http://{addr}/image.jpg"))
+            .headers(headers)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.headers().get("content-type").unwrap(), "image/jpeg");
+        assert_eq!(
+            response.bytes().await.unwrap().to_vec(),
+            vec![0xff, 0xd8, 0xff, 0xd9]
+        );
+
+        server.abort();
     }
 
     /// 只有 `x-expires` 真的过期才触发换地址。

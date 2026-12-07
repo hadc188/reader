@@ -5,6 +5,7 @@ import {
   processSourceImageOptions,
   reserveImageSpace,
   settleReaderImageLayout,
+  rewriteSourceImageUrls,
 } from './sourceImageOptions'
 
 // 取自真实插件(addComment)产生的 src: 段评图标 + 配置面板 click
@@ -130,6 +131,27 @@ describe('processSourceImageOptions（用最小 DOM 桩，不依赖 jsdom）', (
     const { classes, attrs } = runOn(bad)
     expect(attrs.get('src')).toBe(bad)
     expect(classes.has('source-clickable')).toBe(false)
+  })
+
+  it('把远端图片改写到章节图片代理，data 图片不动', () => {
+    const remote = makeFakeImage('https://img3.readpai.com/3/3928/216193/234224.jpg').image
+    const inline = makeFakeImage('data:image/png;base64,AAAA').image
+    const root = {
+      querySelectorAll: (selector: string) => selector === 'img' ? [remote, inline] : [],
+    } as unknown as HTMLElement
+
+    rewriteSourceImageUrls(
+      root,
+      'https://www.bilinovel.net',
+      'https://www.bilinovel.net/novel/3928/216193.html',
+    )
+
+    const proxied = new URL(remote.getAttribute('src')!)
+    expect(proxied.pathname).toBe('/chapterImage')
+    expect(proxied.searchParams.get('path')).toBe('https://img3.readpai.com/3/3928/216193/234224.jpg')
+    expect(proxied.searchParams.get('source')).toBe('https://www.bilinovel.net')
+    expect(proxied.searchParams.get('chapter')).toBe('https://www.bilinovel.net/novel/3928/216193.html')
+    expect(inline.getAttribute('src')).toBe('data:image/png;base64,AAAA')
   })
 })
 

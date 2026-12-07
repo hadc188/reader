@@ -1171,7 +1171,8 @@ impl BookService {
         let mut book_ctx = self.js_book_context(user_ns, book_url, "").await.unwrap_or_default();
         book_ctx.book["tocUrl"] = json!(book_url);
         let source_key = book_ctx.book["bookUrl"].as_str().unwrap_or(book_url).to_string();
-        let (body, url) = (res.body.clone(), if book_url.trim().is_empty() { res.url.clone() } else { book_url.to_string() });
+        // 分页脚本依赖当前页地址，不能沿用首目录地址。
+        let (body, url) = (res.body.clone(), if res.url.trim().is_empty() { book_url.to_string() } else { res.url.clone() });
         self.run_source_task(user_ns, source, move |source| {
             with_book_context(Some(book_ctx), || {
                 RuleEngine::new().unwrap().chapter_list(source, &body, &url, Some(&source_key))

@@ -20,6 +20,20 @@
 use reader_rust::model::book_source::book_source_from_value;
 use reader_rust::parser::js::{eval_js, with_source};
 
+fn configured_source(base: &str) -> reader_rust::model::book_source::BookSource {
+    book_source_from_value(serde_json::json!({
+        "bookSourceName": "目录分页",
+        "bookSourceUrl": base,
+        "ruleToc": {
+            "chapterList": "//div[@id='chapterlist']/p[a[contains(@href,'.html') and not(contains(@href,'index'))]]",
+            "chapterName": "tag.a@text",
+            "chapterUrl": "tag.a@href",
+            "nextTocUrl": "<js>\nvar b=String(baseUrl||'');\nvar m=b.match(/index_?(\\d*)\\.html/);\nvar n=(m&&m[1])?parseInt(m[1],10):1;\nif(n<4)b.replace(/index_?\\d*\\.html/,'index_'+(n+1)+'.html');else '';\n</js>"
+        }
+    }))
+    .expect("source")
+}
+
 fn demo_source() -> reader_rust::model::book_source::BookSource {
     book_source_from_value(serde_json::json!({
         "bookSourceName": "示例源",
@@ -77,4 +91,62 @@ got ? "ok" : "获取正文失败：缺少书籍或章节编号，请刷新目录
     let tagged = "https://example.test/content?bookId=1#bookRef=8875162&chapterRef=9";
     let ok = with_source(&source, || eval_js(rule, "", tagged)).expect("求值应成功");
     assert_eq!(ok, "ok");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn toc_pagination_uses_each_page_as_base_url() -> anyhow::Result<()> {
+    use axum::{routing::get, Router};
+    use reader_rust::{
+        crawler::http_client::HttpClient, parser::rule_engine::RuleEngine,
+        service::book_service::BookService, storage::cache::file_cache::FileCache,
+    };
+
+    fn page(title: &'static str) -> ([(&'static str, &'static str); 1], String) {
+        (
+            [("content-type", "text/html; charset=utf-8")],
+            format!(
+                r#"<div id="chapterlist">
+<p><a href="/book/{title}.html">{title}</a></p>
+<p><a href="/book/index_14.html">尾页</a></p>
+</div>"#
+            ),
+        )
+    }
+
+    let router = Router::new()
+        .route("/book/index.html", get(|| async { page("第一章") }))
+        .route("/book/index_2.html", get(|| async { page("第二章") }))
+        .route("/book/index_3.html", get(|| async { page("第三章") }))
+        .route("/book/index_4.html", get(|| async { page("第四章") }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let result: anyhow::Result<()> = async {
+        let source = configured_source(&base);
+        let root = std::env::temp_dir().join(format!("reader-toc-pages-{}", uuid::Uuid::new_v4()));
+        let service = BookService::new(
+            HttpClient::new(10, None)?,
+            RuleEngine::new()?,
+            FileCache::new(root.join("cache")),
+            root.to_string_lossy().as_ref(),
+        );
+        let toc_url = format!("{base}/book/index.html");
+        let (first, pagination) = service
+            .get_chapter_list_first_page("test", &source, &toc_url)
+            .await?;
+        let more = service.fetch_remaining_chapters(pagination).await?;
+        assert_eq!(
+            first
+                .iter()
+                .chain(more.iter())
+                .map(|chapter| chapter.title.as_str())
+                .collect::<Vec<_>>(),
+            ["第一章", "第二章", "第三章", "第四章"]
+        );
+        Ok(())
+    }
+    .await;
+    server.abort();
+    result
 }

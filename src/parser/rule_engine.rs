@@ -1746,6 +1746,18 @@ fn toc_next_urls(body: &str, base_url: &str, rule: &TocRule) -> Vec<String> {
         ParseMode::Js | ParseMode::Regex | ParseMode::JsonPath => {
             RuleEngine::eval_rule_on(rule_str, body, base_url, true)
         }
+        ParseMode::XPath => {
+            let package = sxd_document::parser::parse(&html::html_to_xml(body));
+            package
+                .ok()
+                .map(|package| {
+                    xpath_eval_strings(
+                        sxd_xpath::nodeset::Node::Root(package.as_document().root()),
+                        engine.strip_mode_prefix(rule_str),
+                    )
+                })
+                .unwrap_or_default()
+        }
         _ => {
             let doc = html::parse_document(body);
             html::select_text_list(&doc, engine.strip_mode_prefix(rule_str))
@@ -1799,6 +1811,7 @@ fn parse_chapter_list_xpath(
     list_rule: &str,
     ctx: &mut HashMap<String, String>,
 ) -> (Vec<BookChapter>, Vec<String>) {
+    // 字段规则使用 legado 的 JSoup 语义，避免 XPath 的 tag.a 只匹配直接子节点。
     let package = match sxd_document::parser::parse(&html::html_to_xml(body)) {
         Ok(p) => p,
         Err(_) => return parse_chapter_list_html(body, base_url, rule, list_rule, ctx),
@@ -1809,70 +1822,17 @@ fn parse_chapter_list_xpath(
         rule.init.as_deref(),
     );
     let items = xpath_select_nodes(scope, list_rule);
-
-    let mut seen_urls = std::collections::HashSet::new();
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let title = eval_field_xpath_with_ctx(
-            rule.chapter_name.as_deref().unwrap_or(""),
-            item,
-            base_url,
-            ctx,
-        )
-        .unwrap_or_default();
-        let url = eval_field_xpath_with_ctx(
-            rule.chapter_url.as_deref().unwrap_or(""),
-            item,
-            base_url,
-            ctx,
-        )
-        .unwrap_or_default();
-        let tag = eval_field_xpath_with_ctx(
-            rule.update_time.as_deref().unwrap_or(""),
-            item,
-            base_url,
-            ctx,
-        );
-        let is_volume =
-            eval_field_xpath_with_ctx(rule.is_volume.as_deref().unwrap_or(""), item, base_url, ctx)
-                .map(is_truthy)
-                .unwrap_or(false);
-        let is_vip =
-            eval_field_xpath_with_ctx(rule.is_vip.as_deref().unwrap_or(""), item, base_url, ctx)
-                .map(is_truthy)
-                .unwrap_or(false);
-        let is_pay =
-            eval_field_xpath_with_ctx(rule.is_pay.as_deref().unwrap_or(""), item, base_url, ctx)
-                .map(is_truthy)
-                .unwrap_or(false);
-        let url_abs = finalize_chapter_url(base_url, &url, &title, is_volume, out.len());
-        if seen_urls.contains(&url_abs) {
-            continue;
-        }
-        seen_urls.insert(url_abs.clone());
-        out.push(BookChapter {
-            title,
-            url: url_abs,
-            index: out.len() as i32,
-            tag,
-            is_vip,
-            is_pay,
-            is_volume,
-            ..Default::default()
-        });
-    }
-
-    let next_urls = rule
-        .next_toc_url
-        .as_deref()
-        .map(|xpath| xpath_eval_strings(scope, xpath))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|u| !u.is_empty())
-        .map(|u| resolve_url(base_url, &u))
-        .collect();
-
-    (out, next_urls)
+    let item_html = items
+        .iter()
+        .map(|item| html::node_extract(item, "outerHtml").unwrap_or_default())
+        .filter(|item| !item.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let doc = html::parse_document(&item_html);
+    let elements = html::document_top_elements(&doc);
+    let mut result = chapters_from_elements(elements, base_url, rule, ctx, &item_html);
+    result.1 = toc_next_urls(body, base_url, rule);
+    result
 }
 
 /// 解析 JSON 响应体，容忍 UTF-8 BOM。

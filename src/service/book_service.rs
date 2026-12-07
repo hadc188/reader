@@ -455,10 +455,21 @@ async fn source_state_dir_is_empty(dir: &std::path::Path) -> bool {
 fn strip_leading_content_title(content: &str, chapter_title: Option<&str>) -> String {
     let stripped_html = strip_leading_html_title(content, chapter_title);
     if stripped_html != content {
-        return stripped_html;
+        return if stripped_html.trim().is_empty() {
+            content.to_string()
+        } else {
+            stripped_html
+        };
     }
     match chapter_title {
-        Some(title) => strip_leading_text_title(&stripped_html, title),
+        Some(title) => {
+            let stripped_text = strip_leading_text_title(&stripped_html, title);
+            if stripped_text.trim().is_empty() {
+                stripped_html
+            } else {
+                stripped_text
+            }
+        }
         None => stripped_html,
     }
 }
@@ -7509,6 +7520,74 @@ mod tests {
             ),
             "正文第一段。",
         );
+    }
+
+    /// 去标题后不能把唯一输出也剥掉。
+    #[test]
+    fn keeps_content_that_is_only_the_chapter_title() {
+        assert_eq!(
+            strip_leading_content_title("弃用", Some("弃用")),
+            "弃用",
+        );
+        assert_eq!(
+            strip_leading_content_title("<p>弃用</p>", Some("弃用")),
+            "<p>弃用</p>",
+        );
+    }
+
+    #[tokio::test]
+    async fn short_chapter_whose_content_equals_its_title_is_not_reported_empty() {
+        let router = axum::Router::new().route(
+            "/chapter",
+            axum::routing::get(|| async {
+                r#"<div id="acontent"><p>弃用</p></div>"#
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let storage_dir = std::env::temp_dir().join(format!(
+            "reader-short-title-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let service = BookService::new(
+            HttpClient::new(15, None).unwrap(),
+            RuleEngine::new().unwrap(),
+            FileCache::new(storage_dir.join("cache")),
+            storage_dir.to_str().unwrap(),
+        );
+        let source: BookSource = serde_json::from_value(serde_json::json!({
+            "bookSourceUrl": base,
+            "bookSourceName": "短章",
+            "bookSourceType": 0,
+            "ruleContent": { "content": "id.acontent@html" },
+        }))
+        .unwrap();
+        let chapter_url = format!("{base}/chapter");
+
+        let content = service
+            .get_content_with_stage(
+                "default",
+                &format!("{base}/book"),
+                &source,
+                &chapter_url,
+                Some("弃用"),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(content, r#"<div id="acontent"><p>弃用</p></div>"#);
+        let cached = service
+            .cache
+            .get("default", &md5_hex(&format!("{base}/book")), &chapter_url)
+            .await
+            .unwrap()
+            .expect("短章正文应当写入缓存");
+        assert_eq!(cached, content);
+        server.abort();
+        let _ = std::fs::remove_dir_all(storage_dir);
     }
 
     /// 目录标题带空格、正文那行不带（或反过来）是最常见的一种，必须也能剥：

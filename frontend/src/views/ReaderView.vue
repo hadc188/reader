@@ -4327,7 +4327,7 @@ onBeforeRouteLeave(() => {
 /** 等目录加载完再恢复位置/绑事件。
  *
  *  超时兜底是必需的: 详情页点章节现在是「先跳转、后加载」, 阅读页挂载时目录往往
- *  还在拉取。若书源请求长挂不返回, 没有超时就会一直卡在这里, 后面的键盘/滚轮监听、
+ *  还在拉取。若书源请求长挂不返回, 没有超时就会一直卡在这里, 后面的滚轮监听、
  *  TTS 计时器、事件注册全都不执行 —— 页面停在半初始化状态。到点后先按现有状态
  *  继续初始化, 目录回来后 store 的响应式仍会驱动正文渲染。 */
 const CHAPTER_LIST_WAIT_TIMEOUT_MS = 5000
@@ -4412,9 +4412,17 @@ function handleReaderWheel(event: WheelEvent) {
 }
 
 onMounted(async () => {
+  // 快捷键不能等目录与网盘进度同步：慢网盘时 Esc / 返回键会一起失效。
+  window.addEventListener('keydown', handleKeydown)
+  // 侧键/中键也能绑「返回」，同样提前注册；捕获阶段抢先于 WebView2 的默认行为。
+  window.addEventListener('mousedown', handleReaderMouseDown, true)
+  window.addEventListener('auxclick', handleReaderAuxClick, true)
+  window.addEventListener('mouseup', handleReaderMouseUpForHotkey, true)
   syncViewportSize()
   if (!store.book) {
     const restored = await store.restorePersistedSession()
+    // 恢复期间用户可能已按「返回」离开，别再启动阅读会话。
+    if (readerViewUnmounted) return
     if (!restored) {
       router.replace('/')
       return
@@ -4436,13 +4444,7 @@ onMounted(async () => {
   // 变化监听 —— 本地 PDF 的页面渲染要在这里补一次。
   void renderPdfPagesIfNeeded()
   loadSavedReadingPosition()
-  window.addEventListener('keydown', handleKeydown)
   window.addEventListener('wheel', handleReaderWheel, { passive: false })
-  // 鼠标键(中键/侧键)可绑快捷键。捕获阶段: 要抢在 WebView2 的中键自动滚动与
-  // 侧键前进后退之前消费掉这次按下。
-  window.addEventListener('mousedown', handleReaderMouseDown, true)
-  window.addEventListener('auxclick', handleReaderAuxClick, true)
-  window.addEventListener('mouseup', handleReaderMouseUpForHotkey, true)
   window.addEventListener('click', closeReaderContextMenu)
   // 书源图片气泡的 click 脚本(捕获阶段, 抢在翻页逻辑之前)
   document.addEventListener('click', handleSourceImageClick, true)

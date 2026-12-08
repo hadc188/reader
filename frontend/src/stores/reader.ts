@@ -1899,6 +1899,8 @@ export const useReaderStore = defineStore('reader', () => {
     applyRemoteProgress = true,
   ) {
     if (!book.value) return null
+    // 弹确认框期间可能已经换书，先把发起同步时的书固定下来。
+    const syncingBookUrl = book.value.bookUrl
     if (loading.value && !restoringLegadoProgress.value) return null
     if (expectedBookUrl && book.value.bookUrl !== expectedBookUrl) return null
     if (expectedBookLoadRequestId != null && expectedBookLoadRequestId !== bookLoadRequestId) return null
@@ -1935,6 +1937,22 @@ export const useReaderStore = defineStore('reader', () => {
     const targetIndex = remote.durChapterIndex
     if (targetIndex < 0 || targetIndex >= chapters.value.length) return result
     const title = chapters.value[targetIndex]?.title || remote.durChapterTitle || book.value.durChapterTitle
+
+    // 开启「同步前询问」时先让用户确认（对齐手机端「同步增强」：云端进度
+    // 超过当前进度会先询问）。取消则保留本地进度，也不上传覆盖云端。
+    if (appStore.legadoSyncPrompt) {
+      const chapterLabel = title ? `第 ${targetIndex + 1} 章「${title}」` : `第 ${targetIndex + 1} 章`
+      const confirmed = await appStore.confirmDialog(
+        `云端进度超过当前进度（${chapterLabel}），是否同步？`,
+        { title: '同步阅读进度' },
+      )
+      // 等确认期间可能换了书或重新发起了加载，旧的确认结果不能再套用。
+      if (book.value?.bookUrl !== syncingBookUrl) return result
+      if (expectedBookUrl && book.value?.bookUrl !== expectedBookUrl) return result
+      if (expectedBookLoadRequestId != null && expectedBookLoadRequestId !== bookLoadRequestId) return result
+      if (!confirmed) return result
+    }
+
     const remoteProgress = targetIndex === currentIndex.value
       ? Math.max(0, Math.min(1, remote.durChapterPos / plainContentLength))
       : 0

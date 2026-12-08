@@ -1074,6 +1074,106 @@ describe('reader local txt chapters', () => {
     )
   })
 
+  it('asks before applying newer Legado progress when prompt sync is enabled', async () => {
+    const appStore = useAppStore()
+    const readerStore = useReaderStore()
+    appStore.setLegadoSyncPrompt(true)
+    appStore.setOnlineStatus(true)
+    appStore.setLegadoWebdavConfig({
+      url: 'https://dav.example.test/',
+      account: 'reader',
+      password: 'secret',
+      directory: 'legado',
+    })
+    readerStore.book = {
+      name: '测试书籍',
+      author: '测试作者',
+      origin: 'test-source',
+      bookUrl: 'https://example.test/book',
+      durChapterIndex: 0,
+      durChapterPos: 0,
+    }
+    readerStore.chapters = [
+      { title: '第一章', url: 'chapter-0', index: 0 },
+      { title: '第二章', url: 'chapter-1', index: 1 },
+    ]
+    readerStore.content = '旧章节正文'
+    vi.mocked(syncLegadoBookProgress).mockResolvedValue({
+      configured: true,
+      uploaded: false,
+      remote: {
+        name: '测试书籍',
+        author: '测试作者',
+        durChapterIndex: 1,
+        durChapterPos: 4,
+        durChapterTime: 123456,
+        durChapterTitle: '第二章',
+      },
+    })
+    vi.mocked(getBookContent).mockResolvedValue('12345678')
+
+    const restoreTask = readerStore.restoreCurrentBookProgressFromLegado()
+    await vi.waitFor(() => {
+      expect(appStore.confirmState?.message).toContain('云端进度超过当前进度')
+      expect(appStore.confirmState?.message).toContain('第二章')
+    })
+    appStore.resolveConfirm(false)
+    await restoreTask
+
+    // 用户取消后保持本地进度，也不产生「已读取」提示。
+    expect(readerStore.currentIndex).toBe(0)
+    expect(readerStore.chapterScrollProgress).toBe(0)
+  })
+
+  it('applies newer Legado progress after the user confirms the prompt', async () => {
+    const appStore = useAppStore()
+    const readerStore = useReaderStore()
+    appStore.setLegadoSyncPrompt(true)
+    appStore.setOnlineStatus(true)
+    appStore.setLegadoWebdavConfig({
+      url: 'https://dav.example.test/',
+      account: 'reader',
+      password: 'secret',
+      directory: 'legado',
+    })
+    readerStore.book = {
+      name: '测试书籍',
+      author: '测试作者',
+      origin: 'test-source',
+      bookUrl: 'https://example.test/book',
+      durChapterIndex: 0,
+      durChapterPos: 0,
+    }
+    readerStore.chapters = [
+      { title: '第一章', url: 'chapter-0', index: 0 },
+      { title: '第二章', url: 'chapter-1', index: 1 },
+    ]
+    readerStore.content = '旧章节正文'
+    vi.mocked(syncLegadoBookProgress).mockResolvedValue({
+      configured: true,
+      uploaded: false,
+      remote: {
+        name: '测试书籍',
+        author: '测试作者',
+        durChapterIndex: 1,
+        durChapterPos: 4,
+        durChapterTime: 123456,
+        durChapterTitle: '第二章',
+      },
+    })
+    vi.mocked(getBookContent).mockResolvedValue('12345678')
+
+    const restoreTask = readerStore.restoreCurrentBookProgressFromLegado()
+    await vi.waitFor(() => {
+      expect(appStore.confirmState).not.toBeNull()
+    })
+    appStore.resolveConfirm(true)
+    await restoreTask
+
+    expect(readerStore.currentIndex).toBe(1)
+    expect(readerStore.chapterScrollProgress).toBe(0.5)
+  })
+
   it('converts remote character position before exposing the target chapter', async () => {
     const appStore = useAppStore()
     const readerStore = useReaderStore()

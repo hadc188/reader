@@ -26,6 +26,7 @@ export const useAppStore = defineStore('app', () => {
   const CLOSE_TO_TRAY_KEY = 'reader-close-to-tray'
   const LEGADO_WEBDAV_KEY = 'reader-legado-webdav'
   const LEGADO_SYNC_ENABLED_KEY = 'reader-legado-sync-enabled'
+  const LEGADO_SYNC_PROMPT_KEY = 'reader-legado-sync-prompt'
   const BOSS_KEY_KEY = 'reader-boss-key'
   const BORDERLESS_MODE_KEY = 'reader-borderless-mode'
   const LEGACY_WINDOW_SHADOW_KEY = 'reader-window-shadow'
@@ -101,6 +102,17 @@ export const useAppStore = defineStore('app', () => {
   function setLegadoSyncEnabled(value: boolean) {
     legadoSyncEnabled.value = value
     localStorage.setItem(LEGADO_SYNC_ENABLED_KEY, value ? 'enabled' : 'disabled')
+  }
+
+  /**
+   * 云端进度比本地靠后时是否先询问再同步（对齐手机端「同步增强」）。
+   * 默认关闭：保持旧行为，直接采用云端进度；开启后同步前弹确认框。
+   */
+  const legadoSyncPrompt = ref(localStorage.getItem(LEGADO_SYNC_PROMPT_KEY) === 'enabled')
+
+  function setLegadoSyncPrompt(value: boolean) {
+    legadoSyncPrompt.value = value
+    localStorage.setItem(LEGADO_SYNC_PROMPT_KEY, value ? 'enabled' : 'disabled')
   }
 
   const bossKeyEnabled = ref(localStorage.getItem(BOSS_KEY_KEY) === 'enabled')
@@ -769,6 +781,7 @@ export const useAppStore = defineStore('app', () => {
     miniMode, syncWindowMode, toggleMiniMode,
     closeToTray, setCloseToTray, toggleCloseToTray,
     legadoWebdavConfig, setLegadoWebdavConfig, legadoSyncEnabled, setLegadoSyncEnabled,
+    legadoSyncPrompt, setLegadoSyncPrompt,
     bossKeyEnabled, bossKeyShortcut, applyBossKey, setBossKeyEnabled, setBossKeyShortcut,
     borderlessMode, borderlessShortcut, borderlessKind,
     detectBorderlessKind,

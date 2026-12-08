@@ -99,6 +99,17 @@ Reader 是「阅读3.0」（[Legado](https://github.com/Rimchars/legado)）的�
 
 详见 [`docs/web-reader.md`](docs/web-reader.md)。
 
+### 书源调试（MCP 服务）
+
+- 在桌面端「设置 → 应用 → 书源调试（MCP）」开启后，Claude、Cursor 等支持 MCP 的客户端可直接调用书源调试能力
+- 四个**只读**工具：列书源、读规则、单链路调试（返回请求地址、状态码、原始响应与解析结果）、可用性检测
+- 一个**写**工具 `save_book_source`：两段式，先回字段级 diff 预演，`confirm: true` 才落库
+- 默认只监听 `127.0.0.1:1123`，与 Web 访问一样不做鉴权；边界靠回环，不要再把端口转发出去
+- 没有批量导入与删除：那些动作留在书源管理界面
+- 还没导入的源可以把 JSON 直接传给 `bookSource` 调试，不必先存进书库
+
+详见 [`docs/mcp.md`](docs/mcp.md)。
+
 ## 快速开始
 
 1. 前往 [Releases](https://github.com/hadc188/reader/releases) 下载适合当前系统的版本。

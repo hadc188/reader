@@ -141,7 +141,8 @@ impl WebServer {
 ///
 /// 只对 `AddrInUse` 重试: 其它错误(权限、地址不可用、端口非法)重试也没用,
 /// 立刻返回才能让 `apply` 的回滚逻辑给出可读提示。
-async fn bind_with_retry(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+/// `pub(crate)`: MCP 服务(`crate::mcp`)与本服务共用同一套"同端口重启"处理。
+pub(crate) async fn bind_with_retry(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
     const RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
     const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
 

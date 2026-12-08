@@ -68,58 +68,6 @@
             </div>
           </section>
 
-          <section v-if="isDesktopApp" v-show="activeSettingsTab === 'app'" class="drawer-section">
-            <details class="settings-disclosure">
-              <summary>
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true">
-                  <circle cx="12" cy="12" r="3" />
-                  <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-2.83 2.83-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 .6 1.7 1.7 0 0 0-.4 1.1V21h-4v-.09A1.7 1.7 0 0 0 8.6 19.4a1.7 1.7 0 0 0-1.88.34l-.06.06-2.83-2.83.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-.6-1 1.7 1.7 0 0 0-1.1-.4H3v-4h.09A1.7 1.7 0 0 0 4.6 8.6a1.7 1.7 0 0 0-.34-1.88l-.06-.06 2.83-2.83.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-.6 1.7 1.7 0 0 0 .4-1.1V3h4v.09A1.7 1.7 0 0 0 15.4 4.6a1.7 1.7 0 0 0 1.88-.34l.06-.06 2.83 2.83-.06.06A1.7 1.7 0 0 0 19.4 9c.14.38.35.72.6 1 .3.31.68.5 1.1.6h.09v4h-.09c-.42.1-.8.29-1.1.6-.25.28-.46.62-.6 1Z" />
-                </svg>
-                <span class="disclosure-copy">
-                  <strong>网络代理</strong>
-                  <small>{{ appStore.networkProxyMode === 'manual' ? '手动代理' : '跟随系统' }}</small>
-                </span>
-                <svg class="disclosure-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                  <path d="m6 9 6 6 6-6" />
-                </svg>
-              </summary>
-              <div class="proxy-setting">
-                <div class="proxy-mode-toggle" role="group" aria-label="网络代理模式">
-                  <button
-                    type="button"
-                    :class="{ active: proxyModeDraft === 'system' }"
-                    @click="proxyModeDraft = 'system'"
-                  >跟随系统</button>
-                  <button
-                    type="button"
-                    :class="{ active: proxyModeDraft === 'manual' }"
-                    @click="proxyModeDraft = 'manual'"
-                  >手动代理</button>
-                </div>
-                <div v-if="proxyModeDraft === 'manual'" class="proxy-address-field">
-                  <label for="network-proxy-url">代理地址</label>
-                  <input
-                    id="network-proxy-url"
-                    v-model.trim="proxyUrlDraft"
-                    type="text"
-                    inputmode="url"
-                    autocomplete="off"
-                    placeholder="http://127.0.0.1:7890"
-                    @keydown.enter="saveNetworkProxy"
-                  >
-                </div>
-                <small class="proxy-hint">{{ proxyDescription }}</small>
-                <button
-                  class="action-btn primary proxy-save-btn"
-                  type="button"
-                  :disabled="savingProxy || (proxyModeDraft === 'manual' && !proxyUrlDraft.trim())"
-                  @click="saveNetworkProxy"
-                >{{ savingProxy ? '应用中...' : '保存并应用' }}</button>
-              </div>
-            </details>
-          </section>
-
-
           <section v-show="activeSettingsTab === 'common'" class="drawer-section">
             <h3 class="section-title">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
@@ -170,7 +118,7 @@
             </div>
           </section>
 
-          <section v-show="activeSettingsTab === 'app'" class="drawer-section">
+          <section v-show="activeSettingsTab === 'app'" class="drawer-section window-settings">
             <h3 class="section-title">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
                 <rect x="3" y="4" width="18" height="16" rx="2" />
@@ -289,6 +237,7 @@
             </div>
           </section>
 
+
           <section v-if="isDesktopApp" v-show="activeSettingsTab === 'app'" class="drawer-section">
             <h3 class="section-title">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
@@ -353,23 +302,102 @@
             </template>
           </section>
 
+
           <section v-if="isDesktopApp" v-show="activeSettingsTab === 'app'" class="drawer-section">
-            <details class="settings-disclosure">
-              <summary>
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true">
-                  <circle cx="12" cy="12" r="10" />
-                  <path d="M2 12h20M12 2a15.3 15.3 0 0 1 0 20M12 2a15.3 15.3 0 0 1 0 20" />
-                </svg>
-                <span class="disclosure-copy">
-                  <strong>Web 访问</strong>
-                </span>
-                <svg class="disclosure-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                  <path d="m6 9 6 6 6-6" />
-                </svg>
-              </summary>
-              <WebAccessSetting class="collapsible-web-access" />
-            </details>
+            <h3 class="section-title">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
+                <circle cx="12" cy="12" r="10" />
+                <path d="M2 12h20" />
+                <path d="M12 2a15.3 15.3 0 0 1 0 20M12 22a15.3 15.3 0 0 0 0-20" />
+              </svg>
+              网络与连接
+            </h3>
+            <div class="disclosure-list">
+              <details class="settings-disclosure">
+                <summary>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true">
+                    <circle cx="12" cy="12" r="3" />
+                    <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-2.83 2.83-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 .6 1.7 1.7 0 0 0-.4 1.1V21h-4v-.09A1.7 1.7 0 0 0 8.6 19.4a1.7 1.7 0 0 0-1.88.34l-.06.06-2.83-2.83.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-.6-1 1.7 1.7 0 0 0-1.1-.4H3v-4h.09A1.7 1.7 0 0 0 4.6 8.6a1.7 1.7 0 0 0-.34-1.88l-.06-.06 2.83-2.83.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-.6 1.7 1.7 0 0 0 .4-1.1V3h4v.09A1.7 1.7 0 0 0 15.4 4.6a1.7 1.7 0 0 0 1.88-.34l.06-.06 2.83 2.83-.06.06A1.7 1.7 0 0 0 19.4 9c.14.38.35.72.6 1 .3.31.68.5 1.1.6h.09v4h-.09c-.42.1-.8.29-1.1.6-.25.28-.46.62-.6 1Z" />
+                  </svg>
+                  <span class="disclosure-copy">
+                    <strong>网络代理</strong>
+                    <small>{{ appStore.networkProxyMode === 'manual' ? '手动代理' : '跟随系统' }}</small>
+                  </span>
+                  <svg class="disclosure-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </summary>
+                <div class="proxy-setting">
+                  <div class="proxy-mode-toggle" role="group" aria-label="网络代理模式">
+                    <button
+                      type="button"
+                      :class="{ active: proxyModeDraft === 'system' }"
+                      @click="proxyModeDraft = 'system'"
+                    >跟随系统</button>
+                    <button
+                      type="button"
+                      :class="{ active: proxyModeDraft === 'manual' }"
+                      @click="proxyModeDraft = 'manual'"
+                    >手动代理</button>
+                  </div>
+                  <div v-if="proxyModeDraft === 'manual'" class="proxy-address-field">
+                    <label for="network-proxy-url">代理地址</label>
+                    <input
+                      id="network-proxy-url"
+                      v-model.trim="proxyUrlDraft"
+                      type="text"
+                      inputmode="url"
+                      autocomplete="off"
+                      placeholder="http://127.0.0.1:7890"
+                      @keydown.enter="saveNetworkProxy"
+                    >
+                  </div>
+                  <small class="proxy-hint">{{ proxyDescription }}</small>
+                  <button
+                    class="action-btn primary proxy-save-btn"
+                    type="button"
+                    :disabled="savingProxy || (proxyModeDraft === 'manual' && !proxyUrlDraft.trim())"
+                    @click="saveNetworkProxy"
+                  >{{ savingProxy ? '应用中...' : '保存并应用' }}</button>
+                </div>
+              </details>
+
+              <details class="settings-disclosure">
+                <summary>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true">
+                    <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                    <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+                  </svg>
+                  <span class="disclosure-copy">
+                    <strong>Web 访问</strong>
+                    <small>在浏览器里访问本地书架</small>
+                  </span>
+                  <svg class="disclosure-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </summary>
+                <WebAccessSetting class="collapsible-web-access" />
+              </details>
+
+              <details class="settings-disclosure">
+                <summary>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true">
+                    <rect x="4" y="4" width="16" height="16" rx="3" />
+                    <path d="M9 9h6v6H9z" />
+                  </svg>
+                  <span class="disclosure-copy">
+                    <strong>书源调试（MCP）</strong>
+                    <small>让 AI 读写并调试书源规则</small>
+                  </span>
+                  <svg class="disclosure-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </summary>
+                <McpSetting />
+              </details>
+            </div>
           </section>
+
 
           <section v-show="activeSettingsTab === 'common'" class="drawer-section">
             <h3 class="section-title">
@@ -612,6 +640,7 @@ import {
 import { captureBossKey, formatBossKey } from '../utils/bossKey'
 import { uploadBackgroundImage } from '../api/background'
 import WebAccessSetting from './WebAccessSetting.vue'
+import McpSetting from './McpSetting.vue'
 import {
   SEARCH_CONCURRENCY_MAX,
   SEARCH_CONCURRENCY_MIN,
@@ -1069,7 +1098,13 @@ async function handleCheckVersionUpdate() {
  * 这里曾写成 `.web-access-setting`(照组件文件名臆造的), 选择器永远不匹配,
  * 症状正是注释里说的"贴了块补丁" —— 而它恰好是最难联想到"写错类名"的那种。 */
 .settings-drawer.with-custom-background .boss-key-setting,
-.settings-drawer.with-custom-background .web-access {
+.settings-drawer.with-custom-background .web-access,
+/* MCP 卡片与 Web 访问同层级、同底色。类名同样取自组件根元素
+ * (`McpSetting.vue` 的 `.mcp-access`)，漏掉它就是在背景图上贴一块实心补丁。 */
+.settings-drawer.with-custom-background .mcp-access,
+/* 折叠卡自身底色。内容区已由 `.web-access` / `.mcp-access` 铺色,
+ * 但 summary 只有这一层, 漏掉就是背景图上一道实心横杠。 */
+.settings-drawer.with-custom-background .settings-disclosure {
   background: color-mix(in srgb, var(--color-bg-elevated) 66%, transparent);
   border-color: color-mix(in srgb, var(--color-border) 72%, transparent);
 }
@@ -1280,6 +1315,23 @@ async function handleCheckVersionUpdate() {
 
 .shortcut-card:last-child {
   margin-bottom: 0;
+}
+
+/* 窗口与启动: 开关行与快捷键卡同组, 缝隙统一为 space-2(公共样式给开关行的是
+ * space-3, 排在一起第一道缝更宽)。 */
+.window-settings {
+  padding-top: var(--space-2);
+}
+
+.window-settings .setting-switch-row {
+  margin-bottom: var(--space-2);
+}
+
+/* 折叠卡片组: 三项收进同一 section, 间距交给 gap 管,
+ * 不再各自吃一份 section 内边距和分隔线。 */
+.disclosure-list {
+  display: grid;
+  gap: var(--space-2);
 }
 
 .shortcut-row {
@@ -1545,11 +1597,14 @@ async function handleCheckVersionUpdate() {
  * "本版本不再提醒" 7 字), 换行后每行起点和宽度都不一致, 看起来像没对齐。
  * 两列等宽网格在任何字数下都对齐, "下载并更新"也自然落在"重新检查"旁边,
  * 不会单独占一整行。`minmax(0, 1fr)` 防止长文案把列宽撑破。 */
+/* 状态卡没有下外边距, 补一道上方缝; 行尾 space-3 去掉, 免得和 section 的
+ * padding-bottom 叠出一道空档。 */
 .version-actions {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-2);
-  margin-bottom: var(--space-3);
+  margin-top: var(--space-3);
+  margin-bottom: 0;
 }
 
 .version-actions .action-btn {

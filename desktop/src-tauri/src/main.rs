@@ -261,6 +261,24 @@ fn start(app: &mut App, paths: &portable::Paths) -> anyhow::Result<()> {
         });
     }
 
+    // MCP 书源调试服务: 状态容器 + 按上次保存的配置自动启动。
+    // 与 Web 访问分开一个线程 —— 两者互不依赖, 一个端口被占不该拖住另一个。
+    app.manage(reader_rust::mcp::control::McpState::new(
+        paths.data_dir.clone(),
+    ));
+    {
+        let handle = app.handle().clone();
+        std::thread::spawn(move || {
+            let Some(mcp_state) = handle.try_state::<reader_rust::mcp::control::McpState>() else {
+                return;
+            };
+            let Some(app_state) = handle.try_state::<reader_rust::api::AppState>() else {
+                return;
+            };
+            tauri::async_runtime::block_on(reader_rust::mcp::control::autostart(&mcp_state, &app_state));
+        });
+    }
+
     // Load the embedded frontend assets in both debug and release. The old
     // debug path pointed at a Vite dev server (localhost:5173) that isn't
     // running in a plain `cargo build`, which showed ERR_CONNECTION_REFUSED.

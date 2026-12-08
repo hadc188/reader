@@ -50,6 +50,7 @@ enum ParseMode {
     JsonPath, // JSONPath expression
     Regex,    // Regex pattern
     Js,       // JavaScript
+    WebJs,    // legado `@webjs:`：在页面上下文里执行 JavaScript
 }
 
 impl RuleEngine {
@@ -64,6 +65,10 @@ impl RuleEngine {
         // Explicit mode forcing
         if rule.starts_with("@css:") || rule.starts_with("@CSS:") {
             return ParseMode::Css;
+        }
+        // legado `@webjs:`（大小写不敏感），需先于 CSS 判定。
+        if is_web_js_rule(rule) {
+            return ParseMode::WebJs;
         }
         if rule.starts_with("@xpath:") || rule.starts_with("@XPath:") || rule.starts_with("@XPATH:")
         {
@@ -193,7 +198,7 @@ impl RuleEngine {
         // 症状是**搜索恒为 0 条**（发现页不走这段脚本，所以正常）。
         if split_rule_segments(list_rule)
             .iter()
-            .any(|segment| matches!(segment, RuleSegment::Script(_)))
+            .any(|segment| matches!(segment, RuleSegment::Script(_) | RuleSegment::WebScript(_)))
         {
             return match eval_list_rule_chain(list_rule, body, base_url) {
                 Some(output) => {
@@ -209,6 +214,19 @@ impl RuleEngine {
             ParseMode::Js => self.search_books_js(source, body, base_url, rule, list_rule),
             ParseMode::Regex => self.search_books_regex(source, body, base_url, rule, list_rule),
             ParseMode::Css => self.search_books_html(source, body, base_url, rule, list_rule),
+            ParseMode::WebJs => {
+                let script = strip_web_js_prefix(list_rule).unwrap_or_default();
+                match crate::parser::js::eval_web_js(script, body, base_url) {
+                    Ok(output) if !output.trim().is_empty() => {
+                        self.collect_search_books_from_html(source, &output, base_url, rule)
+                    }
+                    Ok(_) => Vec::new(),
+                    Err(err) => {
+                        push_js_log(format!("[搜索 webjs] {err}"));
+                        Vec::new()
+                    }
+                }
+            }
         }
     }
 
@@ -401,7 +419,7 @@ impl RuleEngine {
             }
             ParseMode::Css | ParseMode::XPath => Ok(Self::eval_rule_elements(rule, body).first()
                 .and_then(|value| value["outerHtml"].as_str()).unwrap_or("").to_string()),
-            _ => Ok(self.extract_content(rule, body)),
+            _ => Ok(self.extract_content(rule, body, base_url)),
         }
     }
 
@@ -451,6 +469,19 @@ impl RuleEngine {
             ParseMode::Js => self.parse_chapter_list_js(body, base_url, rule, list_rule, context),
             ParseMode::Regex => self.parse_chapter_list_regex(body, base_url, rule, list_rule),
             ParseMode::Css => parse_chapter_list_html(body, base_url, rule, list_rule, context),
+            ParseMode::WebJs => {
+                let script = strip_web_js_prefix(list_rule).unwrap_or_default();
+                match crate::parser::js::eval_web_js(script, body, base_url) {
+                    Ok(output) if !output.trim().is_empty() => {
+                        parse_chapter_list_html(&output, base_url, rule, "", context)
+                    }
+                    Ok(_) => (Vec::new(), Vec::new()),
+                    Err(err) => {
+                        push_js_log(format!("[目录 webjs] {err}"));
+                        (Vec::new(), Vec::new())
+                    }
+                }
+            }
         }
     }
 
@@ -537,7 +568,7 @@ impl RuleEngine {
                 } else {
                     let selector_rule =
                         self.process_inline_js(&selector_rule, &content_body, base_url);
-                    self.extract_content(&selector_rule, &content_body)
+                    self.extract_content(&selector_rule, &content_body, base_url)
                 };
 
                 if let Some(script) = script.filter(|s| !s.trim().is_empty()) {
@@ -605,9 +636,9 @@ impl RuleEngine {
         let mut values = if selector_rule.trim().is_empty() {
             vec![content.to_string()]
         } else if list {
-            engine.extract_content_list(&selector_rule, content)
+            engine.extract_content_list(&selector_rule, content, base_url)
         } else {
-            vec![engine.extract_content(&selector_rule, content)]
+            vec![engine.extract_content(&selector_rule, content, base_url)]
         };
         if let Some(script) = script.filter(|s| !s.trim().is_empty()) {
             values = values
@@ -694,7 +725,7 @@ impl RuleEngine {
                 }
             }
             _ => engine
-                .extract_content_list(rule, content)
+                .extract_content_list(rule, content, "")
                 .into_iter()
                 .filter(|fragment| !fragment.trim().is_empty())
                 .map(|fragment| snapshot_from_fragment(&fragment))
@@ -702,7 +733,7 @@ impl RuleEngine {
         }
     }
 
-    fn extract_content(&self, content_rule: &str, content_body: &str) -> String {
+    fn extract_content(&self, content_rule: &str, content_body: &str, base_url: &str) -> String {
         // 组合规则按段**各自判定模式**再串联，与 legado 一致：
         // `AnalyzeByJSoup.getStringList` 对每段 `ruleStrX` 独立调 `getResultList`
         //（CSS / XPath / JSONPath 各按自己的模式解析），而不是拿整条规则判一次模式。
@@ -714,8 +745,8 @@ impl RuleEngine {
         //
         // JS / Regex 里不拆：那里的 `||` 是 JS 逻辑或、正则里的 `|`，拆了会破坏脚本。
         let mode = self.detect_mode(content_rule, content_body);
-        if matches!(mode, ParseMode::Js | ParseMode::Regex) {
-            return self.extract_content_single(content_rule, content_body);
+        if matches!(mode, ParseMode::Js | ParseMode::Regex | ParseMode::WebJs) {
+            return self.extract_content_single(content_rule, content_body, base_url);
         }
         // 组合符只在 `##` **之前**生效：`##` 之后是替换正则，里面的 `|` / `||` 是
         // 正则交替符，不是字段组合符（legado 的 `SourceRule` 也是先切出 `##` 三段，
@@ -728,7 +759,7 @@ impl RuleEngine {
             // 早先这里传的是**整个** content_rule，`##` 后面的替换正则被当成
             // 提取器的一部分（`…p@text##广告行.*` 里的 `text##…` 不是合法
             // 提取器），选择器结果取不出来 —— 症状是「正文解析为空」。
-            let value = self.extract_content_single(&combinable, content_body);
+            let value = self.extract_content_single(&combinable, content_body, base_url);
             return match replace_part {
                 Some(reg) => apply_legado_regex(&value, reg),
                 None => value,
@@ -739,7 +770,7 @@ impl RuleEngine {
             .parts
             .iter()
             .filter(|part| !part.trim().is_empty())
-            .map(|part| self.extract_content_single(part, content_body))
+            .map(|part| self.extract_content_single(part, content_body, base_url))
             .collect();
         let joined = match operator {
             "&&" => values.into_iter().filter(|v| !v.is_empty()).collect::<Vec<_>>().join(""),
@@ -747,7 +778,7 @@ impl RuleEngine {
             "||" => values.into_iter().find(|v| !v.is_empty()).unwrap_or_default(),
             // `%%` 依次拼接（字段级每段是单值）
             "%%" => values.into_iter().filter(|v| !v.is_empty()).collect::<Vec<_>>().join(""),
-            _ => return self.extract_content_single(content_rule, content_body),
+            _ => return self.extract_content_single(content_rule, content_body, base_url),
         };
         // 替换作用于组合后的整体（legado 对每个 SourceRule 的最终结果做替换）。
         match replace_part {
@@ -756,8 +787,19 @@ impl RuleEngine {
         }
     }
 
-    fn extract_content_single(&self, content_rule: &str, content_body: &str) -> String {
+    fn extract_content_single(&self, content_rule: &str, content_body: &str, base_url: &str) -> String {
         match self.detect_mode(content_rule, content_body) {
+            // legado `Mode.WebJs`：在页面上下文执行脚本（见 `js::eval_web_js`）。
+            ParseMode::WebJs => {
+                let script = strip_web_js_prefix(content_rule).unwrap_or_default();
+                match crate::parser::js::eval_web_js(script, content_body, base_url) {
+                    Ok(value) => value,
+                    Err(err) => {
+                        push_js_log(format!("[webjs] {err}"));
+                        String::new()
+                    }
+                }
+            }
             // legado `AnalyzeByJSonPath.getString` / `getStringList`：值是 List 时
             // `joinToString("\n")`，多值**换行拼接**（不是只取第一个）。
             //
@@ -799,8 +841,9 @@ impl RuleEngine {
     }
 
     /// `extract_content` 的多值版本: 取所有匹配, 而不是只取第一个或用换行拼接。
-    fn extract_content_list(&self, content_rule: &str, content_body: &str) -> Vec<String> {
+    fn extract_content_list(&self, content_rule: &str, content_body: &str, base_url: &str) -> Vec<String> {
         match self.detect_mode(content_rule, content_body) {
+            ParseMode::WebJs => vec![self.extract_content_single(content_rule, content_body, base_url)],
             ParseMode::JsonPath => serde_json::from_str::<Value>(content_body)
                 .ok()
                 .map(|value| {
@@ -877,6 +920,14 @@ impl RuleEngine {
             ParseMode::Js | ParseMode::Regex => RuleEngine::eval_rule_on(next_rule, body, base_url, false)
                 .into_iter()
                 .find(|value| !value.trim().is_empty()),
+            ParseMode::WebJs => crate::parser::js::eval_web_js(
+                strip_web_js_prefix(next_rule).unwrap_or_default(),
+                body,
+                base_url,
+            )
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()),
             ParseMode::Css => {
                 // 组合规则(`@href@js:…`)先按 `@js:` 切分：前半段是选择器,
                 // 后半段以取到的值为 `result` 求值。
@@ -2544,6 +2595,8 @@ enum RuleSegment<'a> {
     Rule(&'a str),
     /// `<js>…</js>` / `@js:…` 段，返回值就是下一段的输入。
     Script(&'a str),
+    /// `@webjs:…` 段，在页面上下文执行，当前内容作为 `result`。
+    WebScript(&'a str),
 }
 
 /// 把一条规则按 `<js>…</js>` / `@js:…` 切成交替的「规则段 / 脚本段」。
@@ -2566,28 +2619,46 @@ enum RuleSegment<'a> {
 /// 标记**不在**规则开头（前面还有选择器文本）。
 fn has_trailing_script_segment(rule: &str) -> bool {
     let trimmed = rule.trim_start();
-    if trimmed.starts_with("@js:") || trimmed.starts_with("js:") || trimmed.starts_with("<js>") {
+    if trimmed.starts_with("@js:")
+        || trimmed.starts_with("js:")
+        || trimmed.starts_with("<js>")
+        || is_web_js_rule(trimmed)
+    {
         return false;
     }
-    rule.contains("<js>") || rule.contains("@js:")
+    rule.contains("<js>") || rule.contains("@js:") || find_web_js_marker(rule).is_some()
 }
 
 fn split_rule_segments(rule: &str) -> Vec<RuleSegment<'_>> {
     let mut segments = Vec::new();
     let mut rest = rule;
     loop {
-        let js_open = rest.find("<js>");
-        let at_js = rest.find("@js:");
-        let (start, open_len, close) = match (js_open, at_js) {
-            (Some(i), Some(j)) if j < i => (j, 4, None),
-            (Some(i), _) => (i, 4, Some("</js>")),
-            (None, Some(j)) => (j, 4, None),
-            (None, None) => {
-                if !rest.trim().is_empty() {
-                    segments.push(RuleSegment::Rule(rest));
+        let js_open = rest.find("<js>").map(|start| (start, 4, Some("</js>"), false));
+        let at_js = rest.find("@js:").map(|start| (start, 4, None, false));
+        let web_js = find_web_js_marker(rest).map(|start| (start, 7, None, true));
+        let chosen = match (js_open, at_js, web_js) {
+            (Some(a), Some(b), Some(c)) => {
+                if a.0 <= b.0 && a.0 <= c.0 {
+                    Some(a)
+                } else if b.0 <= c.0 {
+                    Some(b)
+                } else {
+                    Some(c)
                 }
-                break;
             }
+            (Some(a), Some(b), None) => Some(if a.0 <= b.0 { a } else { b }),
+            (Some(a), None, Some(c)) => Some(if a.0 <= c.0 { a } else { c }),
+            (None, Some(b), Some(c)) => Some(if b.0 <= c.0 { b } else { c }),
+            (Some(a), None, None) => Some(a),
+            (None, Some(b), None) => Some(b),
+            (None, None, Some(c)) => Some(c),
+            (None, None, None) => None,
+        };
+        let Some((start, open_len, close, is_web)) = chosen else {
+            if !rest.trim().is_empty() {
+                segments.push(RuleSegment::Rule(rest));
+            }
+            break;
         };
         let head = &rest[..start];
         if !head.trim().is_empty() {
@@ -2606,9 +2677,13 @@ fn split_rule_segments(rule: &str) -> Vec<RuleSegment<'_>> {
                     break;
                 }
             },
-            // `@js:` 吃到最后（legado `@js:([\w\W]*)` 语义）。
+            // `@js:` / `@webjs:` 吃到最后（legado `([\w\W]*)` 语义）。
             None => {
-                segments.push(RuleSegment::Script(after));
+                segments.push(if is_web {
+                    RuleSegment::WebScript(after)
+                } else {
+                    RuleSegment::Script(after)
+                });
                 break;
             }
         }
@@ -2659,6 +2734,31 @@ fn eval_list_rule_chain(rule: &str, body: &str, base_url: &str) -> Option<String
                         return None;
                     }
                 };
+            }
+            RuleSegment::WebScript(script) => {
+                if script.trim().is_empty() {
+                    continue;
+                }
+                let input = match &current {
+                    RuleChainValue::Text(text) => text.clone(),
+                    RuleChainValue::Elements(items) => items
+                        .iter()
+                        .map(|item| {
+                            item.get("outerHtml")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string()
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                };
+                match crate::parser::js::eval_web_js_with_input(script, body, &input, base_url) {
+                    Ok(value) => current = RuleChainValue::Text(value),
+                    Err(err) => {
+                        push_js_log(format!("[列表 webjs] {err}"));
+                        return None;
+                    }
+                }
             }
             RuleSegment::Rule(selector) => {
                 let selector = selector.trim();
@@ -3007,7 +3107,7 @@ fn eval_field_rule_chain(rule: &str, input_html: &str, base_url: &str) -> Option
     // 只有「脚本段之后还跟着规则段」才接管，其余保持原路径不变。
     let Some(script_index) = segments
         .iter()
-        .position(|segment| matches!(segment, RuleSegment::Script(_)))
+        .position(|segment| matches!(segment, RuleSegment::Script(_) | RuleSegment::WebScript(_)))
     else {
         return None;
     };
@@ -3029,6 +3129,20 @@ fn eval_field_rule_chain(rule: &str, input_html: &str, base_url: &str) -> Option
                     Ok(value) => value,
                     Err(err) => {
                         push_js_log(format!("[字段 JS] {err}"));
+                        return None;
+                    }
+                };
+            }
+            RuleSegment::WebScript(script) => {
+                if script.trim().is_empty() {
+                    continue;
+                }
+                current = match crate::parser::js::eval_web_js_with_input(
+                    script, input_html, &current, base_url,
+                ) {
+                    Ok(value) => value,
+                    Err(err) => {
+                        push_js_log(format!("[字段 webjs] {err}"));
                         return None;
                     }
                 };
@@ -3851,6 +3965,9 @@ fn strip_mode_prefix(rule: &str) -> &str {
     {
         return rest;
     }
+    if let Some(rest) = strip_web_js_prefix(rule) {
+        return rest;
+    }
     for prefix in [
         "@css:", "@CSS:", "@xpath:", "@XPath:", "@XPATH:", "@json:", "@Json:", "@JSON:", "@regex:",
         "@Regex:", "@js:", "js:",
@@ -3860,6 +3977,31 @@ fn strip_mode_prefix(rule: &str) -> &str {
         }
     }
     rule
+}
+
+/// 是否为 legado 的 `@webjs:` 规则（大小写不敏感，对应 `WebJS_PATTERN`）。
+fn is_web_js_rule(rule: &str) -> bool {
+    strip_web_js_prefix(rule).is_some()
+}
+
+/// 去掉 `@webjs:` 前缀（大小写不敏感）。
+fn strip_web_js_prefix(rule: &str) -> Option<&str> {
+    const PREFIX: &str = "@webjs:";
+    let trimmed = rule.trim();
+    if trimmed.len() < PREFIX.len() {
+        return None;
+    }
+    let head = trimmed.get(..PREFIX.len())?;
+    if head.eq_ignore_ascii_case(PREFIX) {
+        Some(trimmed[PREFIX.len()..].trim_start())
+    } else {
+        None
+    }
+}
+
+/// 在规则串里定位 `@webjs:` 标记（大小写不敏感）。
+fn find_web_js_marker(text: &str) -> Option<usize> {
+    text.to_ascii_lowercase().find("@webjs:")
 }
 
 fn eval_leading_js_rule<'a>(rule: &'a str, body: &str, base_url: &str) -> anyhow::Result<(String, &'a str)> {

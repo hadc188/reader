@@ -5366,7 +5366,9 @@ fn parse_explore_kinds(
         }
     }
 
-    let splitter = regex::Regex::new(r"(&&|\n)+").unwrap();
+    // 纯文本切分：legado 按 `(&&|\n)+` 切分。部分书源写 `&&&`，用 `&{2,}`
+    // 整段吃掉连续 `&`，避免残留到下一项标题里；前端使用同一语义。
+    let splitter = regex::Regex::new(r"&{2,}|\r?\n|<br\s*/?>").unwrap();
     Ok(splitter
         .split(&text)
         .filter_map(|item| {

@@ -29,6 +29,28 @@ describe('exploreCategories', () => {
     expect(getInitialExploreCategoryUrl(categories)).toBe('/rank/')
   })
 
+  it('splits single-line exploreUrl on runs of ampersands (&&&)', () => {
+    // 整条 exploreUrl 单行、用 `&&&` 分隔；只按换行切会只剩第一个标签。
+    const categories = parseExploreCategories(
+      '玄幻奇幻::https://example.test/book/list.html?c=1&page={{page}}&&&武侠仙侠::https://example.test/book/list.html?c=2&page={{page}}&&&都市言情::https://example.test/book/list.html?c=3&page={{page}}'
+    )
+
+    expect(categories).toEqual([
+      { title: '玄幻奇幻', url: 'https://example.test/book/list.html?c=1&page={{page}}' },
+      { title: '武侠仙侠', url: 'https://example.test/book/list.html?c=2&page={{page}}' },
+      { title: '都市言情', url: 'https://example.test/book/list.html?c=3&page={{page}}' },
+    ])
+    expect(getInitialExploreCategoryUrl(categories)).toContain('c=1')
+  })
+
+  it('still splits legacy newline and <br> separated categories', () => {
+    expect(parseExploreCategories('玄幻::/a\n都市::/b<br/>科幻::/c').map((item) => item.title)).toEqual([
+      '玄幻',
+      '都市',
+      '科幻',
+    ])
+  })
+
   it('creates stable unique keys for repeated empty-url section headers', () => {
     const categories = parseExploreCategories(JSON.stringify([
       { title: '排行🏷榜单', url: '' },

@@ -461,6 +461,35 @@ pub fn eval_js(script: &str, input: &str, base_url: &str) -> anyhow::Result<Stri
     eval_js_inner(script, Some(input), Some(base_url), None, None, None)
 }
 
+/// 求值 `@webjs:` 规则（legado `Mode.WebJs`）。
+///
+/// legado 在后台 WebView 里以页面 origin 执行脚本；桌面端没有同步 WebView
+/// 通道，这里用 [`WEB_SHIM`] 提供 `document` / `location` / `XMLHttpRequest`。
+/// XHR 与普通书源脚本共用 client 和 cookie jar，凭证类 Cookie 可被后续请求带上。
+pub fn eval_web_js(script: &str, html: &str, base_url: &str) -> anyhow::Result<String> {
+    eval_web_js_with_input(script, html, html, base_url)
+}
+
+/// 与 [`eval_web_js`] 相同，但 `result` 单独注入，供规则链使用。
+pub fn eval_web_js_with_input(
+    script: &str,
+    html: &str,
+    input: &str,
+    base_url: &str,
+) -> anyhow::Result<String> {
+    eval_js_inner_with_source(
+        script,
+        Some(input),
+        Some(base_url),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some((html, base_url)),
+    )
+}
+
 /// 求值 `coverDecodeJs` / `imageDecode` 这类**图片解密**脚本, 取回二进制字节。
 ///
 /// 与普通规则求值的差异全在"字节"上:
@@ -484,6 +513,7 @@ pub fn eval_js_cover_decode(script: &str, src: &str, raw: &[u8]) -> anyhow::Resu
         None,
         None,
         Some(raw),
+        None,
     )?;
     // 宿主取回的是 latin1 承载的字节序列(每 char 一个字节), 这里还原成原始字节。
     Ok(latin1_bytes(&out))
@@ -558,7 +588,7 @@ pub fn eval_js_search_with_source(
     // 书源地址：`with_source` 已提供 source 绑定，这里只是它的空值回退。
     source_key: &str,
 ) -> anyhow::Result<String> {
-    eval_js_inner_with_source(script, None, None, Some(key), Some(page), Some(source_key), None, None)
+    eval_js_inner_with_source(script, None, None, Some(key), Some(page), Some(source_key), None, None, None)
 }
 
 /// 求值发现页分类里的 `exploreUrl`（`@js:` / `<js>` 规则）。
@@ -585,6 +615,7 @@ pub fn eval_explore_kinds(
         None,
         Some(source_key),
         Some(&bindings),
+        None,
         None,
     )
 }
@@ -613,6 +644,7 @@ pub fn eval_explore_action(
         None,
         Some(source_key),
         Some(&bindings),
+        None,
         None,
     )
 }
@@ -676,6 +708,7 @@ pub fn eval_explore_view_name(
         Some(source_key),
         Some(&bindings),
         None,
+        None,
     ) {
         Ok(value) => {
             let value = value.trim().to_string();
@@ -716,6 +749,7 @@ pub fn eval_js_url(
         Some(source_key),
         None,
         None,
+        None,
     )
 }
 
@@ -727,7 +761,445 @@ fn eval_js_inner(
     page: Option<i32>,
     bindings: Option<&HashMap<String, JsonValue>>,
 ) -> anyhow::Result<String> {
-    eval_js_inner_with_source(script, input, base_url, key, page, None, bindings, None)
+    eval_js_inner_with_source(script, input, base_url, key, page, None, bindings, None, None)
+}
+
+/// `@webjs:` 的页面上下文 shim：`document` / `location` / 同步 XHR。
+///
+/// 只覆盖书源脚本常用 API；不支持可变 DOM，也没有真实事件循环。
+const WEB_SHIM: &str = r#"  (function () {
+  var S = function (v) { return v === undefined || v === null ? '' : String(v); };
+
+  function parseList(raw) {
+    try {
+      var list = JSON.parse(S(raw));
+      return Array.isArray(list) ? list : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function wrapElement(snap, scope) {
+    if (!snap) return null;
+    var attrs = snap.attrs || {};
+    var el = {
+      nodeType: 1,
+      tagName: S(snap.tag).toUpperCase(),
+      nodeName: S(snap.tag).toUpperCase(),
+      id: S(snap.id),
+      className: S(snap.className),
+      textContent: S(snap.text),
+      innerHTML: S(snap.innerHTML),
+      outerHTML: S(snap.outerHTML),
+      style: {},
+      __scope: scope === null || scope === undefined ? S(snap.outerHTML) : S(scope)
+    };
+    el.getAttribute = function (name) {
+      var key = S(name).toLowerCase();
+      return Object.prototype.hasOwnProperty.call(attrs, key) ? attrs[key] : null;
+    };
+    el.hasAttribute = function (name) {
+      return Object.prototype.hasOwnProperty.call(attrs, S(name).toLowerCase());
+    };
+    el.querySelector = function (selector) {
+      var found = parseList(__web_dom_in(el.__scope, S(selector), false));
+      return found.length ? wrapElement(found[0], null) : null;
+    };
+    el.querySelectorAll = function (selector) {
+      return wrapElements(parseList(__web_dom_in(el.__scope, S(selector), true)));
+    };
+    el.getElementsByTagName = function (tag) {
+      return wrapElements(parseList(__web_dom_in(el.__scope, S(tag), true)));
+    };
+    el.getElementsByClassName = function (name) {
+      var classes = S(name).split(/\s+/).filter(function (item) { return item; });
+      if (!classes.length) return [];
+      return wrapElements(parseList(__web_dom_in(el.__scope, '.' + classes.join('.'), true)));
+    };
+    el.classList = {
+      contains: function (name) { return (' ' + el.className + ' ').indexOf(' ' + S(name) + ' ') >= 0; }
+    };
+    el.addEventListener = function () {};
+    el.removeEventListener = function () {};
+    return el;
+  }
+
+  function wrapElements(snaps) {
+    var out = [];
+    for (var i = 0; i < snaps.length; i++) out.push(wrapElement(snaps[i], null));
+    return out;
+  }
+
+  var document = {
+    nodeType: 9,
+    readyState: 'complete',
+    get cookie() { return S(cookie.getCookie(location.href)); },
+    set cookie(value) {
+      var raw = S(value);
+      var sep = raw.indexOf('=');
+      if (sep <= 0) return;
+      var name = raw.slice(0, sep).trim();
+      var val = raw.slice(sep + 1).split(';')[0].trim();
+      try { cookie.setCookie(location.href, name + '=' + val); } catch (e) {}
+    },
+    get title() { return S(__web_title()); },
+    get URL() { return location.href; },
+    get documentURI() { return location.href; },
+    get location() { return location; },
+    get defaultView() { return globalThis; },
+    get documentElement() {
+      var list = parseList(__web_dom('html', false));
+      return list.length ? wrapElement(list[0], null) : null;
+    },
+    get head() {
+      var list = parseList(__web_dom('head', false));
+      return list.length ? wrapElement(list[0], null) : null;
+    },
+    get body() {
+      var list = parseList(__web_dom('body', false));
+      return list.length ? wrapElement(list[0], null) : null;
+    },
+    getElementById: function (id) {
+      var list = parseList(__web_by_id(S(id)));
+      return list.length ? wrapElement(list[0], null) : null;
+    },
+    querySelector: function (selector) {
+      var list = parseList(__web_dom(S(selector), false));
+      return list.length ? wrapElement(list[0], null) : null;
+    },
+    querySelectorAll: function (selector) {
+      return wrapElements(parseList(__web_dom(S(selector), true)));
+    },
+    getElementsByTagName: function (tag) {
+      return wrapElements(parseList(__web_dom(S(tag), true)));
+    },
+    getElementsByClassName: function (name) {
+      var classes = S(name).split(/\s+/).filter(function (item) { return item; });
+      if (!classes.length) return [];
+      return wrapElements(parseList(__web_dom('.' + classes.join('.'), true)));
+    },
+    createElement: function (tag) {
+      return wrapElement({ tag: S(tag), id: '', className: '', text: '', innerHTML: '', outerHTML: '<' + S(tag) + '></' + S(tag) + '>', attrs: {} }, null);
+    },
+    createTextNode: function (text) {
+      return { nodeType: 3, textContent: S(text), nodeValue: S(text) };
+    },
+    addEventListener: function () {},
+    removeEventListener: function () {},
+    write: function () {},
+    writeln: function () {}
+  };
+  globalThis.document = document;
+
+  try {
+    if (location && typeof location === 'object') {
+      location.toString = function () { return this.href; };
+    }
+  } catch (e) {}
+
+  function absoluteUrl(url) {
+    var text = S(url).trim();
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(text)) return text;
+    if (text.indexOf('//') === 0) return location.protocol + text;
+    if (text.charAt(0) === '/') return location.origin + text;
+    var path = location.pathname || '/';
+    var dir = path.slice(0, path.lastIndexOf('/') + 1);
+    return location.origin + dir + text;
+  }
+
+  function hasHeader(headers, name) {
+    var lower = S(name).toLowerCase();
+    for (var key in headers) {
+      if (Object.prototype.hasOwnProperty.call(headers, key) && S(key).toLowerCase() === lower) return true;
+    }
+    return false;
+  }
+
+  function XMLHttpRequest() {
+    this.readyState = 0;
+    this.status = 0;
+    this.statusText = '';
+    this.responseText = '';
+    this.response = '';
+    this.responseType = '';
+    this.responseURL = '';
+    this.timeout = 0;
+    this.withCredentials = false;
+    this.onreadystatechange = null;
+    this.onload = null;
+    this.onerror = null;
+    this.onloadend = null;
+    this.onabort = null;
+    this.__headers = {};
+    this.__listeners = {};
+    this.__method = 'GET';
+    this.__url = '';
+    this.__respHeaders = {};
+  }
+  XMLHttpRequest.prototype.open = function (method, url) {
+    this.__method = String(method || 'GET').toUpperCase();
+    this.__url = absoluteUrl(url);
+    this.readyState = 1;
+    this.__fire('readystatechange');
+  };
+  XMLHttpRequest.prototype.setRequestHeader = function (key, value) {
+    this.__headers[S(key)] = S(value);
+  };
+  XMLHttpRequest.prototype.getResponseHeader = function (key) {
+    var lower = S(key).toLowerCase();
+    return Object.prototype.hasOwnProperty.call(this.__respHeaders, lower) ? this.__respHeaders[lower] : null;
+  };
+  XMLHttpRequest.prototype.getAllResponseHeaders = function () {
+    var lines = [];
+    for (var key in this.__respHeaders) {
+      if (Object.prototype.hasOwnProperty.call(this.__respHeaders, key)) {
+        lines.push(key + ': ' + S(this.__respHeaders[key]));
+      }
+    }
+    return lines.join('\r\n');
+  };
+  XMLHttpRequest.prototype.addEventListener = function (type, listener) {
+    var key = S(type);
+    if (typeof listener !== 'function') return;
+    (this.__listeners[key] = this.__listeners[key] || []).push(listener);
+  };
+  XMLHttpRequest.prototype.removeEventListener = function () {};
+  XMLHttpRequest.prototype.abort = function () {};
+  XMLHttpRequest.prototype.__fire = function (type) {
+    var event = { type: type, target: this, currentTarget: this };
+    var own = this['on' + type];
+    if (typeof own === 'function') {
+      try { own.call(this, event); } catch (e) { try { console.error(e); } catch (_e) {} }
+    }
+    var listeners = this.__listeners[type];
+    if (listeners) {
+      for (var i = 0; i < listeners.length; i++) {
+        try { listeners[i].call(this, event); } catch (e2) { try { console.error(e2); } catch (_e2) {} }
+      }
+    }
+  };
+  XMLHttpRequest.prototype.send = function (body) {
+    if (this.readyState !== 1) this.open(this.__method, this.__url);
+    var headers = {};
+    for (var key in this.__headers) {
+      if (Object.prototype.hasOwnProperty.call(this.__headers, key)) headers[key] = this.__headers[key];
+    }
+    if (!hasHeader(headers, 'referer')) headers['Referer'] = location.href;
+    if (this.__method !== 'GET' && this.__method !== 'HEAD' && !hasHeader(headers, 'origin')) {
+      headers['Origin'] = location.origin;
+    }
+    if (!hasHeader(headers, 'accept')) headers['Accept'] = '*/*';
+    if (!hasHeader(headers, 'accept-language')) headers['Accept-Language'] = 'zh-CN,zh;q=0.9,en;q=0.8';
+    var payload = body === undefined || body === null ? '' : String(body);
+    var raw = __http(this.__method, this.__url, payload, JSON.stringify(headers), true);
+    var resp = {};
+    try { resp = JSON.parse(S(raw)) || {}; } catch (e) { resp = {}; }
+    this.status = Number(resp.code) || 0;
+    this.statusText = '';
+    this.responseURL = S(resp.url) || this.__url;
+    this.responseText = S(resp.body);
+    this.__respHeaders = resp.headers || {};
+    if (this.responseType === 'json') {
+      try { this.response = JSON.parse(this.responseText); } catch (e3) { this.response = null; }
+    } else {
+      this.response = this.responseText;
+    }
+    this.readyState = 4;
+    this.__fire('readystatechange');
+    if (this.status >= 200 && this.status < 400) { this.__fire('load'); } else { this.__fire('error'); }
+    this.__fire('loadend');
+  };
+  globalThis.XMLHttpRequest = XMLHttpRequest;
+
+  function syncThen(value) {
+    return {
+      then: function (onFulfilled) {
+        try {
+          var result = onFulfilled ? onFulfilled(value) : value;
+          return result && typeof result.then === 'function' ? result : syncThen(result);
+        } catch (e) { return syncThen(undefined); }
+      },
+      catch: function () { return syncThen(undefined); },
+      finally: function (fn) { try { fn && fn(); } catch (e) {} return syncThen(value); }
+    };
+  }
+
+  globalThis.fetch = function (url, options) {
+    options = options || {};
+    var method = String(options.method || 'GET').toUpperCase();
+    var headers = options.headers || {};
+    var payload = options.body === undefined || options.body === null ? '' : String(options.body);
+    var raw = __http(method, absoluteUrl(url), payload, JSON.stringify(headers), true);
+    var resp = {};
+    try { resp = JSON.parse(S(raw)) || {}; } catch (e) { resp = {}; }
+    var respHeaders = resp.headers || {};
+    var headerApi = {
+      get: function (key) { var lower = S(key).toLowerCase(); return Object.prototype.hasOwnProperty.call(respHeaders, lower) ? respHeaders[lower] : null; },
+      has: function (key) { return Object.prototype.hasOwnProperty.call(respHeaders, S(key).toLowerCase()); }
+    };
+    return syncThen({
+      ok: Number(resp.code) >= 200 && Number(resp.code) < 400,
+      status: Number(resp.code) || 0,
+      statusText: '',
+      url: S(resp.url) || absoluteUrl(url),
+      headers: headerApi,
+      text: function () { return syncThen(S(resp.body)); },
+      json: function () { try { return syncThen(JSON.parse(S(resp.body))); } catch (e) { return syncThen(null); } }
+    });
+  };
+
+  globalThis.window = globalThis;
+  globalThis.self = globalThis;
+  globalThis.top = globalThis;
+  globalThis.parent = globalThis;
+  try {
+    if (!globalThis.navigator) {
+      globalThis.navigator = { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36' };
+    }
+  } catch (e) {}
+  try {
+    globalThis.console = globalThis.console || {
+      log: function () { try { java.log(Array.prototype.join.call(arguments, ' ')); } catch (e) {} },
+      info: function () { try { java.log(Array.prototype.join.call(arguments, ' ')); } catch (e) {} },
+      warn: function () { try { java.log(Array.prototype.join.call(arguments, ' ')); } catch (e) {} },
+      error: function () { try { java.log(Array.prototype.join.call(arguments, ' ')); } catch (e) {} },
+      debug: function () {}
+    };
+  } catch (e) {}
+})();"#;
+
+fn install_web_page_globals<'js>(
+    ctx: rquickjs::Ctx<'js>,
+    globals: &Object<'js>,
+    html: &str,
+    url: &str,
+) -> anyhow::Result<()> {
+    let page = std::sync::Arc::new(html.to_string());
+    let dom_page = page.clone();
+    globals.set(
+        "__web_dom",
+        Func::new(move |selector: String, all: Opt<bool>| -> String {
+            web_dom_json(&dom_page, &selector, all.0.unwrap_or(true))
+        }),
+    )?;
+    let id_page = page.clone();
+    globals.set(
+        "__web_by_id",
+        Func::new(move |id: String| -> String { web_dom_by_id(&id_page, &id) }),
+    )?;
+    let title_page = page.clone();
+    globals.set(
+        "__web_title",
+        Func::new(move || -> String { web_dom_title(&title_page) }),
+    )?;
+    globals.set(
+        "location",
+        ctx.json_parse(web_location_json(url).to_string())?,
+    )?;
+    eval_script(ctx.clone(), WEB_SHIM)?;
+    Ok(())
+}
+
+fn web_element_json(element: scraper::ElementRef<'_>) -> JsonValue {
+    let mut attrs = serde_json::Map::new();
+    for (name, value) in element.value().attrs() {
+        attrs.insert(name.to_ascii_lowercase(), json!(value));
+    }
+    json!({
+        "tag": element.value().name().to_ascii_lowercase(),
+        "id": element.value().attr("id").unwrap_or_default(),
+        "className": element.value().attr("class").unwrap_or_default(),
+        // `textContent` 按文本节点直接拼接，不做空白归一化。
+        "text": element.text().collect::<String>(),
+        "innerHTML": element.inner_html(),
+        "outerHTML": element.html(),
+        "attrs": attrs,
+    })
+}
+
+fn web_dom_json(html: &str, selector: &str, all: bool) -> String {
+    let selector = selector.trim();
+    if selector.is_empty() {
+        return "[]".to_string();
+    }
+    let Ok(selector) = scraper::Selector::parse(selector) else {
+        return "[]".to_string();
+    };
+    let doc = crate::parser::html::parse_document(html);
+    let mut items = Vec::new();
+    for element in doc.select(&selector) {
+        items.push(web_element_json(element));
+        if !all {
+            break;
+        }
+    }
+    serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn web_dom_by_id(html: &str, id: &str) -> String {
+    let id = id.trim();
+    if id.is_empty() {
+        return "[]".to_string();
+    }
+    let doc = crate::parser::html::parse_document(html);
+    let Ok(selector) = scraper::Selector::parse("[id]") else {
+        return "[]".to_string();
+    };
+    let mut items = Vec::new();
+    for element in doc.select(&selector) {
+        if element.value().attr("id") == Some(id) {
+            items.push(web_element_json(element));
+            break;
+        }
+    }
+    serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn web_dom_title(html: &str) -> String {
+    let doc = crate::parser::html::parse_document(html);
+    let Ok(selector) = scraper::Selector::parse("title") else {
+        return String::new();
+    };
+    doc.select(&selector)
+        .next()
+        .map(|element| element.text().collect::<Vec<_>>().join(""))
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+fn web_location_json(url: &str) -> JsonValue {
+    let parsed = url::Url::parse(url.trim()).ok();
+    let origin = parsed
+        .as_ref()
+        .map(|value| value.origin().ascii_serialization())
+        .unwrap_or_default();
+    let protocol = parsed
+        .as_ref()
+        .map(|value| format!("{}:", value.scheme()))
+        .unwrap_or_default();
+    let hostname = parsed
+        .as_ref()
+        .and_then(|value| value.host_str())
+        .unwrap_or_default()
+        .to_string();
+    let port = parsed
+        .as_ref()
+        .and_then(|value| value.port())
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+    let host = format!("{hostname}{}", if port.is_empty() { String::new() } else { format!(":{port}") });
+    json!({
+        "href": url,
+        "origin": origin,
+        "protocol": protocol,
+        "host": host,
+        "hostname": hostname,
+        "port": port,
+        "pathname": parsed.as_ref().map(|value| value.path().to_string()).unwrap_or_default(),
+        "search": parsed.as_ref().and_then(|value| value.query()).map(|value| format!("?{value}")).unwrap_or_default(),
+        "hash": parsed.as_ref().and_then(|value| value.fragment()).map(|value| format!("#{value}")).unwrap_or_default(),
+    })
 }
 
 /// legado 兼容层: 在原生 `__xxx` 原语之上组装 `java` / `source` / `book` / `chapter` / `cache`
@@ -2777,6 +3249,8 @@ fn eval_js_inner_with_source(
     // 图片解密：`Some(bytes)` 时 `result` 注入为**字节序列**，且 prelude 的
     // `decrypt` 走原始字节分支（见 `eval_js_cover_decode`）。
     binary_input: Option<&[u8]>,
+    // `@webjs:` 的页面上下文：`(页面 HTML, 页面 URL)`。
+    web_page: Option<(&str, &str)>,
 ) -> anyhow::Result<String> {
     let shared_js = active_js_lib_script();
     let source_info = active_source();
@@ -3631,6 +4105,11 @@ fn eval_js_inner_with_source(
                 )?;
                 globals.set("infoMap", unpacked)?;
             }
+        }
+
+        // `@webjs:` 页面上下文，需在 prelude / bindings 之后注入。
+        if let Some((page_html, page_url)) = web_page {
+            install_web_page_globals(ctx.clone(), &globals, page_html, page_url)?;
         }
 
         // Block scope lets consecutive rules redeclare let/const, while var

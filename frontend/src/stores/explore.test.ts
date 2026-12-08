@@ -875,6 +875,58 @@ describe('explore pagination', () => {
     })
   })
 
+  // 从阅读页返回时保留原来的列表与页码，不重新拉第一页。
+  it('resumes the list left before opening the reader', async () => {
+    const sourceStore = useSourceStore()
+    sourceStore.sources = [{
+      bookSourceName: '分页测试源',
+      bookSourceUrl: 'https://paged.example.test',
+      enabledExplore: true,
+      exploreUrl: JSON.stringify([{ title: '分类', url: '/category/{{page}}/' }]),
+    }]
+    const first = { name: '第一本', author: '作者', bookUrl: '/book/1.html', origin: 'https://paged.example.test' }
+    const second = { name: '第二本', author: '作者', bookUrl: '/book/2.html', origin: 'https://paged.example.test' }
+    exploreBookMock
+      .mockResolvedValueOnce([first])
+      .mockResolvedValueOnce([second])
+
+    const store = useExploreStore()
+    await store.init()
+    await store.fetchMore()
+    const callsBeforeReturn = exploreBookMock.mock.calls.length
+
+    store.markReaderReturn(640)
+    expect(store.takeReaderReturn()).toBe(640)
+    // 位置只恢复一次：下一次普通进入发现页仍要走正常的重新加载。
+    expect(store.takeReaderReturn()).toBeNull()
+    expect(store.resumeAfterReader()).toBe(true)
+    expect(exploreBookMock.mock.calls.length).toBe(callsBeforeReturn)
+    expect(store.books.map((book) => book.name)).toEqual(['第一本', '第二本'])
+    expect(store.page).toBe(3)
+    expect(store.hasMore).toBe(true)
+  })
+
+  it('refuses to resume when the previous source or list is gone', async () => {
+    const sourceStore = useSourceStore()
+    sourceStore.sources = [{
+      bookSourceName: '分页测试源',
+      bookSourceUrl: 'https://paged.example.test',
+      enabledExplore: true,
+      exploreUrl: JSON.stringify([{ title: '分类', url: '/category/{{page}}/' }]),
+    }]
+    exploreBookMock.mockResolvedValueOnce([
+      { name: '第一本', author: '作者', bookUrl: '/book/1.html', origin: 'https://paged.example.test' },
+    ])
+
+    const store = useExploreStore()
+    await store.init()
+    store.markReaderReturn(120)
+
+    // 阅读期间书源被删除/停用：旧列表不能再挂着，得回退到正常初始化。
+    sourceStore.sources = []
+    expect(store.resumeAfterReader()).toBe(false)
+  })
+
   it('reloads the first page and can still load the next page after re-entry', async () => {
     const sourceStore = useSourceStore()
     sourceStore.sources = [{

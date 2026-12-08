@@ -77,7 +77,8 @@
       :has-background="hasReaderBackground"
       :can-add-to-shelf="canAddToShelf"
       :adding-to-shelf="addingToShelf"
-      @goHome="goHome"
+      :back-label="backLabel"
+      @goBack="exitReader"
       @addToShelf="addCurrentBookToShelf"
       @scrollTop="scrollToTop"
       @scrollBottom="scrollToBottom"
@@ -188,7 +189,7 @@
             class="book-load-error-btn"
             @click="openSourcePanelFromError"
           >换源</button>
-          <button type="button" class="book-load-error-btn" @click="goHome">返回书架</button>
+          <button type="button" class="book-load-error-btn" @click="exitReader">{{ backActionText }}</button>
         </div>
       </div>
 
@@ -472,6 +473,7 @@ import {
   shouldRevealReaderControls,
 } from '../utils/readerHoverControls'
 import { resolveReaderBackTarget } from '../utils/readerBack'
+import { resolveReaderReturnLabel, resolveReaderReturnPath } from '../utils/readerReturn'
 import {
   LOCAL_CHAPTER_LOADING_DELAY_MS,
   isChapterLoadingActive,
@@ -1993,14 +1995,24 @@ function applyPendingPrevChapterLanding(): boolean {
 }
 
 // Navigation
-function goHome() {
+/** 顶栏「返回」文案，跟随进入阅读页前的页面变化。 */
+const backLabel = computed(() => resolveReaderReturnLabel())
+/** 打开失败页的退出按钮文案。 */
+const backActionText = computed(() => {
+  if (backLabel.value === '首页') return '返回书架'
+  if (backLabel.value === '返回') return '返回'
+  return `返回${backLabel.value}`
+})
+
+/** 退出阅读页：回到进入前那一页；用 replace 避免阅读页留在历史里。 */
+function exitReader() {
   captureProgressForSync()
   try {
     sessionStorage.setItem('reader-skip-offline-restore', '1')
   } catch {
     // Ignore unavailable session storage; navigation should still work.
   }
-  router.replace('/')
+  router.replace(resolveReaderReturnPath())
 }
 
 /**
@@ -3421,7 +3433,7 @@ function openSourceFromContextMenu() {
 async function retryOpenBook() {
   const current = store.book
   if (!current) {
-    goHome()
+    exitReader()
     return
   }
   try {
@@ -3919,7 +3931,7 @@ function toggleFullscreen() {
 }
 
 /** 「返回」: 按弹层 → 选区菜单 → 搜索 → 朗读面板 → 书详情的顺序逐层退出,
- *  都没有时回书架。
+ *  都没有时回到进入阅读页前的页面(书海/书架/最近…)。
  *
  *  **工具栏不参与这一串层级**(判定见 utils/readerBack, 已单测覆盖)。旧实现把
  *  "收起工具栏"排在"退出"之前, 于是用户按第一次 Esc 只是把菜单栏收起来、
@@ -3953,7 +3965,7 @@ function handleReaderBack() {
       showBookInfo.value = false
       return
     default:
-      goHome()
+      exitReader()
   }
 }
 

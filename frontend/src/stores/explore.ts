@@ -132,6 +132,40 @@ export const useExploreStore = defineStore('explore', () => {
   const hasMore = ref(true)
   const error = ref<string | null>(null)
 
+  /** 进阅读页前记下的列表滚动位置，返回时原地续看。 */
+  const readerReturnScrollTop = ref<number | null>(null)
+
+  function markReaderReturn(scrollTop: number): void {
+    readerReturnScrollTop.value = Number.isFinite(scrollTop) ? Math.max(0, scrollTop) : 0
+  }
+
+  /** 取走位置（一次性），避免普通进入发现页时误用。 */
+  function takeReaderReturn(): number | null {
+    const value = readerReturnScrollTop.value
+    readerReturnScrollTop.value = null
+    return value
+  }
+
+  /** 书源、分类与列表都还在时才能原地续看。 */
+  function canResumeAfterReader(): boolean {
+    return books.value.length > 0
+      && activeSourceUrl.value !== ''
+      && activeCategoryUrl.value !== ''
+      && exploreSources.value.some((source) => source.bookSourceUrl === activeSourceUrl.value)
+  }
+
+  /**
+   * 原地续看：保留列表与页码，只作废离页时可能仍在途的请求。
+   * 不能 resetAndFetch()，否则会回到第一页。
+   */
+  function resumeAfterReader(): boolean {
+    if (!canResumeAfterReader()) return false
+    booksToken += 1
+    loading.value = false
+    error.value = null
+    return true
+  }
+
   // 停用的书源不出现在发现页：`enabled` 是「书源总开关」，停用后搜索、缓存、
   // 可读书源探测都已把它排除（后端 `list_enabled`），发现页若仍列出它，用户会在
   // 这里选到一个整体已停用的源。
@@ -645,6 +679,9 @@ export const useExploreStore = defineStore('explore', () => {
     page,
     hasMore,
     error,
+    markReaderReturn,
+    takeReaderReturn,
+    resumeAfterReader,
     exploreSources,
     currentSource,
     valueOf,

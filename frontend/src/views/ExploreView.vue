@@ -209,7 +209,7 @@
 
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount, computed, watch, nextTick } from 'vue'
-import { useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { useExploreStore } from '../stores/explore'
 import { useReaderStore } from '../stores/reader'
 import { saveBook } from '../api/bookshelf'
@@ -277,8 +277,35 @@ onMounted(async () => {
   // 书架为空时「已加入」标记与 join 判重全都失效(见 shelfBookUrls 注释),
   // 所以本页必须自己保证书架数据到手; 失败不阻断发现页浏览。
   void shelfStore.fetchBooks().catch(() => undefined)
+
+  // 从阅读页返回：那一屏数据还在就原地续看，不要重新拉第一页。
+  const returnScrollTop = store.takeReaderReturn()
+  if (returnScrollTop !== null && store.resumeAfterReader()) {
+    await nextTick()
+    restoreScrollTop(returnScrollTop)
+    handleScroll()
+    return
+  }
   await store.init()
 })
+
+/** 进阅读页前记下列表位置；跳其它页面仍按原逻辑重新加载。 */
+onBeforeRouteLeave((to) => {
+  if (to.name === 'reader') {
+    store.markReaderReturn(scrollContainer.value?.scrollTop ?? 0)
+  }
+})
+
+/** 把列表滚回离开时的位置；下一帧再落一次，等高度稳定。 */
+function restoreScrollTop(top: number): void {
+  const el = scrollContainer.value
+  if (!el) return
+  const apply = () => {
+    el.scrollTop = top
+  }
+  apply()
+  window.requestAnimationFrame(apply)
+}
 
 // 离开发现页时清掉未触发的输入防抖，避免计时器在别的路由里补齐执行。
 onBeforeUnmount(clearTextTimers)

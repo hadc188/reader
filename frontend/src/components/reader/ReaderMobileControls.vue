@@ -17,12 +17,17 @@
       >
         <!--
           迷你模式只保留上一章/下一章/目录(见下方 nav-row 与这里的目录项),
-          其余入口(首页/书架/书源/设置)与两侧悬浮钮都不渲染 —— 小窗里那些
+          其余入口(返回/书架/书源/设置)与两侧悬浮钮都不渲染 —— 小窗里那些
           入口既占地方又基本用不到。
         -->
-        <div v-if="!mini" class="m-top-item" @click="$emit('goHome')">
+        <div
+          v-if="!mini"
+          class="m-top-item"
+          :title="backLabel === '返回' ? '返回上一页' : `返回${backLabel}`"
+          @click="$emit('goBack')"
+        >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 18-6-6 6-6" /></svg>
-          <span>首页</span>
+          <span>{{ backLabel }}</span>
         </div>
         <!--
           顶栏的「书架」位在书**未加入书架**时变成「加入书架」——
@@ -297,6 +302,8 @@ const props = defineProps<{
   addingToShelf?: boolean
   /** 阅读页是否铺了背景图：顶栏、底栏和两侧悬浮钮据此决定融进正文底色还是上玻璃。 */
   hasBackground?: boolean
+  /** 顶栏「返回」按钮的文案：跟随进入阅读页前所在页面（书海/首页/最近…）。 */
+  backLabel: string
 }>()
 
 /** 阅读页所有呼出控件（顶栏、底栏、两侧悬浮钮）共用的底色。
@@ -316,7 +323,7 @@ const chromeBackground = computed(() => {
 })
 
 const emit = defineEmits<{
-  goHome: []
+  goBack: []
   scrollTop: []
   scrollBottom: []
   prev: []

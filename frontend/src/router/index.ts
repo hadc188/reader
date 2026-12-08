@@ -1,5 +1,6 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
 import { isWebUiMode } from '../api/transport'
+import { rememberReaderOrigin } from '../utils/readerReturn'
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -56,7 +57,11 @@ const router = createRouter({
  */
 const WEB_ALLOWED_ROUTES = new Set(['home', 'reader', 'recent'])
 
-router.beforeEach((to) => {
+router.beforeEach((to, from) => {
+  // 记录进入阅读页前的位置，退出时据此返回原页面。
+  if (to.name === 'reader' && from.name !== 'reader') {
+    rememberReaderOrigin(from.fullPath)
+  }
   if (!isWebUiMode()) return true
   if (typeof to.name === 'string' && WEB_ALLOWED_ROUTES.has(to.name)) return true
   return { name: 'home' }

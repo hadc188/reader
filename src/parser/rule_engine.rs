@@ -835,7 +835,8 @@ impl RuleEngine {
             }
             _ => {
                 let doc = html::parse_document(content_body);
-                html::select_all_text(&doc, self.strip_mode_prefix(content_rule)).unwrap_or_default()
+                html::select_all_content_text(&doc, self.strip_mode_prefix(content_rule))
+                    .unwrap_or_default()
             }
         }
     }

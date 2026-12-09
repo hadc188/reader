@@ -1064,6 +1064,96 @@ fn collect_text_nodes(el: ElementRef, texts: &mut Vec<String>) {
     }
 }
 
+/// 正文文本：块级标签之间保留换行，避免 `@text` 把整篇段落压成一行。
+///
+/// 书源的 `#content@text` 在 legado 里走 JSoup `Element.text()`，所有段落被
+/// 归一化成空格；网页本身是有 `<p>` / `<br>` 分段的。这里按原 HTML 结构取
+/// 文本，只用于正文，不影响目录、详情等字段的 `@text` 语义。
+fn extract_block_text(el: &ElementRef) -> Option<String> {
+    let mut raw = String::new();
+    collect_block_text(*el, &mut raw);
+    let text = raw
+        .split('\n')
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn collect_block_text(el: ElementRef, out: &mut String) {
+    for node in el.children() {
+        if let Some(text_node) = node.value().as_text() {
+            out.push_str(&text_node.text);
+            continue;
+        }
+        let Some(child) = ElementRef::wrap(node) else {
+            continue;
+        };
+        let tag = child.value().name();
+        if matches!(
+            tag,
+            "script" | "style" | "noscript" | "iframe" | "template" | "svg"
+        ) {
+            continue;
+        }
+        if tag == "br" {
+            out.push('\n');
+            continue;
+        }
+        let block = matches!(
+            tag,
+            "p" | "div"
+                | "section"
+                | "article"
+                | "header"
+                | "footer"
+                | "main"
+                | "aside"
+                | "nav"
+                | "blockquote"
+                | "pre"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "ul"
+                | "ol"
+                | "li"
+                | "table"
+                | "thead"
+                | "tbody"
+                | "tfoot"
+                | "tr"
+                | "td"
+                | "th"
+                | "dl"
+                | "dt"
+                | "dd"
+                | "figure"
+                | "figcaption"
+                | "form"
+                | "fieldset"
+                | "address"
+                | "hr"
+                | "center"
+        );
+        if block {
+            out.push('\n');
+        }
+        collect_block_text(child, out);
+        if block {
+            out.push('\n');
+        }
+    }
+}
+
 pub fn select_text_from_element(el: &ElementRef, rule: &str) -> Option<String> {
     let parts = split_top_level(rule, &["@"]).parts;
     let mut current_matches = vec![*el];
@@ -1107,6 +1197,16 @@ pub fn select_text_from_element(el: &ElementRef, rule: &str) -> Option<String> {
 /// 无提取器的单段规则(`class.content`)保持原有 `textNodes` 语义: 文本节点按
 /// **换行**拼接, 正文段落靠它保留换行, 不能退化成空格拼接。
 pub fn select_all_text(doc: &Html, rule: &str) -> Option<String> {
+    select_all_text_inner(doc, rule, false)
+}
+
+/// 正文专用：与 `select_all_text` 相同的选择器语义，但 `@text` / 无提取器时
+/// 按 HTML 块级结构保留段落换行。
+pub fn select_all_content_text(doc: &Html, rule: &str) -> Option<String> {
+    select_all_text_inner(doc, rule, true)
+}
+
+fn select_all_text_inner(doc: &Html, rule: &str, paragraphs: bool) -> Option<String> {
     let parts = split_top_level(rule, &["@"]).parts;
     if parts.is_empty() {
         return None;
@@ -1126,7 +1226,12 @@ pub fn select_all_text(doc: &Html, rule: &str) -> Option<String> {
     if parts.len() == 1 {
         let mut texts = Vec::new();
         for root in roots {
-            if let Some(text) = extract_text(&root, "textNodes") {
+            let text = if paragraphs {
+                extract_block_text(&root)
+            } else {
+                extract_text(&root, "textNodes")
+            };
+            if let Some(text) = text {
                 if !text.is_empty() {
                     texts.push(text);
                 }
@@ -1141,7 +1246,7 @@ pub fn select_all_text(doc: &Html, rule: &str) -> Option<String> {
     let rest: Vec<String> = parts[1..].iter().map(|p| p.trim().to_string()).collect();
     let mut all_texts = Vec::new();
     for root in roots {
-        collect_chain_texts(root, &rest, &mut all_texts);
+        collect_chain_texts(root, &rest, &mut all_texts, paragraphs);
     }
     if all_texts.is_empty() {
         return None;
@@ -1151,7 +1256,12 @@ pub fn select_all_text(doc: &Html, rule: &str) -> Option<String> {
 
 /// 逐级下钻 `sel@sel@...@末段`。末段先按提取器解释(`text` / `href` / `src` …),
 /// 解释不通再当选择器取其文本 —— 与原实现的两段语义一致, 只是中间层可以有多级。
-fn collect_chain_texts(el: ElementRef<'_>, parts: &[String], out: &mut Vec<String>) {
+fn collect_chain_texts(
+    el: ElementRef<'_>,
+    parts: &[String],
+    out: &mut Vec<String>,
+    paragraphs: bool,
+) {
     let Some(last) = parts.last() else { return };
     let mut current = vec![el];
     for part in &parts[..parts.len() - 1] {
@@ -1169,7 +1279,7 @@ fn collect_chain_texts(el: ElementRef<'_>, parts: &[String], out: &mut Vec<Strin
         current = next;
     }
     for node in current {
-        if let Some(text) = extract_text(&node, last) {
+        if let Some(text) = extract_content_text(&node, last, paragraphs) {
             if !text.is_empty() {
                 out.push(text);
             }
@@ -1177,12 +1287,20 @@ fn collect_chain_texts(el: ElementRef<'_>, parts: &[String], out: &mut Vec<Strin
         }
         let parsed = parse_selector_with_index(last);
         for matched in collect_matches_from_element(node, &parsed) {
-            if let Some(text) = extract_text(&matched, "text") {
+            if let Some(text) = extract_content_text(&matched, "text", paragraphs) {
                 if !text.is_empty() {
                     out.push(text);
                 }
             }
         }
+    }
+}
+
+fn extract_content_text(el: &ElementRef, extractor: &str, paragraphs: bool) -> Option<String> {
+    if paragraphs && matches!(extractor, "text" | "@text") {
+        extract_block_text(el)
+    } else {
+        extract_text(el, extractor)
     }
 }
 
@@ -1628,6 +1746,39 @@ mod tests {
         let text = select_all_text(&doc, "class.content").unwrap_or_default();
         assert!(text.contains("第一段"), "got {text:?}");
         assert!(text.contains("第二段"), "got {text:?}");
+    }
+
+    /// 正文 `@text` 不能把 `<p>` 段落压成空格：网页有分段时按块级结构还原换行，
+    /// 同时跳过正文容器里的广告脚本。
+    #[test]
+    fn test_select_all_content_text_keeps_block_paragraphs() {
+        let doc = parse_document(
+            r#"<html><body><div id="content">
+                <script>ad()</script>
+                <div>
+                    <p></p><p>　　第一段。</p><p></p>
+                    <p>　　第二段<br>续行。</p>
+                </div>
+            </div></body></html>"#,
+        );
+        assert_eq!(
+            select_all_content_text(&doc, "#content@text").as_deref(),
+            Some("第一段。\n第二段\n续行。")
+        );
+        // 普通字段的 `@text` 仍保持原有语义。
+        let normal = select_all_text(&doc, "#content@text").unwrap_or_default();
+        assert!(normal.contains("第一段"), "got {normal:?}");
+        assert!(normal.contains("第二段"), "got {normal:?}");
+    }
+
+    /// 行内标签不额外断段。
+    #[test]
+    fn test_select_all_content_text_keeps_inline_text_together() {
+        let doc = parse_document(r#"<div id="content"><p>甲<b>乙</b>丙</p></div>"#);
+        assert_eq!(
+            select_all_content_text(&doc, "#content@text").as_deref(),
+            Some("甲乙丙")
+        );
     }
 
     #[test]

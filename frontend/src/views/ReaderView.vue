@@ -511,7 +511,7 @@ import {
   readerLandingPageIndexAfterPrevChapter,
   readerPageIndexFromProgress,
 } from '../utils/readerPageIndex'
-import { splitParagraphs, splitParagraphsAroundExisting } from '../utils/readerParagraph'
+import { splitParagraphs, splitParagraphsAroundExisting, splitExistingParagraphsAtBreaks } from '../utils/readerParagraph'
 import { resolveReaderBackground } from '../utils/readerColor'
 import { canAddCurrentBookToShelf, resolveShelfMembership } from '../utils/readerShelf'
 import { resetFullscreenIntent, toggleAppFullscreen } from '../composables/useAppFullscreen'
@@ -1374,6 +1374,8 @@ function formatChapterHtml(rawText: string) {
     // 原始 XHTML 直接送进 WebView。EPUB 需要保留 <style> 与 SVG，不能用
     // 书源那套 `html` profile。
     wrapper.innerHTML = sanitizeEpubChapterHtml(text)
+    // 拆 EPUB 里用 <br> 分行的 <p>，避免朗读把整章当成一段。
+    wrapper.innerHTML = splitExistingParagraphsAtBreaks(wrapper.innerHTML)
     // 原书样式从正文流里摘出来注入文档 head: 样式已按 `.epub-chapter-content`
     // 作用域化, 放在 head 同样只作用于本章容器; 留在正文里则会被分页逻辑当成
     // 内联内容包进 <p>, 一旦该页被切分, `Range.cloneContents` 会切出半截 CSS。

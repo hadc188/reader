@@ -31,6 +31,17 @@ describe('splitChapterContentIntoParagraphs', () => {
     expect(paragraphs).toEqual(['这个 display 挺清楚。'])
   })
 
+  it('splits <br> inside a paragraph into separate read-aloud paragraphs', () => {
+    // 与 DOM 路径拆 `<p>` 保持段落数一致。
+    const html = '<p>第一行<br/>第二行<br>第三行</p>'
+    expect(splitChapterContentIntoParagraphs(html)).toEqual(['第一行', '第二行', '第三行'])
+  })
+
+  it('strips escaped image tags left in the text', () => {
+    expect(splitChapterContentIntoParagraphs('<p>正文&lt;img src="x.png"&gt;后续</p>'))
+      .toEqual(['正文后续'])
+  })
+
   it('splits plain text by lines and trims indentation', () => {
     expect(splitChapterContentIntoParagraphs('第一段。\n\u3000\u3000第二段。\n\n')).toEqual([
       '第一段。',

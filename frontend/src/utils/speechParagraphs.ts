@@ -10,6 +10,8 @@
  *  高亮才不会跑到别的格子或别的段上。
  */
 
+import { cleanReadAloudText } from './readAloudText'
+
 /** 段落边界：这些元素的结束标签代表一个段落结束。
  *
  *  名单必须与 `chapterSpeechText.ts` 的切分正则保持一致 —— 一边多一边少，
@@ -93,9 +95,11 @@ export function withChapterTitleText(title: string, paragraphs: readonly string[
  *
  * `tr.innerText` 用制表符分隔单元格（`姓名\t身份`），朗读时会被读成怪停顿；
  * 统一压成单个空格，和字符串预取路径拼出来的文本一致，文本匹配也才可靠。
+ *
+ * 同时按 Legado 的口径剥掉转义图片标签、`@onclick:` 动作串与内部占位符。
  */
 export function normalizeSpeechBlockText(text: string): string {
-  return text.replace(/[\t\r\n]+/g, ' ').replace(/ {2,}/g, ' ').trim()
+  return cleanReadAloudText(text)
 }
 
 /** 判定所需的 DOM 最小接口：测试里用普通对象即可，不依赖 jsdom。 */

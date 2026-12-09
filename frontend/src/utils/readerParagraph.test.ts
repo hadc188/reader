@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { splitParagraphs, splitParagraphsAroundExisting } from './readerParagraph'
+import { splitParagraphs, splitParagraphsAroundExisting, splitExistingParagraphsAtBreaks } from './readerParagraph'
 
 const options = { spacingEm: 0.5, firstLineIndent: true }
 
@@ -196,6 +196,23 @@ describe('splitParagraphsAroundExisting', () => {
     expect(html).toContain(`<p style="margin-top: 0; margin-bottom: 0.5em;"><img src="pic.png"></p>`)
   })
 
+  it('splits <br> inside an existing <p> and keeps its spacing/indent classes', () => {
+    const chapter = '<p class="reader-indent" style="margin-bottom: 0.5em;">甲<br>乙<br/>丙</p>'
+    const html = splitParagraphsAroundExisting(chapter, options)
+
+    expect(html.match(/<p[ >]/g)).toHaveLength(3)
+    expect(html).toContain('<p class="reader-indent" style="margin-bottom: 0.5em;">甲</p>')
+    expect(html).toContain('<p class="reader-indent" style="margin-bottom: 0.5em;">丙</p>')
+  })
+
+  it('leaves an existing <p> alone when an inline tag spans the <br>', () => {
+    // 拆开会留下悬空 <b>：宁可让这一整段保持原样，也不能切出坏 HTML。
+    const chapter = '<p>甲<b>乙<br>丙</b></p>'
+    const html = splitParagraphsAroundExisting(chapter, options)
+
+    expect(html).toBe(chapter)
+  })
+
   it('keeps an existing <p> in place instead of moving it to the end', () => {
     const chapter = '甲\n<p style="text-align: center;">署名</p>\n乙'
     const html = splitParagraphsAroundExisting(chapter, options)
@@ -251,5 +268,22 @@ describe('splitParagraphsAroundExisting', () => {
     expect(html).toContain('<img src="a.png">')
     expect(html.indexOf('甲')).toBeLessThan(html.indexOf('署名'))
     expect(html.indexOf('署名')).toBeLessThan(html.indexOf('丙'))
+  })
+})
+
+describe('splitExistingParagraphsAtBreaks', () => {
+  it('splits <p> by <br> without adding reader spacing (EPUB keeps its own CSS)', () => {
+    const html = '<div class="epub"><p class="calibre2">第一行<br/>第二行</p></div>'
+    const output = splitExistingParagraphsAtBreaks(html)
+
+    expect(output.match(/<p/g)).toHaveLength(2)
+    expect(output).toContain('<p class="calibre2">第一行</p>')
+    expect(output).toContain('<p class="calibre2">第二行</p>')
+    expect(output).not.toContain('margin-bottom')
+  })
+
+  it('leaves non-<p> blocks untouched', () => {
+    const html = '<div>第一行<br>第二行</div>'
+    expect(splitExistingParagraphsAtBreaks(html)).toBe(html)
   })
 })

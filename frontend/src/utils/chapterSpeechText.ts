@@ -12,6 +12,7 @@
 // 必须显式丢掉 `<style>` / `<script>` / `<head>` 整段，而不是只匹配标签名。
 
 import { SPEECH_BLOCK_TAGS } from './speechParagraphs'
+import { cleanReadAloudText, decodeReadAloudEntities } from './readAloudText'
 
 /** 整段丢弃：内容不是正文，但会被标签正则原样留下。`head` 里还有 `<title>`。 */
 const NON_CONTENT_BLOCK = /<(script|style|head)\b[^>]*>[\s\S]*?<\/\1\s*>/gi
@@ -36,29 +37,9 @@ export function stripInvisibleMarkup(html: string): string {
     .replace(NON_CONTENT_OPEN_TAG, ' ')
 }
 
-/** 字符串路径上的文本归一化，必须和 `normalizeSpeechBlockText` 一致： */
+/** 字符串路径上的文本归一化，与 DOM 的 `normalizeSpeechBlockText` 共用同一套清洗。 */
 function normalizeParagraphText(text: string): string {
-  return text.replace(/[\t\r\n]+/g, ' ').replace(/ {2,}/g, ' ').trim()
-}
-
-function decodeSpeechEntities(text: string): string {
-  const decodeCodePoint = (code: string, radix: number, original: string) => {
-    const value = Number.parseInt(code, radix)
-    return Number.isFinite(value) && value >= 0 && value <= 0x10ffff
-      ? String.fromCodePoint(value)
-      : original
-  }
-  return text
-    .replace(/&#x([0-9a-f]+);/gi, (original, code: string) =>
-      decodeCodePoint(code, 16, original))
-    .replace(/&#(\d+);/g, (original, code: string) =>
-      decodeCodePoint(code, 10, original))
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&amp;/gi, '&')
+  return cleanReadAloudText(text)
 }
 
 /**
@@ -68,7 +49,7 @@ function decodeSpeechEntities(text: string): string {
  * 容器，只保留最内层块。这里用轻量栈模拟同一件事：
  *  - 文本只归到最近的块级段落下；
  *  - 块里出现后代块时，本块不再单独成段；
- *  - `<br>` / `</td>` / `</th>` 只补空格，不切段；
+ *  - `<br>` 是段落边界；`</td>` / `</th>` 只补空格；
  *  - 连续重复段落按 `pickSpeechBlocks` 的规则去重。
  */
 function splitHtmlIntoSpeechParagraphs(html: string): string[] {
@@ -98,12 +79,24 @@ function splitHtmlIntoSpeechParagraphs(html: string): string[] {
     if (frameIndex < 0) return
     const frame = frames[frameIndex]
     frames.length = frameIndex
-    if (!frame.hasSpeechDescendant) paragraphs.push(frame.parts.join(''))
+    if (!frame.hasSpeechDescendant) {
+      // pre 里的换行不是朗读段落边界，压成空格。
+      const text = frame.tag === 'pre'
+        ? frame.parts.join('').replace(/\n+/g, ' ')
+        : frame.parts.join('')
+      paragraphs.push(text)
+    }
   }
 
   const appendSeparator = () => {
     const frame = frames[frames.length - 1]
     if (frame) frame.parts.push(' ')
+  }
+
+  /** `<br>` 先记换行，收口时再切段。 */
+  const appendLineBreak = () => {
+    const frame = frames[frames.length - 1]
+    if (frame) frame.parts.push('\n')
   }
 
   const handleTag = (tagHtml: string) => {
@@ -114,7 +107,7 @@ function splitHtmlIntoSpeechParagraphs(html: string): string[] {
     const selfClosing = /\/\s*>$/.test(tagHtml)
 
     if (tag === 'br') {
-      appendSeparator()
+      appendLineBreak()
       return
     }
     if (closing) {
@@ -137,10 +130,14 @@ function splitHtmlIntoSpeechParagraphs(html: string): string[] {
   const normalized: string[] = []
   let lastText = ''
   for (const rawParagraph of paragraphs) {
-    const paragraph = normalizeParagraphText(decodeSpeechEntities(rawParagraph))
-    if (!paragraph || paragraph === lastText) continue
-    normalized.push(paragraph)
-    lastText = paragraph
+    // `<br>` 留下的换行在这里切成独立段落，与 DOM 拆 `<p>` 的结果对齐。
+    const lines = decodeReadAloudEntities(rawParagraph).split(/\n+/)
+    for (const rawLine of lines) {
+      const paragraph = normalizeParagraphText(rawLine)
+      if (!paragraph || paragraph === lastText) continue
+      normalized.push(paragraph)
+      lastText = paragraph
+    }
   }
   return normalized
 }
@@ -148,15 +145,14 @@ function splitHtmlIntoSpeechParagraphs(html: string): string[] {
 /**
  * 章节正文 → 段落文本。
  *
- * 纯文本（不含标签）按行切；HTML 则按和 DOM `pickSpeechBlocks` 相同的
- * 块级规则取最内层段落。`<br>`、表格单元格、`<pre>` 内部的换行都只在块内
- * 归一成空格，不额外切段；标题标签不参与朗读。
+ * 纯文本按行切；HTML 按 DOM 块级规则取最内层段落。`<br>` 切段，表格单元格
+ * 之间补空格，`<pre>` 内换行压成空格；标题不参与朗读。
  */
 export function splitChapterContentIntoParagraphs(content: string): string[] {
   if (!/<[a-z][\s\S]*>/i.test(content)) {
-    return content
+    return decodeReadAloudEntities(content)
       .split(/\n/)
-      .map((line) => line.replace(/^\u3000+|^\u00A0+|^[ \t]+/, '').trim())
+      .map((line) => normalizeParagraphText(line.replace(/^[\u3000\u00A0 \t]+/, '')))
       .filter(Boolean)
   }
 

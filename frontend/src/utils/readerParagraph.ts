@@ -137,6 +137,36 @@ const EXISTING_PARAGRAPH = new RegExp(
   'gi',
 )
 
+/** 已有 `<p>` 内的硬换行；只认 `<br>`，源码缩进不算段落。 */
+const BREAK_TAG = /<br\s*\/?>/gi
+
+/**
+ * 把已有 `<p>` 内用 `<br>` 分行的内容拆成多个 `<p>`，保留原开标签。
+ * 与 Legado 的 `<br>` 段落语义对齐；行内标签跨 `<br>` 时整只保留，避免悬空标签。
+ */
+function splitExistingParagraphAtBreaks(block: string): string {
+  if (!BREAK_TAG.test(block)) return block
+  // BREAK_TAG 带 g，test 会推进 lastIndex。
+  BREAK_TAG.lastIndex = 0
+  const open = /^<p\b(?:[^>"']|"[^"]*"|'[^']*')*>/i.exec(block)
+  if (!open) return block
+  const inner = block.slice(open[0].length).replace(/<\/p\s*>$/i, '')
+  const parts = inner.split(BREAK_TAG)
+  if (parts.length < 2) return block
+  // 每段必须自身标签平衡；任一段不合法就整只保留，避免切出悬空标签。
+  if (!parts.every((part) => !part.trim() || isSplittableMarkup(part))) return block
+  return parts
+    .map((part) => part.replace(/^[\u3000\u00A0 \t]+/, '').trim())
+    .filter(Boolean)
+    .map((part) => `${open[0]}${part}</p>`)
+    .join('')
+}
+
+/** 只拆已有 `<p>` 内的 `<br>`，不重排裸文本；本地 EPUB 保留原书排版时使用。 */
+export function splitExistingParagraphsAtBreaks(html: string): string {
+  return html.replace(EXISTING_PARAGRAPH, (block) => splitExistingParagraphAtBreaks(block))
+}
+
 /**
  * 把整章 HTML 按「已有 `<p>`」切段, 只对**不含 `<p>` 的片段**做段落重组。
  *
@@ -171,7 +201,7 @@ export function splitParagraphsAroundExisting(
   let match: RegExpExecArray | null
   while ((match = EXISTING_PARAGRAPH.exec(html)) !== null) {
     flushRun(match.index)
-    output.push(match[0])
+    output.push(splitExistingParagraphAtBreaks(match[0]))
     cursor = match.index + match[0].length
   }
   flushRun(html.length)

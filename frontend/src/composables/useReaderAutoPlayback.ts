@@ -558,7 +558,7 @@ export function useReaderAutoPlayback(
     if (segment.paragraphs.length <= 1) return
     const lengths = segment.paragraphs.map((paragraph) => paragraph.innerText.trim().length)
     const index = getSpeechProgressItemIndex(lengths, progress)
-    const paragraph = segment.paragraphs[index] || null
+    const paragraph = remapParagraph(segment.paragraphs[index] || null)
     if (!paragraph || paragraph.classList.contains('reading')) return
     markReadingParagraph(paragraph)
     showParagraph(paragraph)
@@ -768,17 +768,29 @@ export function useReaderAutoPlayback(
    * store.fetchChapterContent 取回缓存，切章时 loadChapter 命中缓存）。 */
 
   interface SpeechStreamUnit extends SpeechChunk {
-    /** 该块对应本章第几个 DOM 段落，用于高亮/跟随滚动。 */
+    /** 该块对应本章 DOM 段落的快照序号，用于高亮/跟随滚动。 */
     paragraphIndex: number
+    /** 段落开头的短文本，DOM 重建后按文本重新定位。 */
+    paragraphProbe: string
+    /** 块在整章中的起始字符位置（对应 Legado 的 chapterPosition）。 */
+    chapterPosition: number
+    /** 整章可朗读字符数，用于把单块进度换算成整章进度。 */
+    chapterLength: number
   }
 
   interface SpeechStreamSession {
     bookUrl: string
     /** 已经为哪一章规划过块（含跨章预取），预取下一章时以它 +1 为准。 */
     lastChapterPlanned: number
+    /** 当前会话绑定的章索引，DOM 重建时用它重新取段。 */
+    currentChapterIndex: number
+    /** `domParagraphs[0]` 在本章段落列表中的偏移（从章中间开始时非 0）。 */
+    paragraphOffset: number
     unitQueue: SpeechStreamUnit[]
-    /** 当前章的 DOM 段落快照；切章后刷新。 */
+    /** 当前章的 DOM 段落快照；切章或 DOM 重建后刷新。 */
     domParagraphs: HTMLElement[]
+    /** 上一次真正滚动的段落，避免同一段每个块都拉回段首。 */
+    lastShownParagraph: HTMLElement | null
     stopped: boolean
   }
 
@@ -832,6 +844,27 @@ export function useReaderAutoPlayback(
     return Number.isFinite(parsed) ? parsed : store.currentIndex
   }
 
+  /** 当前渲染树里属于指定章的全部可朗读段落（含章名节点）。 */
+  function collectChapterParagraphs(chapterIndex: number): HTMLElement[] {
+    return getFilteredParagraphs().filter((paragraph) => (
+      paragraphChapterIndex(paragraph) === chapterIndex
+      && normalizeSpeechBlockText(paragraph.innerText).length > 0
+    ))
+  }
+
+  /** 阅读器重建 DOM 后，按开头文本找回同章段落节点。 */
+  function remapParagraph(paragraph: HTMLElement | null): HTMLElement | null {
+    if (!paragraph || paragraph.isConnected) return paragraph
+    const probe = normalizeSpeechBlockText(paragraph.innerText).slice(0, 16)
+    if (!probe) return null
+    // 只在当前章找，避免连续阅读时高亮回上一章。
+    const list = collectChapterParagraphs(store.currentIndex)
+    return list.find((item) => {
+      const text = normalizeSpeechBlockText(item.innerText)
+      return text.includes(probe)
+    }) || null
+  }
+
   /**
    * 收集从 startParagraph 开始的本章朗读块。
    *
@@ -841,6 +874,14 @@ export function useReaderAutoPlayback(
    */
   function collectDomSpeechUnits(startParagraph: HTMLElement, chapterIndex: number) {
     const list = getFilteredParagraphs()
+    const chapterParagraphs = collectChapterParagraphs(chapterIndex)
+    const paragraphOffset = Math.max(0, chapterParagraphs.indexOf(startParagraph))
+    // 字数含起点前段落，从章中间续读时进度也正确。
+    const chapterLength = chapterParagraphs
+      .reduce((total, paragraph) => total + normalizeSpeechBlockText(paragraph.innerText).length, 0)
+    let chapterPosition = chapterParagraphs
+      .slice(0, paragraphOffset)
+      .reduce((total, paragraph) => total + normalizeSpeechBlockText(paragraph.innerText).length, 0)
     const startIndex = Math.max(0, list.indexOf(startParagraph))
     const domParagraphs: HTMLElement[] = []
     const units: SpeechStreamUnit[] = []
@@ -855,11 +896,21 @@ export function useReaderAutoPlayback(
       domParagraphs.push(paragraph)
       const built = buildChunkPieces(text, openCloser)
       openCloser = built.openCloser
+      let pieceOffset = 0
       for (const piece of built.pieces) {
-        units.push({ ...piece, chapterIndex, paragraphIndex })
+        units.push({
+          ...piece,
+          chapterIndex,
+          paragraphIndex,
+          paragraphProbe: text.slice(0, 16),
+          chapterPosition: chapterPosition + pieceOffset,
+          chapterLength,
+        })
+        pieceOffset += piece.text.length
       }
+      chapterPosition += text.length
     }
-    return { units, domParagraphs }
+    return { units, domParagraphs, paragraphOffset }
   }
 
   /**
@@ -885,14 +936,26 @@ export function useReaderAutoPlayback(
     // 两边都插入，跨章预取的 paragraphIndex 才和切章后的 DOM 段落对得上。
     const speechParagraphs = withChapterTitleText(store.displayTitleOf(store.chapters[nextChapter]), paragraphs)
     const units: SpeechStreamUnit[] = []
+    const chapterLength = speechParagraphs.reduce((total, paragraph) => total + paragraph.length, 0)
+    let chapterPosition = 0
     // 跨段对话状态只在同一章内传递：换章时对话本来就会被章节切开。
     let openCloser: string | null = null
     speechParagraphs.forEach((paragraphText, paragraphIndex) => {
       const built = buildChunkPieces(paragraphText, openCloser)
       openCloser = built.openCloser
+      let pieceOffset = 0
       for (const piece of built.pieces) {
-        units.push({ ...piece, chapterIndex: nextChapter, paragraphIndex })
+        units.push({
+          ...piece,
+          chapterIndex: nextChapter,
+          paragraphIndex,
+          paragraphProbe: paragraphText.slice(0, 16),
+          chapterPosition: chapterPosition + pieceOffset,
+          chapterLength,
+        })
+        pieceOffset += piece.text.length
       }
+      chapterPosition += paragraphText.length
     })
     session.lastChapterPlanned = nextChapter
     return units
@@ -909,12 +972,29 @@ export function useReaderAutoPlayback(
     return units
   }
 
-  /** 找到块对应的 DOM 段落（切章后按段落序号优先，文本匹配兜底）。 */
+  /** 找到块对应的 DOM 段落；快照失效时按当前章重新取段，再按序号/文本定位。 */
   function resolveUnitParagraph(session: SpeechStreamSession, unit: SpeechStreamUnit): HTMLElement | null {
     const direct = session.domParagraphs[unit.paragraphIndex]
-    if (direct && direct.isConnected) return direct
-    const probe = unit.text.slice(0, 12)
-    return session.domParagraphs.find((paragraph) => paragraph.isConnected && paragraph.innerText.includes(probe)) || null
+    if (direct?.isConnected) return direct
+
+    // DOM 重建后旧快照失效，按当前章重新取段；序号仍从会话起点算。
+    const chapterParagraphs = collectChapterParagraphs(session.currentChapterIndex)
+    if (chapterParagraphs.length) {
+      session.domParagraphs = chapterParagraphs.slice(session.paragraphOffset)
+    }
+
+    const refreshed = session.domParagraphs[unit.paragraphIndex]
+    const probe = unit.paragraphProbe || unit.text.slice(0, 12)
+    if (
+      refreshed?.isConnected
+      && normalizeSpeechBlockText(refreshed.innerText).includes(probe)
+    ) {
+      return refreshed
+    }
+    return session.domParagraphs.find((paragraph) => {
+      return paragraph.isConnected
+        && normalizeSpeechBlockText(paragraph.innerText).includes(probe)
+    }) || null
   }
 
   function stopSpeechStream() {
@@ -1058,7 +1138,7 @@ export function useReaderAutoPlayback(
     const bookUrl = store.book?.bookUrl || ''
     markReadingParagraph(paragraph)
     showParagraph(paragraph)
-    const { units, domParagraphs } = collectDomSpeechUnits(paragraph, chapterIndex)
+    const { units, domParagraphs, paragraphOffset } = collectDomSpeechUnits(paragraph, chapterIndex)
     if (!units.length) {
       // 段落是纯标点等无效内容时继续往后找；整章都没有可读内容则停下。
       const nextParagraph = getNextParagraphFrom(paragraph)
@@ -1073,8 +1153,11 @@ export function useReaderAutoPlayback(
     const session: SpeechStreamSession = {
       bookUrl,
       lastChapterPlanned: chapterIndex,
+      currentChapterIndex: chapterIndex,
+      paragraphOffset,
       unitQueue: units,
       domParagraphs,
+      lastShownParagraph: paragraph,
       stopped: false,
     }
     speechStreamSession = session
@@ -1088,15 +1171,25 @@ export function useReaderAutoPlayback(
         store.isSpeechLoading = false
         store.isSpeaking = true
         store.isPaused = false
+        // 新块起点先更新整章进度，等首帧音频时不会停在 0。
+        store.speechProgress = Math.max(0, Math.min(1, unit.chapterPosition / Math.max(1, unit.chapterLength)))
         const target = resolveUnitParagraph(session, unit)
         if (target) {
-          markReadingParagraph(target)
-          showParagraph(target)
+          // 只有换段才重标/滚动，避免同一段的多个块反复拉回段首。
+          if (!target.classList.contains('reading')) markReadingParagraph(target)
+          if (target !== session.lastShownParagraph) {
+            showParagraph(target)
+            session.lastShownParagraph = target
+          }
         }
       },
-      onChunkProgress: (_chunk, progress) => {
+      onChunkProgress: (chunk, progress) => {
         if (session.stopped) return
-        store.speechProgress = progress
+        // 单块 0..1 换算成整章比例，换块时进度不归零。
+        const unit = chunk as SpeechStreamUnit
+        const total = Math.max(1, unit.chapterLength)
+        const offset = unit.chapterPosition + Math.max(0, Math.min(1, progress)) * unit.text.length
+        store.speechProgress = Math.max(0, Math.min(1, offset / total))
       },
       onChapterChange: async (nextChapterIndex) => {
         if (session.stopped) return
@@ -1120,12 +1213,19 @@ export function useReaderAutoPlayback(
         }
         await nextTick()
         if (session.stopped) return
-        session.domParagraphs = getFilteredParagraphs()
+        session.currentChapterIndex = nextChapterIndex
+        session.paragraphOffset = 0
+        session.lastShownParagraph = null
+        // 进度按当前章计，换章回到 0。
+        store.speechProgress = 0
+        // 连续阅读的全量列表含上一章，按章取段。
+        session.domParagraphs = collectChapterParagraphs(nextChapterIndex)
         clearReadingClass()
         const first = session.domParagraphs[0]
         if (first) {
           markReadingParagraph(first)
           showParagraph(first, false)
+          session.lastShownParagraph = first
         }
       },
       onIdle: () => {
@@ -1325,9 +1425,10 @@ export function useReaderAutoPlayback(
   }
 
   function startSpeech(paragraph?: HTMLElement | null, interruptCurrent = true) {
-    const current = paragraph
-      ? paragraph
-      : startFromCurrentPosition(getCurrentParagraph())
+    // DOM 重建后旧节点已脱离文档，先按文本找回同章新节点。
+    const current = remapParagraph(
+      paragraph || startFromCurrentPosition(getCurrentParagraph()),
+    ) || paragraph || startFromCurrentPosition(getCurrentParagraph())
     logSpeech('startSpeech', {
       interruptCurrent,
       paragraph: paragraphPreview(current),

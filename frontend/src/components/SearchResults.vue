@@ -129,7 +129,6 @@ import { useSourceStore } from '../stores/source'
 import { searchBookMultiSSE } from '../api/search'
 import type { SseLike } from '../api/sse'
 import { saveBook } from '../api/bookshelf'
-import { createCoverCacheSession } from '../utils/coverCacheSession'
 import { getSearchSessionCache, searchSessionKey } from '../utils/searchSessionCache'
 import { shouldResearchForSourceChange } from '../utils/searchSourceChange'
 import { isBookOnShelf } from '../utils/bookEdit'
@@ -189,7 +188,6 @@ const hasMorePages = ref(false)
 const hasMoreSources = ref(false)
 /** 当前页（可能分几次扫完书源）是否已经收到过任意结果。 */
 let pageHadResults = false
-const coverCacheSession = createCoverCacheSession()
 /**
  * 搜索结果的会话缓存。
  *
@@ -400,27 +398,16 @@ function refreshSearch() {
 }
 
 /**
- * 「返回书架」= 主动结束这次搜索。
+ * 「返回书架」= 主动结束这次搜索：会话缓存由 `shelfStore.clearSearch()` 清掉，
+ * 结果下次再搜本来就该拿最新的。
  *
- * 与「进阅读页」不同：那是临时离开，结果要留着（对齐 Legado 搜索页留在返回栈里）；
- * 用户点返回书架就是这次搜索看完了，缓存没有继续留着的意义 —— 下次再搜同一个词
- * 本来就该拿最新结果，而不是先给一份旧列表。
- *
- * 清「搜索会话缓存」统一由 `shelfStore.clearSearch()` 负责（顶栏的「清空搜索」
- * 也走同一条路径）；**封面缓存必须在这里释放** —— `onUnmounted` 为了支持
- * 「进阅读页再返回」故意不释放，如果这里也不放，离开搜索页后这批封面图就再也
- * 没有回收点了（后端 `public/cover` 磁盘缓存会一直留着）。
+ * **封面缓存不在这里删**：同一批结果常被反复打开，删了每次都要重新下载。
+ * 封面统一由后端启动时按容量（250MB）回收。
  */
 function backToShelf() {
   if (isSearching.value) stopSearch()
   resultsFromCache.value = false
-  releaseSearchCovers()
   emit('back')
-}
-
-/** Release the previous search's covers without blocking the new search. */
-function releaseSearchCovers() {
-  coverCacheSession.release(shelfStore.books)
 }
 
 function ensureSearchSelection() {
@@ -468,14 +455,12 @@ function doSearch(key: string, force = false) {
   pageHadResults = false
 
   if (searchScope.value === 'group' && !selectedGroup.value) {
-    releaseSearchCovers()
     shelfStore.searchResults = []
     shelfStore.isSearching = false
     return
   }
 
   if (searchScope.value === 'source' && !selectedSourceUrl.value) {
-    releaseSearchCovers()
     shelfStore.searchResults = []
     shelfStore.isSearching = false
     return
@@ -485,10 +470,7 @@ function doSearch(key: string, force = false) {
   if (!force && sessionKey) {
     const cached = searchSessionCache.get(sessionKey)
     if (cached) {
-      // 直接复用离开前的结果：用户从阅读页退回时看到的还是同一批书，
-      // 不会又等一次全量搜索、也不会因为批次没回来而少一半。
-      // **不能在这里 releaseSearchCovers()** —— 那会把刚复用的封面也清掉，
-      // 结果页会整屏重新下载图片。
+      // 直接复用离开前的结果，用户从阅读页退回时不会又等一次全量搜索。
       shelfStore.searchResults = cached.results.slice()
       resultsFromCache.value = true
       searchPaused.value = Boolean(cached.paused)
@@ -542,10 +524,8 @@ function doSearch(key: string, force = false) {
     }
   }
 
-  // 走到这里才是真正的重新搜索: 上一批结果的封面此时可以释放了。
-  releaseSearchCovers()
+  // 走到这里才是真正的重新搜索。
   resultsFromCache.value = false
-
   shelfStore.searchResults = []
   shelfStore.isSearching = true
   streamSearch(key, sessionKey, -1, 1)
@@ -619,7 +599,6 @@ function streamSearch(key: string, sessionKey: string, startIndex: number, pageN
       if (data.data && Array.isArray(data.data)) {
         if (data.data.length > 0) pageHadResults = true
         const byKey = new Map(shelfStore.searchResults.map((r) => [searchMergeKey(r), r]))
-        coverCacheSession.collect(data.data)
         for (const b of data.data) {
           if (!isSearchResultRelevant(b, key)) continue
           const mergeKey = searchMergeKey(b)
@@ -798,12 +777,7 @@ onUnmounted(() => {
   }
   searchGeneration += 1
   closeEventSource()
-  // 封面缓存要不要释放，看**这次卸载是不是搜索结束**：
-  // - `searchKey` 已清空 = `clearSearch()`（返回书架 / 顶栏清空搜索）导致的卸载，
-  //   这轮搜索结束了，封面没有留着的理由 → 释放，否则这批图再没有回收点。
-  // - `searchKey` 还在 = 进阅读页/详情页的临时离开，组件会重建。此时释放会让
-  //   返回后整屏几十上百张封面重新下载（看起来像"又搜了一遍"，还更卡）→ 保留。
-  if (!shelfStore.searchKey) releaseSearchCovers()
+  // 只关流、落会话缓存；封面缓存不动 —— 临时进阅读页还会回来，删了就得整屏重下。
 })
 
 // Clicking a search result (card body or cover) always opens the detail modal.

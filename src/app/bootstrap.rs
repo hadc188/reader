@@ -15,6 +15,19 @@ use crate::service::{
 };
 use crate::storage::{cache::file_cache::FileCache, db, fs::storage_fs::StorageFs};
 
+/// 封面缓存总容量上限：超过后按「最久没写入」淘汰（书架封面豁免）。
+const COVER_CACHE_LIMIT_BYTES: u64 = 250 * 1024 * 1024;
+
+/// 上限字节数，可用 `READER_COVER_CACHE_LIMIT_MB` 临时覆盖（调试用）。
+fn cover_cache_limit_bytes() -> u64 {
+    std::env::var("READER_COVER_CACHE_LIMIT_MB")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|megabytes| *megabytes > 0)
+        .map(|megabytes| megabytes * 1024 * 1024)
+        .unwrap_or(COVER_CACHE_LIMIT_BYTES)
+}
+
 /// Install the global tracing subscriber.
 ///
 /// Safe to call more than once — a second call is ignored instead of panicking,
@@ -40,18 +53,18 @@ pub async fn build_state(cfg: &AppConfig) -> anyhow::Result<AppState> {
     let cache = FileCache::new(format!("{}/cache", cfg.storage_dir));
 
     let book_service = Arc::new(BookService::new(http.clone(), parser, cache, &cfg.storage_dir));
-    // Search results can be abandoned by a crash or forced quit, bypassing the
-    // frontend's session cleanup. Only unreferenced files older than the
-    // threshold are removed, so an active cover cache is never evicted.
+    // 封面缓存只在启动时按容量回收：此时页面还没渲染，不会删掉正在显示的图；
+    // 书架引用的封面在 `prune_cover_cache` 里豁免。
+    let cover_cache_limit = cover_cache_limit_bytes();
     match book_service
-        .clean_stale_search_covers(std::time::Duration::from_secs(30 * 60))
+        .prune_cover_cache(cover_cache_limit)
         .await
     {
         Ok(removed) if removed > 0 => {
-            tracing::info!(removed, "cleaned stale search cover cache")
+            tracing::info!(removed, "pruned cover cache")
         }
         Ok(_) => {}
-        Err(err) => tracing::warn!("failed to clean stale search cover cache: {err}"),
+        Err(err) => tracing::warn!("failed to prune cover cache: {err}"),
     }
     // 章节正文缓存没有任何自动淘汰：从搜索结果/发现页读过、但没加入书架的书，
     // 其 `cache/default/<md5(bookUrl)>/` 在书删除路径里匹配不到，会永久残留。

@@ -49,7 +49,6 @@ pub fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + '
         commands::book::get_chapter_list,
         commands::book::get_book_content,
         commands::book::delete_book_cache,
-        commands::book::clear_search_cover_cache,
         commands::book::get_cached_chapter_urls,
         commands::book::get_chapter_word_counts,
         commands::book::get_bookshelf,

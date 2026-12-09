@@ -49,12 +49,6 @@ pub struct SearchBookRequest {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct ClearSearchCoverCacheRequest {
-    #[serde(rename = "coverUrls")]
-    cover_urls: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
 pub struct SearchBookMultiRequest {
     key: Option<String>,
     page: Option<i32>,
@@ -848,12 +842,12 @@ pub async fn refresh_book_info_core(
         .clone()
         .filter(|cover| !cover.trim().is_empty());
     apply_refreshed_book_info(&mut book, info);
-    // 刷新时清掉旧地址的封面缓存，否则同一个地址会一直命中旧字节（如过期的
-    // 防盗页），点了刷新也看不出变化。清理失败不影响刷新。
+    // 刷新时清掉旧地址的封面缓存，否则会一直命中旧字节。封面统一在 `public`
+    // 命名空间，不能用书架的 `default`。清理失败不影响刷新。
     if let Some(old_cover) = old_cover {
         let _ = state
             .book_service
-            .delete_cover_cache(&user_ns, &old_cover)
+            .delete_cover_cache("public", &old_cover)
             .await;
         crate::api::protocol::remove_cover_cache_urls(&[old_cover]);
     }
@@ -1449,32 +1443,6 @@ pub async fn delete_book_cache(
     req: DeleteCacheRequest,
 ) -> Result<ApiResponse<serde_json::Value>, AppError> {
     delete_book_cache_core(&state, req).await
-}
-
-/// Search covers use the unauthenticated `public` namespace. `delete_book`
-/// handles shelf books, but search results that were never saved have no book
-/// lifecycle event, so the search UI explicitly releases its cover URLs when a
-/// search session ends.
-#[tauri::command]
-pub async fn clear_search_cover_cache(
-    state: tauri::State<'_, AppState>,
-    req: ClearSearchCoverCacheRequest,
-) -> Result<ApiResponse<serde_json::Value>, AppError> {
-    let unique_urls: Vec<String> = req
-        .cover_urls
-        .into_iter()
-        .map(|url| url.trim().to_string())
-        .filter(|url| !url.is_empty())
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
-        .collect();
-    let deleted = unique_urls.len();
-    state
-        .book_service
-        .delete_cover_caches("public", &unique_urls)
-        .await?;
-    crate::api::protocol::remove_cover_cache_urls(&unique_urls);
-    Ok(ApiResponse::ok(serde_json::json!({ "deleted": deleted })))
 }
 
 /// `get_cached_chapter_urls` 的共享实现 (Tauri command 与 Web HTTP handler 共用)。

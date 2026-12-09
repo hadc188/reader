@@ -132,5 +132,6 @@ reader-rust 是「阅读3.0」的 Rust 实现，主形态是 **Tauri v2 桌面�
   - `BookDetailModal` 打开时补拉详情，**找到封面且书架没有封面**就 `saveBook` 落库（对齐手机端 `upCoverByRule`），否则书架卡片永远停在兜底图；
   - 详情页的「刷新信息」按钮走 `refresh_book_info`（`refresh_book_info_core`），与 `get_book_info` 的差别是**结果写回书架、且封面覆盖旧值** —— 这正是手机端详情页下拉刷新的语义。合并规则在 `apply_refreshed_book_info`：封面永远以详情为准，但 `original_intro` 有值（用户改过简介）时不覆盖简介，书名/作者只补空，`custom_cover_url` 只更新它背后的 `cover_url`（保住「恢复原始封面」），`toc_url` 只补空（换目录走换源，刷新封面不该作废目录缓存）。
   - `webdavBackup.ts` 的 `toBook` 会丢掉 Legado 备份里的**手机本地封面路径**（`/storage/...`、`content://`、`use_default_cover`）：这类值在桌面端必然 404，而且自定义封面优先级最高，留着会让「刷新信息」也盖不过它。只保留 http(s) 地址。
+- **搜索/发现页封面只在启动时按容量回收（250MB，`COVER_CACHE_LIMIT_BYTES`）**：别恢复「离开页面就实时删」的会话释放，否则同一批结果反复打开会反复下载。`prune_cover_cache` 在 `bootstrap` 跑一次，超限按「最久没写入」淘汰，书架封面按 URL 钉住；调试可用 `READER_COVER_CACHE_LIMIT_MB` 调小上限，日志见 `cover cache checked`。
 - **卷标题章（一级目录）不解析正文规则**：书源的卷名没有真实链接时，目录解析会用 `finalize_chapter_url` 拼「标题 + 序号」（如 `第一卷：默认0`）。这与 legado `WebBook.getContentAwait` 的 `isVolume && url.startsWith(title)` 分支一一对应：直接交回空串，**不抓网页、不跑正文脚本**。前端 `stores/reader.ts::fetchChapterContent` 必须在缓存命中判断**之前**短路（卷章缓存下来的就是空串，`get(...) || null` 会把它当加载失败）；后端 `get_book_content_core` 再用 `isVolume` + 标题前缀兜底（Web 端/直接调接口的调用方）。缺了这层的症状是点「第一卷：默认」弹 `bad request: 参数错误 at <anonymous> (eval_script:2:155)`——番茄源正文脚本拿合成地址截不到 `#<itemId>`，直接 `throw new Error('参数错误')`。
 

@@ -3439,9 +3439,12 @@ fn eval_json_item_js(script: &str, item: &Value, base_url: &str) -> anyhow::Resu
 /// 只在用到时注入元素对象, 其余脚本保持"`result` 是 HTML/文本"的既有语义,
 /// 避免影响大量依赖字符串 result 的书源。
 fn script_uses_element_api(script: &str) -> bool {
-    ["select(", ".html(", ".ownText(", ".attr(", ".attr (", ".hasAttr(", ".children(", ".parent("]
-        .iter()
-        .any(|needle| script.contains(needle))
+    [
+        "select(", ".html(", ".text(", ".text (", ".ownText(", ".outerHtml(", ".attr(",
+        ".attr (", ".hasAttr(", ".children(", ".parent(",
+    ]
+    .iter()
+    .any(|needle| script.contains(needle))
 }
 
 /// 把 `scraper` 元素转成元素快照绑定(供 `__wrapElement` 还原)。

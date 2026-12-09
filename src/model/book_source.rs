@@ -91,6 +91,8 @@ pub const DEFAULT_CHECK_KEYWORD: &str = "我的";
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ExploreKind {
+    /// 分类名。部分书源 JSON 写作 `name`，这里兼容两种键。
+    #[serde(alias = "name")]
     pub title: String,
     pub url: Option<String>,
     /// `url` | `text` | `button` | `toggle` | `select`，见 `ExploreKindType`。

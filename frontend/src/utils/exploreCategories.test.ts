@@ -51,6 +51,20 @@ describe('exploreCategories', () => {
     ])
   })
 
+  it('reads name as title in explore json arrays', () => {
+    const categories = parseExploreCategories(
+      JSON.stringify([
+        { name: '分类一', url: '/a' },
+        { name: '分类二', url: '/b' },
+      ])
+    )
+
+    expect(categories).toEqual([
+      { title: '分类一', url: '/a' },
+      { title: '分类二', url: '/b' },
+    ])
+  })
+
   it('creates stable unique keys for repeated empty-url section headers', () => {
     const categories = parseExploreCategories(JSON.stringify([
       { title: '排行🏷榜单', url: '' },

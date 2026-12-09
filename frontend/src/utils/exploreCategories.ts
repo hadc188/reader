@@ -37,7 +37,7 @@ export function parseExploreCategories(rule?: string | null): ExploreCategory[] 
       if (Array.isArray(parsed)) {
         return parsed
           .map((item) => ({
-            title: String(item?.title || '').trim(),
+            title: String(item?.title ?? item?.name ?? '').trim(),
             url: String(item?.url || '').trim(),
           }))
           .filter((item) => item.title)

@@ -5992,8 +5992,8 @@ fn is_unknown_image_type(content_type: &str) -> bool {
     )
 }
 
-/// 按文件头认图片格式。只覆盖封面实际会用到的几种。
-fn sniff_image_content_type(bytes: &[u8]) -> Option<String> {
+/// 按文件头认图片格式。只覆盖实际会用到的常见栅格图片格式。
+pub(crate) fn sniff_image_content_type(bytes: &[u8]) -> Option<String> {
     let mime = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         "image/jpeg"
     } else if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {

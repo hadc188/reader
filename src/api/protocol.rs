@@ -896,12 +896,6 @@ pub async fn chapter_image_route(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("application/octet-stream")
         .to_string();
-    if !content_type.to_ascii_lowercase().starts_with("image/") {
-        return http::Response::builder()
-            .status(415)
-            .body(Vec::new())
-            .unwrap_or_default();
-    }
     let bytes = match response.bytes().await {
         Ok(bytes) => bytes.to_vec(),
         Err(_) => {
@@ -911,7 +905,27 @@ pub async fn chapter_image_route(
                 .unwrap_or_default()
         }
     };
+    let content_type = chapter_image_content_type(&content_type, &bytes);
     bytes_response(bytes, &content_type, Some("86400"))
+}
+
+fn chapter_image_content_type(content_type: &str, bytes: &[u8]) -> String {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if mime.starts_with("image/") {
+        return content_type.to_string();
+    }
+    crate::service::book_service::sniff_image_content_type(bytes).unwrap_or_else(|| {
+        if content_type.trim().is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            content_type.to_string()
+        }
+    })
 }
 
 fn chapter_image_headers(
@@ -3282,6 +3296,31 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn chapter_image_content_type_falls_back_to_magic_bytes() {
+        let jpeg = [0xff_u8, 0xd8, 0xff, 0xe0];
+        assert_eq!(
+            chapter_image_content_type("application/octet-stream", &jpeg),
+            "image/jpeg"
+        );
+        assert_eq!(
+            chapter_image_content_type("", b"\x89PNG\r\n\x1a\n"),
+            "image/png"
+        );
+        assert_eq!(
+            chapter_image_content_type("image/svg+xml; charset=utf-8", b"<svg />"),
+            "image/svg+xml; charset=utf-8"
+        );
+        assert_eq!(
+            chapter_image_content_type("application/octet-stream", b"<html></html>"),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            chapter_image_content_type("text/plain", b"<html></html>"),
+            "text/plain"
+        );
     }
 
     /// 只有 `x-expires` 真的过期才触发换地址。

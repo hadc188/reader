@@ -1,7 +1,10 @@
 <template>
   <div
     class="reader-view"
-    :class="{ 'disable-system-callout': disableSystemCallout }"
+    :class="{
+      'disable-system-callout': disableSystemCallout,
+      'reading-epub': isLocalEpubBook(store.book),
+    }"
     :style="{
       color: effectiveFontColor,
       colorScheme: readerColorScheme,
@@ -5463,6 +5466,11 @@ watch(
   height: auto !important;
   aspect-ratio: auto !important;
   background: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+/* 本地 EPUB 原书写死的文字颜色会覆盖主题色，正文统一继承主题色并保留透明度。 */
+.reading-epub :deep(.chapter-text *) {
+  color: inherit !important;
 }
 
 /* 本地 EPUB: 正文排版以原书 CSS 为准(原书规则随章节内联, 在 DOM 中位于本组件

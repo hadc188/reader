@@ -1646,6 +1646,10 @@ pub fn html_to_xml(html: &str) -> String {
         out.push_str(name);
         let mut seen = HashSet::new();
         for (key, value) in el.value().attrs() {
+            // 丢弃 xmlns，避免默认命名空间使无前缀 XPath 失效。
+            if key.eq_ignore_ascii_case("xmlns") {
+                continue;
+            }
             if !valid_name(key) || !seen.insert(key) {
                 continue;
             }
@@ -1973,6 +1977,22 @@ mod tests {
         let result = select_xpath(html, "//div::outerHtml");
         assert_eq!(result.len(), 1);
         assert_eq!(result[0], "<div><p>hello</p></div>");
+    }
+
+    #[test]
+    fn select_xpath_ignores_default_namespace() {
+        // 默认命名空间不应影响无前缀 XPath。
+        let html = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+            <div class="listmain"><dl>
+                <dt>最新章节</dt><dd><a href="/c/2.html">最新</a></dd>
+                <dt>正文</dt><dd><a href="/c/3.html">第1章</a></dd>
+            </dl></div>
+        </body></html>"#;
+        let result = select_xpath(
+            html,
+            r#"//div[@class="listmain"]//dt[2]/following-sibling::dd/a"#,
+        );
+        assert_eq!(result, vec!["第1章"]);
     }
 
     /// legado `@html`: 取 outerHtml 但先移除 script/style(AnalyzeByJSoup.kt:260-267)。

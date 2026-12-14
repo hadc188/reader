@@ -220,10 +220,6 @@ const groups: GroupDef[] = [
     fields: [
       { id: 'enabled', title: '启用', path: 'enabled', type: 'boolean' },
       { id: 'enabledExplore', title: '启用发现', path: 'enabledExplore', type: 'boolean' },
-      { id: 'enabledCookieJar', title: '启用 Cookie', path: 'enabledCookieJar', type: 'boolean' },
-      { id: 'loadWithBaseUrl', title: '基于书源 URL 加载', path: 'loadWithBaseUrl', type: 'boolean' },
-      { id: 'singleUrl', title: '单 URL', path: 'singleUrl', type: 'boolean' },
-      { id: 'weight', title: '权重', path: 'weight', type: 'number' },
       { id: 'customOrder', title: '自定义排序', path: 'customOrder', type: 'number' },
     ],
   },

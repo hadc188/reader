@@ -66,7 +66,14 @@ describe('sourceSelection', () => {
 
   it('summarizes source counts and selected source metadata', () => {
     const list: BookSource[] = [
-      { bookSourceName: 'Enabled', bookSourceUrl: 'enabled', enabled: true, ruleSearch: {}, ruleToc: {} },
+      {
+        bookSourceName: 'Enabled',
+        bookSourceUrl: 'enabled',
+        enabled: true,
+        enabledCookieJar: false,
+        ruleSearch: {},
+        ruleToc: {},
+      },
       { bookSourceName: 'Disabled', bookSourceUrl: 'disabled', enabled: false },
     ]
 
@@ -78,6 +85,7 @@ describe('sourceSelection', () => {
     expect(getBookSourceOverview(list[0])).toMatchObject({
       group: '未分组',
       statusText: '启用',
+      cookieText: '按书源隔离',
       hasSearch: true,
       hasToc: true,
     })

@@ -143,7 +143,7 @@ export function getBookSourceOverview(source: BookSource | null) {
     group: source.bookSourceGroup?.trim() || '未分组',
     statusText: source.enabled === false ? '停用' : '启用',
     exploreText: source.enabledExplore === false ? '发现停用' : '发现可用',
-    cookieText: source.enabledCookieJar ? 'Cookie 独立' : '默认 Cookie',
+    cookieText: '按书源隔离',
     hasSearch: Boolean(source.searchUrl || source.ruleSearch),
     hasExplore: Boolean(source.exploreUrl || source.ruleExplore),
     hasBookInfo: Boolean(source.ruleBookInfo),

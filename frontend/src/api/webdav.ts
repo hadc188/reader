@@ -1,3 +1,4 @@
+import { isTauriRuntime } from './transport'
 import { get, post, invokeEnvelope, invokeRaw, invokeUpload, toError } from './invoke'
 import { FILE_NAME_HEADER, encodeFileName } from './uploadHeader'
 
@@ -47,6 +48,7 @@ export interface LegadoProgressResponse {
 export interface LegadoWebdavBackupEntry {
   name: string
   size: number
+  sizeKnown?: boolean
   lastModified: number
 }
 
@@ -84,6 +86,28 @@ export function uploadLegadoBookProgress(
       progress,
     },
   })
+}
+
+export interface WebdavUsageRow {
+  category: 'progress' | 'backup' | 'directory' | 'other'
+  requests: number
+  failures: number
+  retries: number
+  submittedBytes: number
+  receivedBytes: number
+  uncertain: number
+}
+
+export interface WebdavUsage {
+  month: string
+  categories: WebdavUsageRow[]
+}
+
+export type WebdavUsageConfig = Pick<LegadoWebdavConfig, 'url' | 'account' | 'directory'>
+
+export async function getWebdavUsage({ url, account, directory }: WebdavUsageConfig) {
+  if (!isTauriRuntime()) throw new Error('仅桌面端支持本机用量查询')
+  return invokeEnvelope<WebdavUsage>('get_legado_webdav_usage', { config: { url, account, directory } })
 }
 
 export function listLegadoWebdavBackups(config: LegadoWebdavConfig) {

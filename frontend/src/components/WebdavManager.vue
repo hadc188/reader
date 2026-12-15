@@ -96,14 +96,22 @@
                   @click="appStore.setLegadoSyncPrompt(!appStore.legadoSyncPrompt)"
                 ><span></span></button>
               </div>
+              <WebdavUsagePanel
+                v-if="isTauriRuntime() && activeBackupTab === 'webdav'"
+                :config="usageConfig"
+                :entries="remoteBackups"
+                :loading="remoteLoading"
+                :listed-at="listedAt"
+                :list-failed="listFailed"
+              />
               <div v-if="remoteError" class="notice error remote-error">{{ remoteError }}</div>
               <div v-if="remoteLoading" class="empty-state compact-empty">正在读取网盘备份...</div>
-              <div v-else-if="remoteConfigured && remoteBackups.length === 0" class="empty-state compact-empty">网盘中暂无备份文件</div>
+              <div v-else-if="listedAt && remoteBackups.length === 0" class="empty-state compact-empty">网盘中暂无备份文件</div>
               <div v-else-if="remoteBackups.length" class="remote-backup-list">
                 <div v-for="entry in remoteBackups" :key="entry.name" class="remote-backup-row">
                   <div class="remote-backup-info">
                     <strong>{{ entry.name }}</strong>
-                    <small>{{ formatSize(entry.size) }} · {{ formatDate(entry.lastModified) }}</small>
+                    <small>{{ knownSize(entry) ? formatSize(entry.size) : '大小未知' }} · {{ formatDate(entry.lastModified) }}</small>
                   </div>
                   <div class="file-actions">
                     <button class="mini-btn" :disabled="remoteWorking" @click="restoreRemoteBackup(entry)">恢复</button>
@@ -226,6 +234,9 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { isTauriRuntime } from '../api/transport'
+import WebdavUsagePanel from './WebdavUsagePanel.vue'
+import { formatSize, knownSize } from '../utils/webdavUsage'
 import { useAppStore } from '../stores/app'
 import { toError } from '../api/invoke'
 import {
@@ -283,6 +294,9 @@ const backupPath = ref('')
 const remoteDraft = ref<LegadoWebdavConfig>({ ...appStore.legadoWebdavConfig })
 const remoteBackups = ref<LegadoWebdavBackupEntry[]>([])
 const remoteLoading = ref(false)
+const listedAt = ref<Date | null>(null)
+const listFailed = ref(false)
+let listRevision = 0
 const remoteWorking = ref(false)
 const remoteAction = ref<'test' | 'upload' | 'restore' | 'download' | 'delete' | ''>('')
 const remoteError = ref('')
@@ -290,12 +304,27 @@ const remoteConfigured = computed(() => Boolean(
   remoteDraft.value.url.trim() && remoteDraft.value.account.trim() && remoteDraft.value.password,
 ))
 
+const usageConfig = computed(() => {
+  const { url, account, directory } = remoteDraft.value
+  return url.trim() && account.trim() ? { url, account, directory } : null
+})
+
 // Single-user desktop: WebDAV backup is always available.
 const webdavAvailable = computed(() => true)
 
 const unavailableTitle = computed(() => '')
 
 const unavailableMessage = computed(() => '')
+
+// 每次编辑都使旧请求失效，包括切换后又切回原账号的情况。
+watch([remoteDraft, () => props.modelValue], () => {
+  listRevision++
+  remoteBackups.value = []
+  listedAt.value = null
+  listFailed.value = false
+  remoteLoading.value = false
+  remoteError.value = ''
+}, { deep: true, flush: 'sync' })
 
 watch(
   () => props.modelValue,
@@ -357,15 +386,23 @@ async function testRemote() {
 
 async function loadRemoteBackups() {
   if (!remoteConfigured.value) return
+  const revision = ++listRevision
   remoteLoading.value = true
   remoteError.value = ''
+  listFailed.value = false
   try {
-    remoteBackups.value = await listLegadoWebdavBackups(remoteDraft.value)
-  } catch (error) {
+    const entries = await listLegadoWebdavBackups({ ...remoteDraft.value })
+    if (revision !== listRevision) return
+    remoteBackups.value = entries
+    listedAt.value = new Date()
+  } catch {
+    if (revision !== listRevision) return
     remoteBackups.value = []
-    remoteError.value = errorMessageOf(error, '读取网盘备份失败')
+    listedAt.value = null
+    listFailed.value = true
+    remoteError.value = '读取网盘备份失败，请检查配置和网络后重试'
   } finally {
-    remoteLoading.value = false
+    if (revision === listRevision) remoteLoading.value = false
   }
 }
 
@@ -517,18 +554,6 @@ function restoreErrorMessage(error: unknown, phase: RestorePhase | null) {
     return `${message}（旧数据已清除但新数据尚未写入，请重新恢复）`
   }
   return message
-}
-
-function formatSize(size: number) {
-  if (!size) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB']
-  let value = size
-  let unitIndex = 0
-  while (value >= 1024 && unitIndex < units.length - 1) {
-    value /= 1024
-    unitIndex += 1
-  }
-  return `${value >= 10 || unitIndex === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[unitIndex]}`
 }
 
 function formatDate(timestamp: number) {

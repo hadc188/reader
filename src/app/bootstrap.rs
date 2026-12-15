@@ -134,6 +134,7 @@ pub async fn build_state(cfg: &AppConfig) -> anyhow::Result<AppState> {
     ));
 
     let state = AppState {
+        webdav_usage: crate::service::webdav_usage_service::WebdavUsage::new(pool.clone()),
         config: cfg.clone(),
         book_service,
         book_source_service,

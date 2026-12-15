@@ -9,7 +9,8 @@ use crate::service::{
     book_group_service::BookGroupService, book_service::BookService,
     book_source_service::BookSourceService, http_tts_service::HttpTtsService,
     json_document_service::JsonDocumentService, local_epub_book::LocalEpubBookService,
-    local_pdf_book::LocalPdfBookService, local_txt_book::LocalTxtBookService,
+    local_book_limits::LocalBookLimitsService, local_pdf_book::LocalPdfBookService,
+    local_txt_book::LocalTxtBookService,
     reading_stats_service::ReadingStatsService, update_service::UpdateService,
     user_service::UserService,
 };
@@ -25,6 +26,7 @@ pub struct AppState {
     pub local_txt_book_service: Arc<LocalTxtBookService>,
     pub local_epub_book_service: Arc<LocalEpubBookService>,
     pub local_pdf_book_service: Arc<LocalPdfBookService>,
+    pub local_book_limits: Arc<LocalBookLimitsService>,
     pub json_document_service: Arc<JsonDocumentService>,
     pub reading_stats_service: Arc<ReadingStatsService>,
     pub update_service: Arc<UpdateService>,
@@ -204,6 +206,8 @@ pub fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + '
         // `generate_handler!` 的闭包里追加命令。
         crate::server::control::get_web_status,
         crate::server::control::apply_web_settings,
+        commands::local_book_limit::get_local_book_limit_settings,
+        commands::local_book_limit::apply_local_book_limit_settings,
         // MCP 书源调试服务。同上, 在库侧注册。
         crate::mcp::control::get_mcp_status,
         crate::mcp::control::apply_mcp_settings,

@@ -19,9 +19,7 @@ use crate::api::AppState;
 use crate::error::error::{ApiResponse, AppError};
 use crate::server::assets::StaticSource;
 use crate::server::WebOptions;
-use crate::service::local_epub_book::MAX_EPUB_UPLOAD_BYTES;
-use crate::service::local_pdf_book::MAX_PDF_UPLOAD_BYTES;
-use crate::service::local_txt_book::MAX_TXT_UPLOAD_BYTES;
+use crate::service::local_book_limits::{LocalBookFormat, MAX_LOCAL_BOOK_UPLOAD_BYTES};
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Multipart, State},
@@ -36,7 +34,7 @@ use serde_json::Value;
 ///
 /// `DefaultBodyLimit` 卡的是**整个请求体**, 而 `MAX_*_UPLOAD_BYTES` 卡的是
 /// 文件本身; 两者之间差着 boundary 与字段头那几十字节。不留余量的话, 恰好
-/// 等于上限的文件会在 extractor 层被 413 拦下, 而业务代码里的"不能超过 50MB"
+/// 等于上限的文件会在 extractor 层被 413 拦下, 而业务代码里的"不能超过 xxMB"
 /// 提示永远看不到。1KB 足够覆盖这些固定开销。
 const MULTIPART_OVERHEAD: usize = 1024;
 
@@ -59,29 +57,30 @@ fn multipart_body_limit(max_file_bytes: usize) -> DefaultBodyLimit {
     DefaultBodyLimit::max(max_file_bytes.saturating_add(MULTIPART_OVERHEAD))
 }
 
-/// 构造三个上传路由, 各自套上**匹配该格式**的 body 上限。
+/// 构造三个上传路由。
 ///
 /// axum 0.7 的 `Multipart` 默认把请求体限制在 2MB(`multipart.rs:58` 原文:
 /// "by default, `Multipart` limits the request body size to 2MB")。而这个项目
-/// 明明声明支持 50/80/100MB 的本地书 —— 默认值一开着, 超过 2MB 的书会在
-/// extractor 层直接 413, handler 里的 `MAX_*_UPLOAD_BYTES` 判断形同虚设,
+/// 支持上传本地书 —— 默认值一开着, 超过 2MB 的书会在 extractor 层直接 413,
 /// 前端只看得到 "请求失败(413)" 这种没头没尾的提示。
 ///
-/// 上限按**路由**分开设, 而不是给整个 Router 一个 100MB 的层: 普通 JSON 接口
-/// 不该因为"上传要大"而一起放宽, 否则一个畸形请求就能让进程吃掉上百 MB。
+/// 真正的单文件上传上限由 `read_upload` 按当前配置在读取过程中卡住
+/// (`local-book-limits.json`, 1–1024MB)。这里只设路由层的硬上限, 不随配置
+/// 变化, 也不用重启 Web 服务; 同时避免给整个 Router 套一个无限大的 body 层
+/// —— 普通 JSON 接口不该因为"上传要大"而一起放宽。
 fn upload_router(state: AppState) -> Router<AppState> {
     Router::new()
         .route(
             "/reader3/uploadTxtBook",
-            post(upload_txt_book).layer(multipart_body_limit(MAX_TXT_UPLOAD_BYTES)),
+            post(upload_txt_book).layer(multipart_body_limit(MAX_LOCAL_BOOK_UPLOAD_BYTES)),
         )
         .route(
             "/reader3/uploadEpubBook",
-            post(upload_epub_book).layer(multipart_body_limit(MAX_EPUB_UPLOAD_BYTES)),
+            post(upload_epub_book).layer(multipart_body_limit(MAX_LOCAL_BOOK_UPLOAD_BYTES)),
         )
         .route(
             "/reader3/uploadPdfBook",
-            post(upload_pdf_book).layer(multipart_body_limit(MAX_PDF_UPLOAD_BYTES)),
+            post(upload_pdf_book).layer(multipart_body_limit(MAX_LOCAL_BOOK_UPLOAD_BYTES)),
         )
         .with_state(state)
 }
@@ -451,6 +450,8 @@ async fn delete_book_sources(
 /// `upload()` 直接 `FormData` 即可。
 async fn read_upload(
     multipart: &mut axum::extract::Multipart,
+    max_bytes: usize,
+    too_large_message: &str,
 ) -> Result<(String, Vec<u8>), Response> {
     while let Some(field) = multipart.next_field().await.map_err(|err| {
         (
@@ -462,18 +463,27 @@ async fn read_upload(
         if field.name() != Some("file") {
             continue;
         }
+        let mut field = field;
         let file_name = field
             .file_name()
             .map(|name| name.to_string())
             .unwrap_or_else(|| "未命名".to_string());
-        let bytes = field.bytes().await.map_err(|err| {
+        // 边读边按当前配置的上限卡住：不先整份 field.bytes() 读进内存再判断，
+        // 这样即使路由层硬上限是 1GB，也不会因为一个 900MB 的请求先吃满内存。
+        let mut bytes = Vec::new();
+        while let Some(chunk) = field.chunk().await.map_err(|err| {
             (
                 StatusCode::BAD_REQUEST,
                 Json(ApiResponse::<Value>::err(format!("读取上传内容失败: {err}"))),
             )
                 .into_response()
-        })?;
-        return Ok((file_name, bytes.to_vec()));
+        })? {
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(bad_request(too_large_message));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        return Ok((file_name, bytes));
     }
     Err((
         StatusCode::BAD_REQUEST,
@@ -498,46 +508,46 @@ async fn save_imported_book(
 }
 
 async fn upload_txt_book(State(state): State<AppState>, mut multipart: Multipart) -> Response {
-    let (file_name, bytes) = match read_upload(&mut multipart).await {
+    let limits = state.local_book_limits.current();
+    let limit = limits.limit_bytes(LocalBookFormat::Txt);
+    let too_large = limits.too_large_message(LocalBookFormat::Txt);
+    let (file_name, bytes) = match read_upload(&mut multipart, limit, &too_large).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if bytes.len() > MAX_TXT_UPLOAD_BYTES {
-        return bad_request("TXT 文件不能超过 50MB");
-    }
     let imported = state
         .local_txt_book_service
-        .import_txt_book("default", &file_name, &bytes)
+        .import_txt_book_with_identity("default", &file_name, None, &bytes, limit)
         .await;
     envelope(save_imported_book(&state, imported).await)
 }
 
 async fn upload_epub_book(State(state): State<AppState>, mut multipart: Multipart) -> Response {
-    let (file_name, bytes) = match read_upload(&mut multipart).await {
+    let limits = state.local_book_limits.current();
+    let limit = limits.limit_bytes(LocalBookFormat::Epub);
+    let too_large = limits.too_large_message(LocalBookFormat::Epub);
+    let (file_name, bytes) = match read_upload(&mut multipart, limit, &too_large).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if bytes.len() > MAX_EPUB_UPLOAD_BYTES {
-        return bad_request("EPUB 文件不能超过 80MB");
-    }
     let imported = state
         .local_epub_book_service
-        .import_epub_book("default", &file_name, &bytes)
+        .import_epub_book_with_identity("default", &file_name, None, &bytes, limit)
         .await;
     envelope(save_imported_book(&state, imported).await)
 }
 
 async fn upload_pdf_book(State(state): State<AppState>, mut multipart: Multipart) -> Response {
-    let (file_name, bytes) = match read_upload(&mut multipart).await {
+    let limits = state.local_book_limits.current();
+    let limit = limits.limit_bytes(LocalBookFormat::Pdf);
+    let too_large = limits.too_large_message(LocalBookFormat::Pdf);
+    let (file_name, bytes) = match read_upload(&mut multipart, limit, &too_large).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if bytes.len() > MAX_PDF_UPLOAD_BYTES {
-        return bad_request("PDF 文件不能超过 100MB");
-    }
     let imported = state
         .local_pdf_book_service
-        .import_pdf_book("default", &file_name, &bytes)
+        .import_pdf_book_with_identity("default", &file_name, None, &bytes, limit)
         .await;
     envelope(save_imported_book(&state, imported).await)
 }
@@ -684,7 +694,7 @@ mod tests {
         (StatusCode::OK, total.to_string()).into_response()
     }
 
-    async fn post_body(app: Router, byte_len: usize) -> StatusCode {
+    async fn post_body_response(app: Router, byte_len: usize) -> Response {
         let (content_type, body) = multipart_body(byte_len);
         let request = Request::builder()
             .method("POST")
@@ -692,7 +702,11 @@ mod tests {
             .header("content-type", content_type)
             .body(Body::from(body))
             .unwrap();
-        app.oneshot(request).await.unwrap().status()
+        app.oneshot(request).await.unwrap()
+    }
+
+    async fn post_body(app: Router, byte_len: usize) -> StatusCode {
+        post_body_response(app, byte_len).await.status()
     }
 
     /// 回归: 上传路由必须显式放宽 axum 的 2MB 默认上限。
@@ -716,7 +730,7 @@ mod tests {
         // 被测: 套上与真实路由相同的上限后应当放行。
         let lifted_app: Router = Router::new().route(
             "/upload",
-            post(echo_size).layer(multipart_body_limit(MAX_TXT_UPLOAD_BYTES)),
+            post(echo_size).layer(multipart_body_limit(MAX_LOCAL_BOOK_UPLOAD_BYTES)),
         );
         assert_eq!(
             post_body(lifted_app, THREE_MB).await,
@@ -725,7 +739,7 @@ mod tests {
         );
     }
 
-    /// 上限仍然存在, 只是从 2MB 挪到了各格式自己的值: 超限的请求应该在
+    /// 路由层的硬上限仍然存在, 只是从 2MB 挪到了 1GB: 超过硬上限的请求应该在
     /// extractor 层被 413 拒掉, 不该先整个读进内存再判断。
     #[tokio::test]
     async fn upload_routes_still_reject_oversized_bodies() {
@@ -737,6 +751,34 @@ mod tests {
             post_body(app, 4 * 1024).await,
             StatusCode::PAYLOAD_TOO_LARGE
         );
+    }
+
+    /// 动态上限: handler 用当前配置在读取字段时卡住，而不是等 `field.bytes()`
+    /// 把整份文件读进内存。这里把上限压到 1KB，4KB 的文件应当在 `read_upload`
+    /// 里被拒成 400 + 业务提示（不是 extractor 的 413）。
+    #[tokio::test]
+    async fn read_upload_stops_at_the_configured_limit() {
+        const LIMIT: usize = 1024;
+        const TOO_LARGE: &str = "测试文件过大的提示";
+
+        async fn limited_upload(mut multipart: Multipart) -> Response {
+            match read_upload(&mut multipart, LIMIT, TOO_LARGE).await {
+                Ok((_, bytes)) => (StatusCode::OK, bytes.len().to_string()).into_response(),
+                Err(response) => response,
+            }
+        }
+
+        let app = Router::new().route(
+            "/upload",
+            post(limited_upload).layer(multipart_body_limit(MAX_LOCAL_BOOK_UPLOAD_BYTES)),
+        );
+        let response = post_body_response(app, 4 * 1024).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains(TOO_LARGE), "unexpected body: {body}");
     }
 
     #[test]

@@ -3,16 +3,16 @@ use crate::api::AppState;
 use crate::error::error::{ApiResponse, AppError};
 use crate::model::{book::Book, book_chapter::BookChapter, book_source::BookSource, cache_manifest::{CacheFailedEntry, CacheManifest}, search::SearchBook};
 use crate::service::book_service::BookService;
+use crate::service::local_book_limits::LocalBookFormat;
 use crate::service::local_epub_book::{
     is_local_epub_origin, is_local_epub_url, LocalEpubBookService, LOCAL_EPUB_ORIGIN,
-    MAX_EPUB_UPLOAD_BYTES,
 };
 use crate::service::local_pdf_book::{
-    is_local_pdf_origin, is_local_pdf_url, LocalPdfBookService, MAX_PDF_UPLOAD_BYTES,
+    is_local_pdf_origin, is_local_pdf_url, LocalPdfBookService,
 };
 use crate::service::local_txt_book::{
     is_local_txt_origin, is_local_txt_url, LocalTxtBookService, RebuiltTxtToc, TxtTocRule,
-    LOCAL_TXT_ORIGIN, MAX_TXT_UPLOAD_BYTES,
+    LOCAL_TXT_ORIGIN,
 };
 use crate::service::local_txt_default_rules::default_txt_toc_rules;
 use crate::util::text::{normalize_source_url, repair_encoded_url};
@@ -1515,17 +1515,21 @@ pub async fn upload_txt_book(
     request: tauri::ipc::Request<'_>,
 ) -> Result<ApiResponse<Value>, AppError> {
     let user_ns = "default";
+    let limits = state.local_book_limits.current();
     // 顺序与改动前一致：先校验大小，再解文件名。
     // `decode_header_file_name` 会因缺 header/空名报错，若放在大小校验之前，
     // "超大文件 + 坏文件名"的报错文案就会与原实现不同。
     let file = decode_upload_body(request.body())?;
-    if file.len() > MAX_TXT_UPLOAD_BYTES {
-        return Err(AppError::BadRequest("TXT 文件不能超过 50MB".to_string()));
+    let limit = limits.limit_bytes(LocalBookFormat::Txt);
+    if file.len() > limit {
+        return Err(AppError::BadRequest(
+            limits.too_large_message(LocalBookFormat::Txt),
+        ));
     }
     let file_name = decode_header_file_name(&request)?;
     let book = state
         .local_txt_book_service
-        .import_txt_book(&user_ns, &file_name, &file)
+        .import_txt_book_with_identity(&user_ns, &file_name, None, &file, limit)
         .await?;
     let saved = state.book_service.save_book(&user_ns, book).await?;
     Ok(ApiResponse::ok(
@@ -1539,14 +1543,18 @@ pub async fn upload_epub_book(
     request: tauri::ipc::Request<'_>,
 ) -> Result<ApiResponse<Value>, AppError> {
     let user_ns = "default";
+    let limits = state.local_book_limits.current();
     let file = decode_upload_body(request.body())?;
-    if file.len() > MAX_EPUB_UPLOAD_BYTES {
-        return Err(AppError::BadRequest("EPUB 文件不能超过 80MB".to_string()));
+    let limit = limits.limit_bytes(LocalBookFormat::Epub);
+    if file.len() > limit {
+        return Err(AppError::BadRequest(
+            limits.too_large_message(LocalBookFormat::Epub),
+        ));
     }
     let file_name = decode_header_file_name(&request)?;
     let book = state
         .local_epub_book_service
-        .import_epub_book(&user_ns, &file_name, &file)
+        .import_epub_book_with_identity(&user_ns, &file_name, None, &file, limit)
         .await?;
     let saved = state.book_service.save_book(&user_ns, book).await?;
     Ok(ApiResponse::ok(
@@ -1560,14 +1568,18 @@ pub async fn upload_pdf_book(
     request: tauri::ipc::Request<'_>,
 ) -> Result<ApiResponse<Value>, AppError> {
     let user_ns = "default";
+    let limits = state.local_book_limits.current();
     let file = decode_upload_body(request.body())?;
-    if file.len() > MAX_PDF_UPLOAD_BYTES {
-        return Err(AppError::BadRequest("PDF 文件不能超过 100MB".to_string()));
+    let limit = limits.limit_bytes(LocalBookFormat::Pdf);
+    if file.len() > limit {
+        return Err(AppError::BadRequest(
+            limits.too_large_message(LocalBookFormat::Pdf),
+        ));
     }
     let file_name = decode_header_file_name(&request)?;
     let book = state
         .local_pdf_book_service
-        .import_pdf_book(&user_ns, &file_name, &file)
+        .import_pdf_book_with_identity(&user_ns, &file_name, None, &file, limit)
         .await?;
     let saved = state.book_service.save_book(&user_ns, book).await?;
     Ok(ApiResponse::ok(
@@ -1743,32 +1755,26 @@ async fn import_local_book_from_path(
 ) -> Result<Book, AppError> {
     let extension = local_book_extension(&path)
         .ok_or_else(|| AppError::BadRequest("只支持导入 TXT、EPUB 或 PDF 文件".to_string()))?;
-    let limit = match extension {
-        "txt" => MAX_TXT_UPLOAD_BYTES,
-        "epub" => MAX_EPUB_UPLOAD_BYTES,
-        "pdf" => MAX_PDF_UPLOAD_BYTES,
+    let format = match extension {
+        "txt" => LocalBookFormat::Txt,
+        "epub" => LocalBookFormat::Epub,
+        "pdf" => LocalBookFormat::Pdf,
         _ => unreachable!(),
     };
+    let limits = state.local_book_limits.current();
+    let limit = limits.limit_bytes(format);
     let size = fs::metadata(&path)
         .await
         .map_err(|error| AppError::Internal(error.into()))?
         .len();
     if size > limit as u64 {
-        return Err(AppError::BadRequest(format!(
-            "{} 文件不能超过 {}MB",
-            extension.to_ascii_uppercase(),
-            limit / 1024 / 1024
-        )));
+        return Err(AppError::BadRequest(limits.too_large_message(format)));
     }
     let bytes = fs::read(&path)
         .await
         .map_err(|error| AppError::Internal(error.into()))?;
     if bytes.len() > limit {
-        return Err(AppError::BadRequest(format!(
-            "{} 文件不能超过 {}MB",
-            extension.to_ascii_uppercase(),
-            limit / 1024 / 1024
-        )));
+        return Err(AppError::BadRequest(limits.too_large_message(format)));
     }
     let file_name = path
         .file_name()
@@ -1777,15 +1783,15 @@ async fn import_local_book_from_path(
     let parsed = match extension {
         "txt" => state
             .local_txt_book_service
-            .import_txt_book_with_identity(user_ns, file_name, identity, &bytes)
+            .import_txt_book_with_identity(user_ns, file_name, identity, &bytes, limit)
             .await,
         "epub" => state
             .local_epub_book_service
-            .import_epub_book_with_identity(user_ns, file_name, identity, &bytes)
+            .import_epub_book_with_identity(user_ns, file_name, identity, &bytes, limit)
             .await,
         "pdf" => state
             .local_pdf_book_service
-            .import_pdf_book_with_identity(user_ns, file_name, identity, &bytes)
+            .import_pdf_book_with_identity(user_ns, file_name, identity, &bytes, limit)
             .await,
         _ => unreachable!(),
     };

@@ -13,7 +13,7 @@ reader-rust 的纯单机桌面形态：**无 HTTP 服务端、无 Docker、无�
 │   <img>/<iframe> ──▶ http://reader.localhost/... (自定义协议)│
 │                              │                          │
 │   Rust 核心（reader-rust 库）                              │
-│   build_state() → AppState（10 个 service，全部 Arc）      │
+│   build_state() → AppState（11 个 service，全部 Arc）      │
 └──────────────────────────────────────────────────────────┘
 ```
 

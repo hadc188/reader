@@ -1,6 +1,7 @@
 use crate::error::error::AppError;
 use crate::model::{book::Book, book_chapter::BookChapter};
 use crate::service::json_document_service::JsonDocumentService;
+use crate::service::local_book_limits::{too_large_message, LocalBookFormat};
 use crate::service::local_txt_default_rules::default_txt_toc_rules;
 use crate::util::hash::md5_hex;
 use encoding_rs::GB18030;
@@ -14,7 +15,8 @@ use tokio::fs;
 
 pub const LOCAL_TXT_ORIGIN: &str = "local-txt";
 pub const LOCAL_TXT_ORIGIN_NAME: &str = "本地 TXT";
-pub const MAX_TXT_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
+pub const MAX_TXT_UPLOAD_BYTES: usize =
+    crate::service::local_book_limits::DEFAULT_TXT_LIMIT_MB as usize * 1024 * 1024;
 const LOCAL_BOOK_DIR: &str = "local_books";
 const LOCAL_TXT_HASH_LEN: usize = 32;
 const TXT_TOC_RULE_NAMESPACE: &str = "settings";
@@ -265,7 +267,11 @@ pub fn book_name_from_file_name(file_name: &str) -> String {
         .to_string()
 }
 
-pub fn validate_txt_upload(file_name: &str, byte_len: usize) -> Result<(), AppError> {
+pub fn validate_txt_upload(
+    file_name: &str,
+    byte_len: usize,
+    max_bytes: usize,
+) -> Result<(), AppError> {
     let safe = sanitize_txt_file_name(file_name);
     if !safe.to_lowercase().ends_with(".txt") {
         return Err(AppError::BadRequest("仅支持上传 .txt 文件".to_string()));
@@ -273,8 +279,11 @@ pub fn validate_txt_upload(file_name: &str, byte_len: usize) -> Result<(), AppEr
     if byte_len == 0 {
         return Err(AppError::BadRequest("TXT 文件不能为空".to_string()));
     }
-    if byte_len > MAX_TXT_UPLOAD_BYTES {
-        return Err(AppError::BadRequest("TXT 文件不能超过 50MB".to_string()));
+    if byte_len > max_bytes {
+        return Err(AppError::BadRequest(too_large_message(
+            LocalBookFormat::Txt,
+            max_bytes,
+        )));
     }
     Ok(())
 }
@@ -321,7 +330,7 @@ impl LocalTxtBookService {
         file_name: &str,
         bytes: &[u8],
     ) -> Result<Book, AppError> {
-        self.import_txt_book_with_identity(user_ns, file_name, None, bytes)
+        self.import_txt_book_with_identity(user_ns, file_name, None, bytes, MAX_TXT_UPLOAD_BYTES)
             .await
     }
 
@@ -333,8 +342,9 @@ impl LocalTxtBookService {
         file_name: &str,
         identity: Option<&str>,
         bytes: &[u8],
+        max_bytes: usize,
     ) -> Result<Book, AppError> {
-        validate_txt_upload(file_name, bytes.len())?;
+        validate_txt_upload(file_name, bytes.len(), max_bytes)?;
         let safe_file_name = sanitize_txt_file_name(file_name);
         let text = decode_txt_bytes(bytes);
         if text.trim().is_empty() {
@@ -570,7 +580,7 @@ impl LocalTxtBookService {
         if chapter.start > chapter.end {
             return Err(AppError::BadRequest("章节索引无效".to_string()));
         }
-        // 只读本章那一段字节，而不是每次翻章都把整本（最大 50MB）读进内存。
+        // 只读本章那一段字节，而不是每次翻章都把整本（默认上限 50MB）读进内存。
         // 旧实现 `read_to_string` 整本 + 切片，一本大书光读盘就是几十毫秒 ——
         // 本地书"翻页应该无感"的体验正是被这一步拖出来的。
         let path = self.book_dir(user_ns, &book_url)?.join("book.txt");
@@ -1011,5 +1021,15 @@ mod tests {
                 rule.rule
             );
         }
+    }
+
+    #[test]
+    fn upload_limit_is_configurable() {
+        const LIMIT: usize = 1024 * 1024;
+        assert!(validate_txt_upload("a.txt", LIMIT, LIMIT).is_ok());
+        let err = validate_txt_upload("a.txt", LIMIT + 1, LIMIT).unwrap_err();
+        assert!(err.to_string().contains("TXT 文件不能超过 1MB"), "{err}");
+        // 旧默认值不再限制更宽的自定义上限：2MB 文件在 3MB 上限下应放行。
+        assert!(validate_txt_upload("a.txt", 2 * LIMIT, 3 * LIMIT).is_ok());
     }
 }

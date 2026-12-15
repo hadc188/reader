@@ -1,5 +1,6 @@
 use crate::error::error::AppError;
 use crate::model::{book::Book, book_chapter::BookChapter};
+use crate::service::local_book_limits::{too_large_message, LocalBookFormat};
 use crate::util::hash::{md5_hex, md5_hex_bytes};
 // PDF 解析统一走 pdf-extract 重导出的 lopdf: 与文本提取共用同一版本, 页序
 // 只有一个来源, 章节页号和提取出的页文本不会错位。
@@ -11,7 +12,8 @@ use tokio::fs;
 
 pub const LOCAL_PDF_ORIGIN: &str = "local-pdf";
 pub const LOCAL_PDF_ORIGIN_NAME: &str = "本地 PDF";
-pub const MAX_PDF_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
+pub const MAX_PDF_UPLOAD_BYTES: usize =
+    crate::service::local_book_limits::DEFAULT_PDF_LIMIT_MB as usize * 1024 * 1024;
 const LOCAL_BOOK_DIR: &str = "local_books";
 const LOCAL_PDF_HASH_LEN: usize = 32;
 const MIN_DOUBLED_RENDER_PAIRS: usize = 3;
@@ -100,7 +102,11 @@ pub fn book_name_from_file_name(file_name: &str) -> String {
         .to_string()
 }
 
-pub fn validate_pdf_upload(file_name: &str, byte_len: usize) -> Result<(), AppError> {
+pub fn validate_pdf_upload(
+    file_name: &str,
+    byte_len: usize,
+    max_bytes: usize,
+) -> Result<(), AppError> {
     let safe = sanitize_pdf_file_name(file_name);
     if !safe.to_lowercase().ends_with(".pdf") {
         return Err(AppError::BadRequest("仅支持上传 .pdf 文件".to_string()));
@@ -108,8 +114,11 @@ pub fn validate_pdf_upload(file_name: &str, byte_len: usize) -> Result<(), AppEr
     if byte_len == 0 {
         return Err(AppError::BadRequest("PDF 文件不能为空".to_string()));
     }
-    if byte_len > MAX_PDF_UPLOAD_BYTES {
-        return Err(AppError::BadRequest("PDF 文件不能超过 100MB".to_string()));
+    if byte_len > max_bytes {
+        return Err(AppError::BadRequest(too_large_message(
+            LocalBookFormat::Pdf,
+            max_bytes,
+        )));
     }
     Ok(())
 }
@@ -769,7 +778,7 @@ impl LocalPdfBookService {
         file_name: &str,
         bytes: &[u8],
     ) -> Result<Book, AppError> {
-        self.import_pdf_book_with_identity(user_ns, file_name, None, bytes)
+        self.import_pdf_book_with_identity(user_ns, file_name, None, bytes, MAX_PDF_UPLOAD_BYTES)
             .await
     }
 
@@ -780,8 +789,9 @@ impl LocalPdfBookService {
         file_name: &str,
         identity: Option<&str>,
         bytes: &[u8],
+        max_bytes: usize,
     ) -> Result<Book, AppError> {
-        validate_pdf_upload(file_name, bytes.len())?;
+        validate_pdf_upload(file_name, bytes.len(), max_bytes)?;
         let safe_file_name = sanitize_pdf_file_name(file_name);
 
         let owned = bytes.to_vec();
@@ -1132,6 +1142,16 @@ fn display_page_count(index: &StoredPdfIndex) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_limit_is_configurable() {
+        const LIMIT: usize = 1024 * 1024;
+        assert!(validate_pdf_upload("a.pdf", LIMIT, LIMIT).is_ok());
+        let err = validate_pdf_upload("a.pdf", LIMIT + 1, LIMIT).unwrap_err();
+        assert!(err.to_string().contains("PDF 文件不能超过 1MB"), "{err}");
+        // 旧默认值不再限制更宽的自定义上限。
+        assert!(validate_pdf_upload("a.pdf", 2 * LIMIT, 3 * LIMIT).is_ok());
+    }
 
     /// 并行按页切块提取必须与串行逐页结果**逐页一致**(顺序与内容都不能变),
     /// 否则章节页号会错位。

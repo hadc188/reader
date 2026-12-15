@@ -398,6 +398,16 @@
             </div>
           </section>
 
+          <section v-if="isDesktopApp" v-show="activeSettingsTab === 'app'" class="drawer-section">
+            <h3 class="section-title">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" />
+                <path d="M14 2v6h6" />
+              </svg>
+              本地书籍导入
+            </h3>
+            <LocalBookLimitSetting />
+          </section>
 
           <section v-show="activeSettingsTab === 'common'" class="drawer-section">
             <h3 class="section-title">
@@ -641,6 +651,7 @@ import { captureBossKey, formatBossKey } from '../utils/bossKey'
 import { uploadBackgroundImage } from '../api/background'
 import WebAccessSetting from './WebAccessSetting.vue'
 import McpSetting from './McpSetting.vue'
+import LocalBookLimitSetting from './LocalBookLimitSetting.vue'
 import {
   SEARCH_CONCURRENCY_MAX,
   SEARCH_CONCURRENCY_MIN,

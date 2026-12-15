@@ -8,8 +8,9 @@ use crate::parser::rule_engine::RuleEngine;
 use crate::service::{
     book_group_service::BookGroupService, book_service::BookService,
     book_source_service::BookSourceService, http_tts_service::HttpTtsService,
-    json_document_service::JsonDocumentService, local_epub_book::LocalEpubBookService,
-    local_pdf_book::LocalPdfBookService, local_txt_book::LocalTxtBookService,
+    json_document_service::JsonDocumentService, local_book_limits::LocalBookLimitsService,
+    local_epub_book::LocalEpubBookService, local_pdf_book::LocalPdfBookService,
+    local_txt_book::LocalTxtBookService,
     reading_stats_service::ReadingStatsService, update_service::UpdateService,
     user_service::UserService,
 };
@@ -97,6 +98,7 @@ pub async fn build_state(cfg: &AppConfig) -> anyhow::Result<AppState> {
     ));
     let local_epub_book_service = Arc::new(LocalEpubBookService::new(&cfg.storage_dir));
     let local_pdf_book_service = Arc::new(LocalPdfBookService::new(&cfg.storage_dir));
+    let local_book_limits = Arc::new(LocalBookLimitsService::new(&cfg.data_dir));
     let http_tts_service = Arc::new(HttpTtsService::new(json_document_service.clone()));
     let user_service = Arc::new(UserService::new(cfg.clone(), pool.clone()));
     user_service.migrate_legacy_users_from_json().await?;
@@ -142,6 +144,7 @@ pub async fn build_state(cfg: &AppConfig) -> anyhow::Result<AppState> {
         local_txt_book_service,
         local_epub_book_service,
         local_pdf_book_service,
+        local_book_limits,
         json_document_service,
         reading_stats_service,
         update_service,

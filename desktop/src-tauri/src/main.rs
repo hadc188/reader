@@ -222,6 +222,7 @@ fn start(app: &mut App, paths: &portable::Paths) -> anyhow::Result<()> {
         // letter, backslashes or spaces do not survive URL parsing. See
         // reader_rust::storage::db::connect_options.
         database_url: paths.db.to_string_lossy().into_owned(),
+        data_dir: paths.data_dir.to_string_lossy().into_owned(),
         storage_dir: paths.storage.to_string_lossy().into_owned(),
         assets_dir: paths.assets.to_string_lossy().into_owned(),
         ..AppConfig::default()

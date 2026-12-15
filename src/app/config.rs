@@ -5,6 +5,9 @@ pub struct AppConfig {
     pub server_host: String,
     pub server_port: u16,
     pub database_url: String,
+    /// 便携数据目录：`web-settings.json` / `local-book-limits.json` 等
+    /// 应用级配置都放在这里。桌面壳会覆盖它；库测试用默认值。
+    pub data_dir: String,
     pub storage_dir: String,
     pub web_root: String,
     pub assets_dir: String,
@@ -24,6 +27,7 @@ impl Default for AppConfig {
             server_host: "0.0.0.0".to_string(),
             server_port: 8080,
             database_url: "sqlite:storage/reader.db?mode=rwc".to_string(),
+            data_dir: ".".to_string(),
             storage_dir: "storage".to_string(),
             web_root: "frontend/dist".to_string(),
             assets_dir: "storage/assets".to_string(),
@@ -46,6 +50,7 @@ pub fn load() -> anyhow::Result<AppConfig> {
         .set_default("server_host", defaults.server_host)?
         .set_default("server_port", defaults.server_port as i64)?
         .set_default("database_url", defaults.database_url)?
+        .set_default("data_dir", defaults.data_dir)?
         .set_default("storage_dir", defaults.storage_dir)?
         .set_default("web_root", defaults.web_root)?
         .set_default("assets_dir", defaults.assets_dir)?

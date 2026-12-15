@@ -1,5 +1,6 @@
 use crate::error::error::AppError;
 use crate::model::{book::Book, book_chapter::BookChapter};
+use crate::service::local_book_limits::{too_large_message, LocalBookFormat};
 use quick_xml::events::{attributes::Attribute, BytesStart, Event};
 use quick_xml::Reader;
 use regex::Regex;
@@ -14,7 +15,8 @@ use tokio::fs;
 
 pub const LOCAL_EPUB_ORIGIN: &str = "local-epub";
 pub const LOCAL_EPUB_ORIGIN_NAME: &str = "本地 EPUB";
-pub const MAX_EPUB_UPLOAD_BYTES: usize = 80 * 1024 * 1024;
+pub const MAX_EPUB_UPLOAD_BYTES: usize =
+    crate::service::local_book_limits::DEFAULT_EPUB_LIMIT_MB as usize * 1024 * 1024;
 const MAX_EPUB_UNPACKED_BYTES: u64 = 300 * 1024 * 1024;
 const MAX_EPUB_FILE_COUNT: usize = 3_000;
 const LOCAL_BOOK_DIR: &str = "local_books";
@@ -233,7 +235,7 @@ impl LocalEpubBookService {
         file_name: &str,
         bytes: &[u8],
     ) -> Result<Book, AppError> {
-        self.import_epub_book_with_identity(user_ns, file_name, None, bytes)
+        self.import_epub_book_with_identity(user_ns, file_name, None, bytes, MAX_EPUB_UPLOAD_BYTES)
             .await
     }
 
@@ -244,8 +246,9 @@ impl LocalEpubBookService {
         file_name: &str,
         identity: Option<&str>,
         bytes: &[u8],
+        max_bytes: usize,
     ) -> Result<Book, AppError> {
-        validate_epub_upload(file_name, bytes.len())?;
+        validate_epub_upload(file_name, bytes.len(), max_bytes)?;
         let safe_file_name = sanitize_epub_file_name(file_name);
         let hash = match identity {
             Some(identity) => md5_bytes_hex(
@@ -805,7 +808,11 @@ async fn rebuild_from_dir(dir: &Path, fallback: &StoredEpubIndex) -> Result<Stor
     })
 }
 
-fn validate_epub_upload(file_name: &str, byte_len: usize) -> Result<(), AppError> {
+fn validate_epub_upload(
+    file_name: &str,
+    byte_len: usize,
+    max_bytes: usize,
+) -> Result<(), AppError> {
     let safe = sanitize_epub_file_name(file_name);
     if !safe.to_lowercase().ends_with(".epub") {
         return Err(AppError::BadRequest("仅支持上传 .epub 文件".to_string()));
@@ -813,8 +820,11 @@ fn validate_epub_upload(file_name: &str, byte_len: usize) -> Result<(), AppError
     if byte_len == 0 {
         return Err(AppError::BadRequest("EPUB 文件不能为空".to_string()));
     }
-    if byte_len > MAX_EPUB_UPLOAD_BYTES {
-        return Err(AppError::BadRequest("EPUB 文件不能超过 80MB".to_string()));
+    if byte_len > max_bytes {
+        return Err(AppError::BadRequest(too_large_message(
+            LocalBookFormat::Epub,
+            max_bytes,
+        )));
     }
     Ok(())
 }
@@ -2540,7 +2550,20 @@ fn html_unescape(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_html_title, is_meaningful_epub_title, strip_leading_duplicate_title};
+    use super::{
+        extract_html_title, is_meaningful_epub_title, strip_leading_duplicate_title,
+        validate_epub_upload,
+    };
+
+    #[test]
+    fn upload_limit_is_configurable() {
+        const LIMIT: usize = 1024 * 1024;
+        assert!(validate_epub_upload("a.epub", LIMIT, LIMIT).is_ok());
+        let err = validate_epub_upload("a.epub", LIMIT + 1, LIMIT).unwrap_err();
+        assert!(err.to_string().contains("EPUB 文件不能超过 1MB"), "{err}");
+        // 旧默认值不再限制更宽的自定义上限。
+        assert!(validate_epub_upload("a.epub", 2 * LIMIT, 3 * LIMIT).is_ok());
+    }
 
     #[test]
     fn removes_matching_leading_heading_only() {

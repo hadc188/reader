@@ -7,6 +7,7 @@ pub mod debug;
 pub mod edge_tts;
 pub mod export;
 pub mod http_tts;
+pub mod local_book_limit;
 pub mod ms_demo_tts;
 pub mod network;
 pub mod reading_stats;
@@ -58,7 +59,7 @@ pub fn decode_header_file_name(request: &tauri::ipc::Request<'_>) -> Result<Stri
 /// 提取上传的原始字节。
 ///
 /// 正常路径（custom protocol 可用）下 body 就是文件字节本身，这里借用零拷贝：
-/// 各上传处理只按 `&[u8]` 使用，上传上限允许 100MB，多一次 clone 就是多一份
+/// 各上传处理只按 `&[u8]` 使用，上传上限可配置，多一次 clone 就是多一份
 /// 整块内存与拷贝耗时。
 ///
 /// 兜底：custom protocol 失败时 Tauri 会回落到 postMessage，那条路径把整个

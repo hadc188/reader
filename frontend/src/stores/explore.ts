@@ -544,13 +544,18 @@ export const useExploreStore = defineStore('explore', () => {
     await refreshCategories(sourceChanged)
   }
 
-  async function setCategory(url: string) {
+  async function setCategory(url: string, force = false) {
     const nextUrl = url.trim()
     if (!nextUrl) return
-    if (activeCategoryUrl.value !== nextUrl) {
-      activeCategoryUrl.value = nextUrl
-      await resetAndFetch()
+    if (activeCategoryUrl.value === nextUrl) {
+      // 列表为空时允许强制刷新当前分类。
+      if (force && !loading.value && books.value.length === 0) {
+        await resetAndFetch()
+      }
+      return
     }
+    activeCategoryUrl.value = nextUrl
+    await resetAndFetch()
   }
 
   /**
@@ -588,7 +593,7 @@ export const useExploreStore = defineStore('explore', () => {
     loading.value = true
     error.value = null
     try {
-      const result = await exploreBook({
+      const response = await exploreBook({
         bookSourceUrl: sourceUrl,
         ruleFindUrl: categoryUrl,
         page: requestPage,
@@ -596,6 +601,11 @@ export const useExploreStore = defineStore('explore', () => {
 
       // 期间用户切了源/分类：本轮结果作废，且不能碰任何共享状态。
       if (token !== booksToken) return
+
+      // 兼容返回 SearchBook[] 或 { books, showBrowser } 两种结构。
+      const result = Array.isArray(response) ? response : response.books ?? []
+      const browser = Array.isArray(response) ? null : response.showBrowser ?? null
+      if (browser) pendingBrowser.value = browser
 
       if (result && result.length > 0) {
         // 与 legado 的 `SearchBookMergeUtils.appendReplacing` 对齐：

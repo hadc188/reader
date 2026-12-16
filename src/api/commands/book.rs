@@ -678,12 +678,12 @@ pub async fn explore_book(
         Some(&rule_find_url),
     )
     .await?;
-    let list = state
+    let result = state
         .book_service
-        .explore_book(&user_ns, &source, &rule_find_url, page)
+        .explore_book_result(&user_ns, &source, &rule_find_url, page)
         .await?;
     Ok(ApiResponse::ok(
-        serde_json::to_value(list).unwrap_or_default(),
+        serde_json::to_value(result).unwrap_or_default(),
     ))
 }
 

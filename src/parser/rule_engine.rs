@@ -4,7 +4,7 @@ use crate::model::{
 };
 use crate::parser::{
     html,
-    js::{eval_js, eval_js_with_bindings, push_js_log, with_book_url, with_source},
+    js::{eval_js, eval_js_with_bindings, push_js_log, with_book_scratch_scope, with_book_url, with_source},
     jsonpath,
     rule_analyzer::split_top_level,
 };
@@ -263,6 +263,8 @@ impl RuleEngine {
 
     pub fn search_books(&self, source: &BookSource, body: &str, base_url: &str) -> Vec<SearchBook> {
         with_source(source,|| {
+            // book.bookUrl 暂存仅在本次搜索内有效。
+            with_book_scratch_scope(|| {
             if let Some(pattern) = source.book_url_pattern.as_deref().filter(|p| !p.trim().is_empty()) {
                 match regex::Regex::new(&format!("^(?:{pattern})$")) {
                     Ok(pattern) if pattern.is_match(base_url) => {
@@ -291,6 +293,7 @@ impl RuleEngine {
                 results.reverse();
             }
             results
+            })
         })
     }
 
@@ -301,6 +304,8 @@ impl RuleEngine {
         base_url: &str,
     ) -> Vec<SearchBook> {
         with_source(source,|| {
+            // book.bookUrl 暂存仅在本次发现页求值内有效。
+            with_book_scratch_scope(|| {
             let rule = source
                 .rule_explore
                 .clone()
@@ -316,6 +321,7 @@ impl RuleEngine {
                 results.reverse();
             }
             results
+            })
         })
     }
 

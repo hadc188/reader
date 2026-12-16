@@ -1035,6 +1035,38 @@ describe('explore pagination', () => {
     expect(store.loading).toBe(false)
     expect(exploreBookMock.mock.calls.length).toBeGreaterThanOrEqual(2)
   })
+
+  // 发现页分类返回 startBrowser 请求时，store 应保存该请求供视图打开窗口或面板。
+  it('surfaces a browser request returned with the explore result', async () => {
+    const sourceStore = useSourceStore()
+    sourceStore.sources = [{
+      bookSourceName: '外链源',
+      bookSourceUrl: 'https://external.example.test',
+      enabledExplore: true,
+      exploreUrl: JSON.stringify([{ title: '主页', url: 'https://external.example.test/home' }]),
+    }]
+    const request = {
+      url: 'https://external.example.test/home',
+      title: '主页',
+      externalWindow: true,
+      bookSourceUrl: 'https://external.example.test',
+    }
+    exploreBookMock.mockResolvedValue({ books: [], showBrowser: request })
+    const store = useExploreStore()
+
+    await store.init()
+
+    expect(store.books).toEqual([])
+    expect(store.hasMore).toBe(false)
+    expect(store.pendingBrowser).toEqual(request)
+
+    // 空列表时再次点击同一分类应重新触发请求。
+    store.closePendingBrowser()
+    const calls = exploreBookMock.mock.calls.length
+    await store.setCategory('https://external.example.test/home', true)
+    expect(exploreBookMock.mock.calls.length).toBe(calls + 1)
+    expect(store.pendingBrowser).toEqual(request)
+  })
 })
 
 function sourceWithExplore(): BookSource {

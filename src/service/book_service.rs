@@ -100,6 +100,18 @@ fn clear_show_browser_request() {
     SHOW_BROWSER_REQUEST.with(|cell| *cell.borrow_mut() = None);
 }
 
+/// 整理浏览器请求：独立窗口请求原样返回，内联页面登记 panelId。
+fn prepare_explore_browser_request(
+    source: &BookSource,
+    request: ShowBrowserRequest,
+) -> anyhow::Result<ShowBrowserRequest> {
+    if request.external_window {
+        return Ok(request);
+    }
+    let entry = crate::service::source_browser::source_panel_entry(&source.book_source_url)?;
+    crate::service::source_browser::register_browser_request(request, entry)
+}
+
 /// 已打开的 `java.showBrowser` 面板: 面板 HTML 由后端托管, 前端只需按 id 加载
 /// `${readerOrigin}/sourcePanel?panelId=...`, 面板内的桥脚本即可同源回调宿主。
 #[derive(Clone, Default)]
@@ -963,6 +975,14 @@ pub struct ExploreActionOutcome {
     /// "更新配置""已是最新配置"这类反馈全靠它 —— 早先被丢掉，用户以为按钮坏了。
     pub messages: Vec<String>,
     pub logs: Vec<String>,
+}
+
+/// 发现页拉取结果：书籍列表及脚本请求的浏览器窗口/面板。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExploreBookResult {
+    pub books: Vec<SearchBook>,
+    pub show_browser: Option<ShowBrowserRequest>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1960,29 +1980,33 @@ impl BookService {
     /// 直接终止该检测任务(不产生 outcome、不写库), 这里用 `resume_unwind` 保持同一
     /// 行为 —— `spawn_blocking` 只是把 panic 包成了 `JoinError`, 并非真的"没有结果"。
     async fn parse_search_books_blocking(&self, user_ns: &str, source: &BookSource, body: &str, url: &str, key: &str, page: i32) -> Result<Vec<SearchBook>, AppError> {
-        self.parse_book_list_blocking(user_ns, source, body, url, false, key.to_string(), page).await
+        self.parse_book_list_blocking(user_ns, source, body, url, false, key.to_string(), page)
+            .await
+            .map(|(books, _browser)| books)
     }
 
-    async fn parse_explore_books_blocking(&self, user_ns: &str, source: &BookSource, body: &str, url: &str, page: i32) -> Result<Vec<SearchBook>, AppError> {
+    async fn parse_explore_books_blocking(&self, user_ns: &str, source: &BookSource, body: &str, url: &str, page: i32) -> Result<(Vec<SearchBook>, Option<ShowBrowserRequest>), AppError> {
         self.parse_book_list_blocking(user_ns, source, body, url, true, String::new(), page).await
     }
 
-    async fn parse_book_list_blocking(&self, user_ns: &str, source: &BookSource, body: &str, url: &str, explore: bool, key: String, page: i32) -> Result<Vec<SearchBook>, AppError> {
+    async fn parse_book_list_blocking(&self, user_ns: &str, source: &BookSource, body: &str, url: &str, explore: bool, key: String, page: i32) -> Result<(Vec<SearchBook>, Option<ShowBrowserRequest>), AppError> {
         let context = self.http.source_context(user_ns, &source.book_source_url, None).map_err(AppError::Internal)?;
         let parser = self.parser.clone();
         let (source, body, url) = (source.clone(), body.to_string(), url.to_string());
         match tokio::task::spawn_blocking(move || crate::parser::js::with_http_context(context, || {
             take_js_logs();
+            // 清空上次解析残留的浏览器请求。
+            clear_show_browser_request();
             let books = crate::parser::js::with_search_context(&key, page, || if explore { parser.explore_books(&source, &body, &url) } else { parser.search_books(&source, &body, &url) });
-            (books, take_js_logs())
+            (books, take_js_logs(), take_show_browser_request())
         })).await {
-            Ok((books, logs)) => {
-                if books.is_empty() {
+            Ok((books, logs, browser)) => {
+                if books.is_empty() && browser.is_none() {
                     if let Some(error) = first_js_error(&logs) { return Err(AppError::BadRequest(format!("书源解析失败: {error}"))); }
                 }
-                Ok(books)
+                Ok((books, browser))
             }
-            Err(err) if err.is_cancelled() => Ok(Vec::new()),
+            Err(err) if err.is_cancelled() => Ok((Vec::new(), None)),
             Err(err) => std::panic::resume_unwind(err.into_panic()),
         }
     }
@@ -2007,6 +2031,32 @@ impl BookService {
         page: i32,
         cancel: Option<&CancelSignal>,
     ) -> Result<Vec<SearchBook>, AppError> {
+        Ok(self
+            .explore_book_result_cancellable(user_ns, source, rule_find_url, page, cancel)
+            .await?
+            .books)
+    }
+
+    /// 发现页拉取结果（包含脚本请求的浏览器窗口/面板）。
+    pub async fn explore_book_result(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        rule_find_url: &str,
+        page: i32,
+    ) -> Result<ExploreBookResult, AppError> {
+        self.explore_book_result_cancellable(user_ns, source, rule_find_url, page, None)
+            .await
+    }
+
+    pub async fn explore_book_result_cancellable(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        rule_find_url: &str,
+        page: i32,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<ExploreBookResult, AppError> {
         if is_cancelled(cancel) {
             return Err(AppError::BadRequest(CANCELLED_ERR.to_string()));
         }
@@ -2018,7 +2068,11 @@ impl BookService {
 
         let res = self.fetch_with_rate_cancellable(user_ns, source, spec, cancel).await?;
         let res = self.check_source_response(user_ns, source, res).await?;
-        self.parse_explore_books_blocking(user_ns, source, &res.body, &res.url, page).await
+        let (books, browser) = self.parse_explore_books_blocking(user_ns, source, &res.body, &res.url, page).await?;
+        let show_browser = browser
+            .map(|request| prepare_explore_browser_request(source, request))
+            .transpose()?;
+        Ok(ExploreBookResult { books, show_browser })
     }
 
     /// 求值书源的发现页分类（exploreUrl）。
@@ -2081,17 +2135,9 @@ impl BookService {
                 .map(str::to_string)
                 .collect::<Vec<_>>();
 
-            let show_browser = match browser {
-                Some(request) => {
-                    let entry = crate::service::source_browser::source_panel_entry(
-                        &source_for_panel.book_source_url,
-                    )?;
-                    Some(crate::service::source_browser::register_browser_request(
-                        request, entry,
-                    )?)
-                }
-                None => None,
-            };
+            let show_browser = browser
+                .map(|request| prepare_explore_browser_request(&source_for_panel, request))
+                .transpose()?;
 
             match value {
                 Ok(value) => Ok(ExploreActionOutcome {
@@ -5360,20 +5406,27 @@ fn apply_login_check_js(source: &BookSource, res: FetchResponse) -> Result<(Fetc
         crate::parser::js::take_login_effects();
         let str_response = StrResponse::from(res.clone());
         let response_json = serde_json::to_value(&str_response).unwrap_or_else(|_| json!({}));
-        // legado: loginCheckJs 里 `java.getStrResponse()` 返回当前响应。
+        // 为当前响应建立独立槽位，避免脚本内部请求覆盖它。
         crate::parser::js::set_last_response(&response_json.to_string());
         let mut bindings = HashMap::new();
         // legado 的 `result` 是 StrResponse 对象: 脚本按方法调用
         // (`result.code()`/`result.body()`), 必须用 Resp() 包装。
         bindings.insert("result".to_string(), crate::parser::js::resp_binding(&response_json));
         let login_requested = |()| crate::parser::js::take_login_effects().login;
-        match eval_js_with_bindings(script, &res.body, &res.url, &bindings) {
+        let output = crate::parser::js::with_base_response(&response_json.to_string(), || {
+            eval_js_with_bindings(script, &res.body, &res.url, &bindings)
+        });
+        match output {
             Ok(output) if !output.trim().is_empty() => {
                 // 识别"替换响应"：带宿主信封标记，或含可辨识的响应字段
                 // (code/url/headers/isSuccessful)。纯书源数据(如详情 JSON)
                 // 不能被当信封 —— 否则会把正常正文替换成空响应(HTTP 0)，
                 // 表现为"目录没有了但也不报错"。
                 if let Some(next) = parse_resp_envelope(&output) {
+                    // 返回原响应时直接复用，避免丢失二进制正文。
+                    if next.url == res.url && next.code == res.status && next.body == res.body {
+                        return Ok((res, login_requested(())));
+                    }
                     Ok((FetchResponse::from(next), login_requested(())))
                 } else {
                     Ok((

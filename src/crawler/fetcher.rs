@@ -3,7 +3,6 @@ use encoding_rs::Encoding;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::time::sleep;
-use base64::Engine;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum HttpMethod {
@@ -417,7 +416,13 @@ pub(crate) fn data_uri_response(req: &RequestSpec) -> anyhow::Result<Option<Fetc
     let (meta, payload) = data.split_once(',').ok_or_else(|| anyhow::anyhow!("无效的内嵌数据地址"))?;
     let decoded = urlencoding::decode_binary(payload.as_bytes());
     let bytes = if meta.split(';').any(|part| part.eq_ignore_ascii_case("base64")) {
-        base64::engine::general_purpose::STANDARD.decode(decoded.as_ref())?
+        // 忽略 base64 载荷中的 ASCII 空白，并宽容处理缺失的填充。
+        let compact: String = decoded
+            .iter()
+            .map(|&byte| byte as char)
+            .filter(|ch| !ch.is_ascii_whitespace())
+            .collect();
+        crate::parser::js::decode_base64_lenient(&compact)?
     } else { decoded.into_owned() };
     let content_type = meta.split(';').filter(|part| !part.eq_ignore_ascii_case("base64")).collect::<Vec<_>>().join(";");
     let body = if req.response_type.as_deref().is_some_and(|value| !value.is_empty()) {

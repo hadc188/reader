@@ -605,7 +605,9 @@ pub async fn open_external_window(
 
     let _window_gate = EXTERNAL_WINDOW_GATE.lock().await;
 
-    let parsed = url::Url::parse(url.trim())
+    // 去掉 URL 附加配置后再解析。
+    let url = crate::crawler::url_analyzer::split_url_options(&url).0.trim().to_string();
+    let parsed = url::Url::parse(&url)
         .map_err(|_| AppError::BadRequest(format!("无效的网址: {url}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(AppError::BadRequest("只能打开网页地址".into()));

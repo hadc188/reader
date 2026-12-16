@@ -83,6 +83,8 @@ const JS_LIB_RETRY_AFTER: Duration = Duration::from_secs(60);
 // default. Keep the limit below the native worker thread's stack allocation.
 const JS_MAX_STACK_SIZE: usize = 1024 * 1024;
 const DEFAULT_JS_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+/// WebView UA，与请求 UA 保持区分。
+const WEBVIEW_JS_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0";
 /// blocking client 只能在无 tokio runtime 的线程上构建/使用, 所有访问都走 `run_blocking_http`。
 static JS_HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
     Client::builder()
@@ -158,12 +160,18 @@ thread_local! {
     /// 与 `source.getKey()` 的书源地址不是一回事）。
     static ACTIVE_BOOK_URL: RefCell<Option<String>> = const { RefCell::new(None) };
     static ACTIVE_BOOK_CTX: RefCell<Option<JsBookContext>> = const { RefCell::new(None) };
+    /// 标记当前脚本无书籍上下文，此时 book 为 null。
+    static BOOK_ABSENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static JS_LOGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static ACTIVE_HTTP: RefCell<Option<SourceHttpContext>> = const { RefCell::new(None) };
     static ACTIVE_SEARCH: RefCell<Option<(String, i32)>> = const { RefCell::new(None) };
+    /// 搜索/发现页条目字段求值期间的 book.bookUrl 暂存。
+    static BOOK_SCRATCH: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
     static LOGIN_EFFECTS: RefCell<LoginEffects> = RefCell::new(LoginEffects::default());
     /// `java.getStrResponse()`: 最近一次 HTTP 请求的响应信封。
     static LAST_RESPONSE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// 当前校验请求的响应信封，避免被脚本内部请求覆盖。
+    static BASE_RESPONSE: RefCell<Option<String>> = const { RefCell::new(None) };
     /// 发现页脚本通过 `java.open` / `java.searchBook` / `java.openBook` 登记的
     /// 意图（`"kind\u{1}payloadJson"`），由宿主回传前端执行。
     static EXPLORE_INTENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -211,6 +219,11 @@ pub fn take_login_effects() -> LoginEffects {
 /// loginCheckJs 在执行前用当前响应初始化这个槽位（legado 语义）。
 pub fn set_last_response(raw: &str) {
     LAST_RESPONSE.with(|cell| cell.replace(Some(raw.to_string())));
+}
+
+/// 在指定响应上下文中执行 `f`（loginCheckJs 专用）。
+pub fn with_base_response<T>(raw: &str, f: impl FnOnce() -> T) -> T {
+    with_thread_local(&BASE_RESPONSE, Some(raw.to_string()), f)
 }
 
 fn cookie_tag_url(tag: &str) -> Option<url::Url> {
@@ -289,9 +302,33 @@ pub fn with_book_url<T>(book_url: Option<&str>, f: impl FnOnce() -> T) -> T {
     with_thread_local(&ACTIVE_BOOK_URL, book_url.map(|value| value.to_string()), f)
 }
 
+/// 开启一轮 book.bookUrl 暂存作用域。
+pub fn with_book_scratch_scope<T>(f: impl FnOnce() -> T) -> T {
+    let previous = BOOK_SCRATCH.with(|cell| cell.replace(Some(None)));
+    let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    BOOK_SCRATCH.with(|cell| {
+        *cell.borrow_mut() = previous;
+    });
+    match output {
+        Ok(value) => value,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
 /// 设置 JS `book` / `chapter` / `title` 上下文后执行 f。
 pub fn with_book_context<T>(ctx: Option<JsBookContext>, f: impl FnOnce() -> T) -> T {
     with_thread_local(&ACTIVE_BOOK_CTX, ctx, f)
+}
+
+/// 在无书籍上下文中执行，脚本中的 book 为 null。
+pub fn with_book_absent<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { BOOK_ABSENT.with(|cell| cell.set(self.0)); }
+    }
+    let previous = BOOK_ABSENT.with(|cell| cell.replace(true));
+    let _restore = Restore(previous);
+    f()
 }
 
 /// 当前线程 JS 上下文的可跨线程快照。
@@ -1329,15 +1366,23 @@ const JS_PRELUDE: &str = r#"(function (g) {
   var evaluatingHeaders = false;
   // 去掉 legado 的 URL option 尾巴(`地址,{"headers":{…}}`), 只留纯地址。
   // 用于记录"原始请求地址", 与宿主回的最终地址比较以判断重定向。
+  //
+  // 逐个逗号检查后面是否为合法的 JSON 对象配置。
   function stripUrlOption(url) {
     var text = S(url);
-    var idx = text.indexOf(',{');
-    if (idx <= 0) return text;
-    if (text.slice(0, 5) === 'data:') return text;
-    try {
-      if (!JSON.parse(text.slice(idx + 1))) return text;
-    } catch (_e) { return text; }
-    return text.slice(0, idx);
+    // `data:` 地址本身就带逗号（`data:;base64,….`），不能剥。
+    if (!text || text.slice(0, 5) === 'data:') return text;
+    var idx = text.indexOf(',');
+    while (idx > 0) {
+      var rest = text.slice(idx + 1).trim();
+      if (rest.charAt(0) === '{') {
+        try {
+          if (JSON.parse(rest)) return text.slice(0, idx).trim();
+        } catch (_e) {}
+      }
+      idx = text.indexOf(',', idx + 1);
+    }
+    return text;
   }
   function requestHeaders(extra) {
     var raw = headerJson(extra);
@@ -1760,7 +1805,8 @@ const JS_PRELUDE: &str = r#"(function (g) {
   /// 有内联 `html` 的仍用面板：那是书源自己拼好的内容（`data:text/html` 快照、
   /// 播放器页），放进窗口反而丢掉「与规则同源」的上下文。
   J.startBrowser = function (u, title, html) {
-    var target = S(u);
+    // 打开窗口前去掉 URL 附加配置。
+    var target = stripUrlOption(u);
     var hasHtml = html !== undefined && html !== null && String(html) !== '';
     if (!hasHtml && /^https?:\/\//i.test(target)) {
       try {
@@ -1774,7 +1820,7 @@ const JS_PRELUDE: &str = r#"(function (g) {
     return true;
   };
   J.startBrowserAwait = function (u, title, refetchAfterSuccess, html) {
-    var target = S(u);
+    var target = stripUrlOption(u);
     var hasHtml = html !== undefined && html !== null && String(html) !== '';
     if (!hasHtml && /^https?:\/\//i.test(target)) {
       // **必须真的等窗口关闭**再往下跑。
@@ -2992,10 +3038,14 @@ const JS_PRELUDE: &str = r#"(function (g) {
   // legado: source.login() 用已保存的登录信息重跑登录脚本。
   // 这里登记一个 effect, 由宿主(loginCheckJs 流程)真正执行 loginUrl。
   src.login = function () { g.__login_request(); return true; };
+  // 校验期间使用当前响应，否则回退到最近一次响应。
+  function currentResponse() { return g.__base_response(); }
   J.getStrResponse = function (url, method, body, headers) {
-    // 无参: 返回最近一次请求的响应(StrResponse 语义); 带参: 直接发一次请求。
-    if (arguments.length === 0) return Resp(g.__last_response());
-    if (arguments.length === 1 && typeof url === 'string') return Resp(g.__last_response());
+    // 无地址参数时返回当前响应。
+    if (arguments.length === 0) return Resp(currentResponse());
+    if (url === undefined || url === null || S(url).trim() === '') return Resp(currentResponse());
+    // 单个非地址参数沿用老语义：那是 `jsStr`（要执行的脚本），不是地址。
+    if (arguments.length === 1 && typeof url === 'string') return Resp(currentResponse());
     var m = S(method || 'GET').toUpperCase();
     var h = headers == null ? '' : (typeof headers === 'string' ? headers : JSON.stringify(headers));
     return Resp(g.__http(m, S(url), body == null ? '' : S(body), requestHeaders(h)));
@@ -3006,12 +3056,11 @@ const JS_PRELUDE: &str = r#"(function (g) {
   // 缺这几个属性会直接抛 "cannot read property 'xxx' of undefined", 整个
   // loginCheckJs 失败, 正文就再也加载不出来。
   //
-  // 取值来源是"最近一次请求的响应"里的 url: 宿主在执行前已用当前响应初始化了
-  // 那个槽位(见 `apply_login_check_js`), 因此与 legado 的语义一致。
+  // 当前响应地址不会被脚本内部请求覆盖。
   (function () {
     function currentUrl() {
       try {
-        var raw = JSON.parse(g.__last_response() || '{}');
+        var raw = JSON.parse(g.__base_response() || '{}');
         return S(raw && raw.url);
       } catch (_e) {
         return '';
@@ -3053,26 +3102,41 @@ const JS_PRELUDE: &str = r#"(function (g) {
       g.__store_put(prefix + S(o[keyField]) + ':' + S(k), S(v));
       return true;
     };
-    // legado 的 `book` 是**一个** Book 对象, 贯穿同一本书的所有字段规则:
-    // 书源常在 `name` 里写 `book.bookUrl = …`, 再由 `bookUrl` 规则
-    // (`@js:book.bookUrl`) 读回 —— 搜索结果的详情链接就是这么来的。
-    //
-    // 我们的 JS 上下文按次重建, 直接赋值会随上下文丢失, `bookUrl` 于是恒为空
-    // (表现为搜索结果全部点不进去)。这里把 `book.bookUrl` 的写入落到持久化
-    // 存储, 并在重建时优先读回, 等价于 legado 的跨字段共享。
-    var stateKey = prefix + 'shared:' + S(o[keyField] || 'search');
+    // book.bookUrl 写入使用作用域暂存，避免跨求值残留。
     var initial = S(o[keyField]);
-    try {
-      Object.defineProperty(o, keyField, {
-        get: function () {
-          var stored = g.__store_get(stateKey);
-          return stored === null || stored === undefined || stored === '' ? initial : stored;
-        },
-        set: function (value) { g.__store_put(stateKey, S(value)); },
-        configurable: true,
-        enumerable: true
-      });
-    } catch (_e) {}
+    if (prefix === 'bv:' && keyField === 'bookUrl' && !initial) {
+      var scratchUrl = (function () {
+        var host = g.__book_scratch_get ? g.__book_scratch_get() : null;
+        return host === null || host === undefined ? '' : S(host);
+      })();
+      try {
+        Object.defineProperty(o, keyField, {
+          get: function () {
+            var host = g.__book_scratch_get ? g.__book_scratch_get() : null;
+            return host === null || host === undefined ? scratchUrl : S(host);
+          },
+          set: function (value) {
+            scratchUrl = S(value);
+            if (g.__book_scratch_set) g.__book_scratch_set(scratchUrl);
+          },
+          configurable: true,
+          enumerable: true
+        });
+      } catch (_e) {}
+    } else {
+      var stateKey = prefix + 'shared:' + S(o[keyField] || 'search');
+      try {
+        Object.defineProperty(o, keyField, {
+          get: function () {
+            var stored = g.__store_get(stateKey);
+            return stored === null || stored === undefined || stored === '' ? initial : stored;
+          },
+          set: function (value) { g.__store_put(stateKey, S(value)); },
+          configurable: true,
+          enumerable: true
+        });
+      } catch (_e) {}
+    }
     // legado 的 Book/BookChapter 只实现 RuleDataInterface(没有 getKey), 只有
     // BookSource 才有。但插件常做 `book.getKey ? book.getKey() : book.bookUrl` 式探测,
     // 因此按"主键即 bookUrl / 章节 url"补上 —— 与 `source.getKey()`（书源地址）
@@ -3129,6 +3193,9 @@ const JS_PRELUDE: &str = r#"(function (g) {
   // 相邻章节"来决定是否抓正文: NaN 落到 default 分支后直接把 result 清空,
   // 表现为"正文解析为空"。这里按 legado 的默认值补 0。
   var bookData = bc.book || {};
+  // 仅当宿主声明无书籍上下文时置为 null，其余场景保留可写对象约定。
+  var hasBook = Object.keys(bookData).length > 0;
+  var bookAbsent = !hasBook && (typeof g.__book_absent === 'function' ? !!g.__book_absent() : false);
   if (bookData.durChapterIndex === undefined || bookData.durChapterIndex === null) {
     bookData.durChapterIndex = 0;
   }
@@ -3145,7 +3212,7 @@ const JS_PRELUDE: &str = r#"(function (g) {
   if (chapterData.title === undefined || chapterData.title === null) {
     chapterData.title = '';
   }
-  g.book = withReadConfig(withVariables(bookData, 'bv:', 'bookUrl'));
+  g.book = bookAbsent ? null : withReadConfig(withVariables(bookData, 'bv:', 'bookUrl'));
   g.chapter = withVariables(chapterData, 'cv:', 'url');
   g.title = S(g.chapter.title);
 })(globalThis);
@@ -3398,6 +3465,12 @@ fn eval_js_inner_with_source(
         globals.set("__login_request", Func::new(|| { LOGIN_EFFECTS.with(|cell| cell.borrow_mut().login = true); }))?;
         globals.set("__last_response", Func::new(|| -> String {
             LAST_RESPONSE.with(|cell| cell.borrow().clone())
+                .unwrap_or_else(|| json!({"body": "", "code": 0, "url": "", "headers": {}}).to_string())
+        }))?;
+        // 当前响应优先使用宿主注入值，否则回退到最近响应。
+        globals.set("__base_response", Func::new(|| -> String {
+            BASE_RESPONSE.with(|cell| cell.borrow().clone())
+                .or_else(|| LAST_RESPONSE.with(|cell| cell.borrow().clone()))
                 .unwrap_or_else(|| json!({"body": "", "code": 0, "url": "", "headers": {}}).to_string())
         }))?;
         globals.set("__binary", Func::new(|op: String, raw: String| -> String {
@@ -3696,6 +3769,23 @@ fn eval_js_inner_with_source(
             "__store_get",
             Func::new(|key: String| -> Option<String> { store_get(&key) }),
         )?;
+        // book.bookUrl 作用域暂存原语。
+        globals.set(
+            "__book_scratch_get",
+            Func::new(|| -> Option<String> {
+                BOOK_SCRATCH.with(|cell| cell.borrow().clone().flatten())
+            }),
+        )?;
+        globals.set(
+            "__book_scratch_set",
+            Func::new(|value: String| {
+                BOOK_SCRATCH.with(|cell| {
+                    if let Some(inner) = cell.borrow_mut().as_mut() {
+                        *inner = Some(value);
+                    }
+                });
+            }),
+        )?;
         // `java.strToBytes` / `java.bytesToStr` 的字符集转换: 输入输出都是字节
         // 序列, 只有宿主能按指定 charset 正确编解码(GBK 等无法用 JS 内置 API 处理)。
         globals.set(
@@ -3756,6 +3846,11 @@ fn eval_js_inner_with_source(
             "__book_ctx",
             Func::new(move || -> String { book_json.clone() }),
         )?;
+        // 标记脚本是否无书籍上下文。
+        globals.set(
+            "__book_absent",
+            Func::new(|| -> bool { BOOK_ABSENT.with(|cell| cell.get()) }),
+        )?;
 
         let java_obj = Object::new(ctx.clone())?;
         java_obj.set(
@@ -3771,7 +3866,16 @@ fn eval_js_inner_with_source(
             Func::new(|| -> String { JS_DEVICE_ID.clone() }),
         )?;
         java_obj.set("getAndroidId", Func::new(|| -> String { JS_DEVICE_ID.clone() }))?;
-        java_obj.set("getWebViewUA", Func::new(|| -> String { DEFAULT_JS_USER_AGENT.to_string() }))?;
+        // 请求 UA 优先取书源 header。
+        let request_ua = source_info
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, value)| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| DEFAULT_JS_USER_AGENT.to_string());
+        java_obj.set("getUserAgent", Func::new(move || -> String { request_ua.clone() }))?;
+        java_obj.set("getWebViewUA", Func::new(|| -> String { WEBVIEW_JS_USER_AGENT.to_string() }))?;
         // deviceID is an iOS capability probe in shared book sources. Exposing
         // it here would select iOS-only paragraph-comment markup on desktop.
         // Legado 书源常用 `java.getContent()` 取当前页面内容(等同全局 `input`)
@@ -7597,6 +7701,147 @@ mod tests {
             .unwrap()
         });
         assert_eq!(out, b"65|133".to_vec());
+    }
+
+    /// 无书籍上下文时 book 应为 null。
+    #[test]
+    fn book_is_null_when_host_declares_no_book() {
+        let out = with_book_absent(|| {
+            eval_js(
+                "JSON.stringify({defined: typeof book !== 'undefined', truthy: !!book, isNull: book === null})",
+                "",
+                "",
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+            json!({"defined": true, "truthy": false, "isNull": true}),
+            "登录界面里的 book 必须是 null: {out}"
+        );
+
+        // 非登录场景保留 book 可写暂存约定。
+        let scratch = eval_js(
+            "book.bookUrl = 'data:;base64,AAAA'; JSON.stringify({truthy: !!book, url: book.bookUrl})",
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&scratch).unwrap(),
+            json!({"truthy": true, "url": "data:;base64,AAAA"}),
+            "非登录场景要保留可写暂存语义: {scratch}"
+        );
+
+        let context = JsBookContext {
+            book: json!({"bookUrl": "https://fixture.test/book/demo"}),
+            chapter: json!({}),
+        };
+        let out = with_book_context(Some(context), || {
+            eval_js(
+                "JSON.stringify({truthy: !!book, url: book.bookUrl, hasVariableApi: typeof book.getVariable})",
+                "",
+                "",
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+            json!({"truthy": true, "url": "https://fixture.test/book/demo", "hasVariableApi": "function"}),
+            "书籍上下文里 book 仍要是完整对象: {out}"
+        );
+    }
+
+    /// 请求 UA 与 WebView UA 应保持不同。
+    #[test]
+    fn java_user_agent_is_distinct_from_webview_ua() {
+        let out = eval_js(
+            "JSON.stringify({uaType: typeof java.getUserAgent(), \
+              ua: java.getUserAgent(), \
+              webview: java.getWebViewUA(), \
+              differs: java.getUserAgent() !== java.getWebViewUA()})",
+            "",
+            "",
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["uaType"], "string");
+        assert_eq!(value["differs"], true, "两个 UA 必须不同: {out}");
+        assert!(
+            value["ua"].as_str().unwrap().contains("Win"),
+            "请求 UA 应保持桌面标识: {out}"
+        );
+    }
+
+    /// `getStrResponse(null, null)` 返回当前响应。
+    #[test]
+    fn get_str_response_with_null_arguments_returns_current_response() {
+        let envelope = json!({
+            "body": r#"{"ok":true}"#,
+            "url": "https://api.example.test/search?page=1",
+            "code": 200,
+            "headers": {}
+        })
+        .to_string();
+        set_last_response(
+            &json!({"body": "首页 HTML", "url": "https://www.example.test/", "code": 200, "headers": {}})
+                .to_string(),
+        );
+        let out = with_base_response(&envelope, || {
+            eval_js(
+                "globalThis.__http = function () { throw new Error('不该发请求') }; \
+                 var r = java.getStrResponse(null, null); \
+                 JSON.stringify({code: r.code(), url: r.url(), body: r.body(), javaUrl: java.url})",
+                "{\"ok\":true}",
+                "https://api.example.test/search?page=1",
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+            json!({
+                "code": 200,
+                "url": "https://api.example.test/search?page=1",
+                "body": "{\"ok\":true}",
+                // 脚本内部换过响应槽位也不该影响 `java.url`。
+                "javaUrl": "https://api.example.test/search?page=1"
+            }),
+            "必须交回当前响应: {out}"
+        );
+    }
+
+    /// `startBrowser` 打开窗口前应剥离地址附加配置。
+    #[test]
+    fn start_browser_strips_url_options() {
+        let out = eval_js(
+            r#"
+            var seen = [];
+            globalThis.__await_external_window = function (u, t) {
+              seen.push(u);
+              return JSON.stringify({ok: true, url: u});
+            };
+            globalThis.__open_external_window = function (u, t) {
+              seen.push(u);
+              return JSON.stringify({ok: true});
+            };
+            var first = java.startBrowserAwait(
+              'https://example.test/login,\n    {"headers": {"User-Agent": "x"}}',
+              '登录账号', false);
+            java.startBrowser('https://example.test/logout, {"headers":{}}', '退出账号');
+            JSON.stringify({seen: seen, code: first.code()})
+            "#,
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+            json!({
+                "seen": ["https://example.test/login", "https://example.test/logout"],
+                "code": 200
+            }),
+            "URL 附加配置必须被剥离: {out}"
+        );
     }
 }
 

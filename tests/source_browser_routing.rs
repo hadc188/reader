@@ -106,10 +106,22 @@ fn start_browser_source() -> String {
     rest[..end].to_string()
 }
 
+/// 桩环境需要带上 prelude 里的 `stripUrlOption`。
+fn strip_url_option_source() -> String {
+    let full = include_str!("../src/parser/js.rs");
+    let start = full
+        .find("function stripUrlOption(url) {")
+        .expect("js.rs 里应存在 stripUrlOption 定义");
+    let rest = &full[start..];
+    let end = rest.find("\n  }").expect("stripUrlOption 应有收尾") + 4;
+    rest[..end].to_string()
+}
+
 /// 跑真实的 `startBrowser`，桩掉两个原生入口，返回 (走的路径, URL)。
 fn run_start_browser(url: &str, html: Option<&str>) -> (String, String) {
     let source = demo_source();
     let body = start_browser_source();
+    let strip = strip_url_option_source();
     // 用 JSON 序列化注入参数：直接拼 `Debug` 输出会在含引号/反斜杠时失真。
     let url_json = serde_json::to_string(url).expect("url");
     let html_json = match html {
@@ -129,6 +141,7 @@ var g = {{
 function S(v) {{ return v === undefined || v === null ? '' : String(v); }}
 var java = {{}};
 var J = java;
+{strip}
 {body}
 java.startBrowser(__urlIn, '标题', __htmlIn === null ? undefined : __htmlIn);
 __kind + '|' + __url
@@ -178,6 +191,17 @@ fn start_browser_non_http_stays_in_panel() {
 fn start_browser_empty_html_counts_as_no_html() {
     let (kind, _) = run_start_browser("https://example.test/a", Some(""));
     assert_eq!(kind, "external", "空字符串应视为没有内联 html");
+}
+
+/// 地址中的附加配置应在打开窗口前剥离。
+#[test]
+fn start_browser_strips_url_options() {
+    let (kind, url) = run_start_browser(
+        "https://example.test/login,\n    {\"headers\": {\"User-Agent\": \"x\"}}",
+        None,
+    );
+    assert_eq!(kind, "external");
+    assert_eq!(url, "https://example.test/login", "附加配置应被剥离: {url}");
 }
 
 // ---------------------------------------------------------------------------

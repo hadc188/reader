@@ -76,12 +76,20 @@ export interface ExploreActionOutcome {
   logs: string[]
 }
 
+/** 发现页分类的拉取结果；`showBrowser` 为脚本请求打开的窗口或面板。 */
+export interface ExploreBookResult {
+  books: SearchBook[]
+  showBrowser?: ShowBrowserRequest | null
+}
+
+export type ExploreBookResponse = ExploreBookResult | SearchBook[]
+
 /**
  * 获取探索发现的书本列表
  * 对应后端 /reader3/exploreBook 接口
  */
 export function exploreBook(params: ExploreBookParams) {
-  return post<SearchBook[]>('/exploreBook', params).then((r) => r.data)
+  return post<ExploreBookResponse>('/exploreBook', params).then((r) => r.data)
 }
 
 /**

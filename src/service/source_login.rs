@@ -30,7 +30,10 @@ fn string(value: &Value) -> String {
 
 fn evaluate(source: &BookSource, code: &str, values: &Map<String, Value>) -> anyhow::Result<String> {
     let bindings = HashMap::from([("result".to_string(), Value::Object(values.clone())), ("isLongClick".to_string(), Value::Bool(false))]);
-    eval_js_with_bindings(code, "", &source.book_source_url, &bindings)
+    // 登录界面没有书籍上下文，脚本中的 book 应为 null。
+    crate::parser::js::with_book_absent(|| {
+        eval_js_with_bindings(code, "", &source.book_source_url, &bindings)
+    })
 }
 
 /// Gson LENIENT 风格的宽容 JSON 预处理：给不带引号的对象 key 补引号。

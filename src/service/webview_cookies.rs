@@ -51,7 +51,26 @@ pub fn read_all(window: &tauri::WebviewWindow) -> anyhow::Result<Vec<CookieRecor
     let cookies = window
         .cookies()
         .map_err(|err| anyhow::anyhow!("读取 Cookie 失败: {err}"))?;
-    Ok(cookies
+    Ok(to_records(cookies))
+}
+
+/// 只读当前页面 URL 可见的 Cookie，对齐手机端 `CookieManager.getCookie(url)`。
+pub fn read_for_url(
+    window: &tauri::WebviewWindow,
+    page_url: &str,
+) -> anyhow::Result<Vec<CookieRecord>> {
+    let url = url::Url::parse(page_url.trim())
+        .map_err(|err| anyhow::anyhow!("页面地址无效: {err}"))?;
+    let cookies = window
+        .cookies_for_url(url)
+        .map_err(|err| anyhow::anyhow!("读取 Cookie 失败: {err}"))?;
+    Ok(to_records(cookies))
+}
+
+fn to_records(
+    cookies: Vec<tauri::webview::Cookie<'static>>,
+) -> Vec<CookieRecord> {
+    cookies
         .into_iter()
         .filter(|cookie| !cookie.name().is_empty())
         .map(|cookie| CookieRecord {
@@ -63,7 +82,41 @@ pub fn read_all(window: &tauri::WebviewWindow) -> anyhow::Result<Vec<CookieRecor
             secure: cookie.secure().unwrap_or(false),
             http_only: cookie.http_only().unwrap_or(false),
         })
-        .collect())
+        .collect()
+}
+
+/// 只保留窗口期间变化过、或书源 jar 原先没有的 Cookie，避免旧 WebView 会话覆盖新会话。
+pub fn filter_window_cookie_updates(
+    current: Vec<CookieRecord>,
+    window_before: &[CookieRecord],
+    jar_before: &[CookieRecord],
+) -> Vec<CookieRecord> {
+    use std::collections::HashMap;
+    let key = |cookie: &CookieRecord| {
+        let path = if cookie.path.starts_with('/') { cookie.path.clone() } else { "/".to_string() };
+        (cookie.name.clone(), path)
+    };
+    let before: HashMap<(String, String), &str> = window_before
+        .iter()
+        .map(|cookie| (key(cookie), cookie.value.as_str()))
+        .collect();
+    let in_jar: HashMap<(String, String), &str> = jar_before
+        .iter()
+        .map(|cookie| (key(cookie), cookie.value.as_str()))
+        .collect();
+    current
+        .into_iter()
+        .filter(|cookie| {
+            let key = key(cookie);
+            match before.get(&key) {
+                Some(previous) if *previous == cookie.value.as_str() => {
+                    // 值没变：只有在 jar 原先没有该项时才补录。
+                    !in_jar.contains_key(&key)
+                }
+                _ => true,
+            }
+        })
+        .collect()
 }
 
 /// 把书源 jar 里现有的 Cookie **注入窗口**（反向同步）。

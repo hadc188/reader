@@ -1141,6 +1141,15 @@ fn now_millis() -> i64 {
         .map(|value| value.as_millis() as i64)
         .unwrap_or(0)
 }
+/// 站点根域（eTLD+1）；IP 与 localhost 原样返回。
+pub(crate) fn cookie_site_root(host: &str) -> String {
+    let host = host.trim().trim_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+        return host;
+    }
+    crate::api::protocol::registrable_domain_from_host(&host)
+}
+
 impl BookService {
     pub fn new(http: HttpClient, parser: RuleEngine, cache: FileCache, storage_dir: &str) -> Self {
         let storage_dir = PathBuf::from(storage_dir);
@@ -1422,19 +1431,44 @@ impl BookService {
     pub async fn set_source_window_cookies(
         &self,
         source_url: &str,
+        page_url: Option<&str>,
         cookies: &[crate::service::webview_cookies::CookieRecord],
     ) -> Result<usize, String> {
         let context = self
             .http
             .source_context("default", source_url, None)
             .map_err(|e| e.to_string())?;
-        // 写入用的请求地址：作用域由 cookie 自己的 Domain 属性决定，这个 URL
-        // 只用于「host-only cookie 归属哪个 host」，所以取书源地址的 host。
-        let anchor = url::Url::parse(source_url.trim())
-            .or_else(|_| {
+        let parsed_source = url::Url::parse(source_url.trim()).ok();
+        let anchor = parsed_source
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(|| {
                 url::Url::parse(&format!("https://{}", source_url.trim().trim_start_matches('/')))
             })
             .map_err(|e| format!("书源地址无效: {e}"))?;
+        let source_host = parsed_source
+            .as_ref()
+            .and_then(|url| url.host_str())
+            .or_else(|| anchor.host_str())
+            .unwrap_or("")
+            .trim_matches('.')
+            .to_ascii_lowercase();
+        let source_is_url = parsed_source.is_some();
+        let source_root = if source_is_url {
+            cookie_site_root(&source_host)
+        } else {
+            String::new()
+        };
+        // 外站窗口不写回书源 jar。
+        if source_is_url {
+            if let Some(page) = page_url.and_then(|u| url::Url::parse(u.trim()).ok()) {
+                let page_root = page.host_str().map(cookie_site_root).unwrap_or_default();
+                if !page_root.is_empty() && !source_root.is_empty() && page_root != source_root {
+                    return Ok(0);
+                }
+            }
+        }
+        let scheme = anchor.scheme();
         let mut written = 0;
         for cookie in cookies {
             if cookie.name.is_empty() || cookie.name.chars().any(char::is_control) {
@@ -1443,27 +1477,51 @@ impl BookService {
             if cookie.value.chars().any(char::is_control) {
                 continue;
             }
-            // `Cookie.Domain` 有时带前导点（`.pili45.com`），那正是站点声明的作用域；
-            // 原样交给 `set_detailed`，不能再像早先那样 `trim_start_matches('.')`
-            // 后靠写入 URL 猜作用域 —— 那会把 `cf_clearance` 钉成 host-only。
-            let domain = cookie.domain.trim().to_string();
-            // 没有 Domain 属性的 host-only cookie：没有 host 就无从归属，跳过。
-            if domain.is_empty() && cookie.path.is_empty() {
+            let raw_domain = cookie.domain.trim();
+            let domain = raw_domain
+                .trim_start_matches('.')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            let host = if domain.is_empty() {
+                source_host.clone()
+            } else {
+                domain.clone()
+            };
+            if host.is_empty() {
                 continue;
             }
+            // 只回收书源同站 Cookie。
+            if !source_root.is_empty() {
+                let cookie_root = cookie_site_root(&host);
+                if !cookie_root.is_empty() && cookie_root != source_root {
+                    continue;
+                }
+            }
             let path = if cookie.path.starts_with('/') { cookie.path.clone() } else { "/".to_string() };
-            // 空值代表站点删除了该 Cookie（退出登录）：从 jar 移除同名项，
-            // 而不是写一个空值进去。
+            // 空值代表删除 Cookie。
             if cookie.value.trim().is_empty() {
-                let Ok(url) = url::Url::parse(&format!(
-                    "https://{}{}",
-                    domain.trim_start_matches('.').trim_start_matches('.'),
-                    path
-                )) else {
+                let Ok(url) = url::Url::parse(&format!("https://{host}{path}")) else {
                     continue;
                 };
                 let _ = context.session.cookies.remove(&url, &cookie.name);
                 continue;
+            }
+            // 根域存为域级，子域按 host-only 存。
+            let is_ip = host.parse::<std::net::IpAddr>().is_ok();
+            let domain_cookie = raw_domain.starts_with('.')
+                || (!is_ip && host == cookie_site_root(&host) && host.contains('.'));
+            let stored_domain = if domain_cookie {
+                format!(".{host}")
+            } else {
+                host.clone()
+            };
+            let cookie_anchor = url::Url::parse(&format!("{scheme}://{host}{path}"))
+                .unwrap_or_else(|_| anchor.clone());
+            // 写入域级 Cookie 前清掉书源地址下同名旧项。
+            if domain_cookie && !source_host.is_empty() {
+                if let Ok(cleanup_url) = url::Url::parse(&format!("{scheme}://{source_host}{path}")) {
+                    let _ = context.session.cookies.remove(&cleanup_url, &cookie.name);
+                }
             }
             if context
                 .session
@@ -1471,11 +1529,11 @@ impl BookService {
                 .set_detailed(
                     &cookie.name,
                     &cookie.value,
-                    &domain,
+                    &stored_domain,
                     &path,
                     cookie.secure,
                     cookie.http_only,
-                    &anchor,
+                    &cookie_anchor,
                 )
                 .is_ok()
             {

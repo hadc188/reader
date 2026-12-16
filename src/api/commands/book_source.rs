@@ -384,17 +384,25 @@ async fn sync_login_window_cookies(
     let Some(window) = app.get_webview_window("source-link") else {
         return;
     };
-    let cookies = match crate::service::webview_cookies::read_all(&window) {
-        Ok(cookies) => cookies,
-        Err(err) => {
-            tracing::debug!(%err, "读取登录窗口 Cookie 失败（窗口可能已关闭）");
+    let page_url = window.url().ok().map(|url| url.to_string());
+    let cookies = match page_url
+        .as_deref()
+        .and_then(|url| crate::service::webview_cookies::read_for_url(&window, url).ok())
+        .or_else(|| crate::service::webview_cookies::read_all(&window).ok())
+    {
+        Some(cookies) => cookies,
+        None => {
+            tracing::debug!("读取登录窗口 Cookie 失败（窗口可能已关闭）");
             return;
         }
     };
     if cookies.is_empty() {
         return;
     }
-    match service.set_source_window_cookies(source_url, &cookies).await {
+    match service
+        .set_source_window_cookies(source_url, page_url.as_deref(), &cookies)
+        .await
+    {
         Ok(0) => {}
         Ok(count) => tracing::info!(count, "已把登录窗口 Cookie 同步到书源"),
         Err(err) => tracing::warn!(%err, "同步登录窗口 Cookie 失败"),
@@ -756,19 +764,30 @@ pub async fn open_external_window(
     // 注意这里的写入发生在 `build()` 之后、页面开始请求**之前**——
     // `set_cookie` 是同步的 WebView2 `AddOrUpdateCookie`，不涉及消息泵，
     // 所以不会像 `cookies()` 那样在导航回调里死锁。
+    // 打开窗口时的 Cookie 基线，用于关闭时只回写发生变化的项。
+    let mut window_cookie_baseline: Vec<crate::service::webview_cookies::CookieRecord> = Vec::new();
+    let mut jar_cookie_baseline: Vec<crate::service::webview_cookies::CookieRecord> = Vec::new();
     if let Some(source_url) = book_source_url.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
-        let existing = state
-            .book_service
-            .source_session_cookies(source_url)
-            .await
-            .unwrap_or_default();
-        if !existing.is_empty() {
-            match crate::service::webview_cookies::write_into_window(&window, &existing) {
-                Ok(count) => tracing::debug!(count, "已把书源 Cookie 注入验证窗口"),
-                Err(err) => tracing::debug!(%err, "向验证窗口注入 Cookie 失败"),
+        // 外站链接不注入书源会话。
+        if urls_share_site(source_url, &url) {
+            let existing = state
+                .book_service
+                .source_session_cookies(source_url)
+                .await
+                .unwrap_or_default();
+            jar_cookie_baseline = existing.clone();
+            if !existing.is_empty() {
+                match crate::service::webview_cookies::write_into_window(&window, &existing) {
+                    Ok(count) => tracing::debug!(count, "已把书源 Cookie 注入验证窗口"),
+                    Err(err) => tracing::debug!(%err, "向验证窗口注入 Cookie 失败"),
+                }
             }
+            window_cookie_baseline =
+                crate::service::webview_cookies::read_all(&window).unwrap_or_default();
         }
     }
+    let window_cookie_baseline = Arc::new(window_cookie_baseline);
+    let jar_cookie_baseline = Arc::new(jar_cookie_baseline);
 
     // ── 等待方唤醒 ─────────────────────────────────────────────────────
     //
@@ -842,8 +861,15 @@ pub async fn open_external_window(
                 }
                 api.prevent_close();
 
-                // Cookie 这条是同步的（wry 内部自己泵消息），先取。
-                let cookies = match crate::service::webview_cookies::read_all(&watched) {
+                // destroy 前取页面 URL，用于按 URL 读 Cookie 和判断同站。
+                let page_url_for_close = watched.url().map(|u| u.to_string()).unwrap_or_default();
+                // 只读当前页面 URL 可见的 Cookie。
+                let cookies = match crate::service::webview_cookies::read_for_url(
+                    &watched,
+                    &page_url_for_close,
+                )
+                .or_else(|_| crate::service::webview_cookies::read_all(&watched))
+                {
                     Ok(cookies) => std::sync::Arc::new(cookies),
                     Err(err) => {
                         tracing::warn!(%err, "读取登录窗口 Cookie 失败");
@@ -864,6 +890,9 @@ pub async fn open_external_window(
                 let closing = watched.clone();
                 let cookies_for_read = std::sync::Arc::clone(&cookies);
                 let wake_for_read = std::sync::Arc::clone(&wake_slot);
+                let window_before_for_read = std::sync::Arc::clone(&window_cookie_baseline);
+                let jar_before_for_read = std::sync::Arc::clone(&jar_cookie_baseline);
+                let page_url_for_async = page_url_for_close.clone();
                 let spawned = crate::service::webview_cookies::read_local_storage_async(
                     &watched,
                     move |storage| {
@@ -874,16 +903,19 @@ pub async fn open_external_window(
                         let _ = closing.destroy();
                         let cookies = std::sync::Arc::try_unwrap(cookies_for_read)
                             .unwrap_or_else(|shared| shared.as_ref().clone());
-                        let page_url = closing.url().map(|u| u.to_string()).unwrap_or_default();
+                        let page_url = page_url_for_async.clone();
                         let wake = wake_for_read
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .take()
-                            .map(|panel_id| (panel_id, page_url));
+                            .map(|panel_id| (panel_id, page_url.clone()));
                         persist_window_session(
                             service_for_read,
                             target_for_read,
+                            page_url,
                             cookies,
+                            window_before_for_read.as_ref().clone(),
+                            jar_before_for_read.as_ref().clone(),
                             storage,
                             wake,
                         );
@@ -891,19 +923,22 @@ pub async fn open_external_window(
                 );
                 if let Err(err) = spawned {
                     tracing::warn!(%err, "读取登录窗口 localStorage 失败");
-                    let page_url = watched.url().map(|u| u.to_string()).unwrap_or_default();
                     let _ = watched.destroy();
+                    let page_url = page_url_for_close;
                     let fallback = std::sync::Arc::try_unwrap(cookies)
                         .unwrap_or_else(|shared| shared.as_ref().clone());
                     let wake = wake_slot
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .take()
-                        .map(|panel_id| (panel_id, page_url));
+                        .map(|panel_id| (panel_id, page_url.clone()));
                     persist_window_session(
                         Arc::clone(&service),
                         source_url.clone(),
+                        page_url,
                         fallback,
+                        window_cookie_baseline.as_ref().clone(),
+                        jar_cookie_baseline.as_ref().clone(),
                         Vec::new(),
                         wake,
                     );
@@ -915,6 +950,19 @@ pub async fn open_external_window(
     Ok(ApiResponse::ok(()))
 }
 
+/// 两个 URL 是否属于同一站点；非 URL 书源标识保持原行为。
+fn urls_share_site(source_url: &str, page_url: &str) -> bool {
+    let root = |raw: &str| -> Option<String> {
+        let parsed = url::Url::parse(raw.trim()).ok()?;
+        let host = parsed.host_str()?.to_string();
+        Some(crate::service::book_service::cookie_site_root(&host))
+    };
+    match (root(source_url), root(page_url)) {
+        (Some(left), Some(right)) if !left.is_empty() && !right.is_empty() => left == right,
+        _ => true,
+    }
+}
+
 /// 把独立窗口收到的 Cookie / localStorage 写回书源会话。
 ///
 /// `wake_await` 非空时，写回**完成之后**唤醒阻塞中的书源脚本
@@ -923,7 +971,10 @@ pub async fn open_external_window(
 fn persist_window_session(
     service: Arc<crate::service::book_service::BookService>,
     source_url: String,
+    page_url: String,
     cookies: Vec<crate::service::webview_cookies::CookieRecord>,
+    window_cookie_baseline: Vec<crate::service::webview_cookies::CookieRecord>,
+    jar_cookie_baseline: Vec<crate::service::webview_cookies::CookieRecord>,
     storage: Vec<(String, String)>,
     wake_await: Option<(String, String)>,
 ) {
@@ -935,13 +986,26 @@ fn persist_window_session(
         return;
     }
     tauri::async_runtime::spawn(async move {
-        if !storage.is_empty() {
-            service.set_source_window_storage(&source_url, &storage).await;
-        }
-        match service.set_source_window_cookies(&source_url, &cookies).await {
-            Ok(0) => tracing::warn!("登录窗口未产生可写入的 Cookie"),
-            Ok(count) => tracing::info!(count, "已把登录窗口的 Cookie 写回书源"),
-            Err(err) => tracing::warn!(%err, "写入书源 Cookie 失败"),
+        // 外站窗口不回写 Cookie / localStorage。
+        if urls_share_site(&source_url, &page_url) {
+            if !storage.is_empty() {
+                service.set_source_window_storage(&source_url, &storage).await;
+            }
+            let cookies = crate::service::webview_cookies::filter_window_cookie_updates(
+                cookies,
+                &window_cookie_baseline,
+                &jar_cookie_baseline,
+            );
+            match service
+                .set_source_window_cookies(&source_url, Some(&page_url), &cookies)
+                .await
+            {
+                Ok(0) => tracing::warn!("登录窗口未产生可写入的 Cookie"),
+                Ok(count) => tracing::info!(count, "已把登录窗口的 Cookie 写回书源"),
+                Err(err) => tracing::warn!(%err, "写入书源 Cookie 失败"),
+            }
+        } else {
+            tracing::debug!("窗口位于外站，跳过 Cookie/localStorage 回收");
         }
         // **写回之后**才唤醒等待方，保证脚本读到的是刚写进去的会话。
         if let Some((panel_id, page_url)) = wake_await {

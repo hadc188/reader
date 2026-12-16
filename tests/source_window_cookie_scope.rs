@@ -19,7 +19,16 @@
 //!
 //! 修法：`SourceCookieJar::set_detailed` 用 `cookie::Cookie` 显式带 Domain，
 //! 走 `CookieStore::insert_raw`，作用域被正确记录。
-use reader_rust::crawler::source_session::SourceCookieJar;
+use reader_rust::{
+    crawler::{http_client::HttpClient, source_session::SourceCookieJar},
+    model::book_source::BookSource,
+    parser::{js::eval_js, rule_engine::RuleEngine},
+    service::{
+        book_service::BookService,
+        webview_cookies::CookieRecord,
+    },
+    storage::cache::file_cache::FileCache,
+};
 use url::Url;
 
 fn jar() -> SourceCookieJar {
@@ -120,4 +129,108 @@ fn multiple_cookies_are_joined() {
     let got = jar.get(&Url::parse("https://www.pili45.com").unwrap());
     assert!(got.contains("cf_clearance=tok"), "实际: {got}");
     assert!(got.contains("__cf_bm=bm"), "实际: {got}");
+}
+
+fn record(name: &str, value: &str, domain: &str, path: &str, http_only: bool) -> CookieRecord {
+    CookieRecord {
+        name: name.to_string(),
+        value: value.to_string(),
+        domain: domain.to_string(),
+        path: path.to_string(),
+        secure: true,
+        http_only,
+    }
+}
+
+/// 同站过滤、域级恢复与子域 host-only。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn window_cookie_sync_filters_foreign_domains_and_keeps_subdomain_scope() {
+    let root = std::env::temp_dir().join(format!("reader-cookie-sync-{}", uuid::Uuid::new_v4()));
+    let service = BookService::new(
+        HttpClient::new(5, None).unwrap(),
+        RuleEngine::new().unwrap(),
+        FileCache::new(root.join("cache")),
+        root.to_str().unwrap(),
+    );
+    let source = BookSource {
+        book_source_url: "https://www.example.com/novel".into(),
+        ..Default::default()
+    };
+    let read = |code: &str| {
+        service
+            .source_scope("default", &source, || eval_js(code, "", ""))
+            .unwrap()
+            .unwrap()
+    };
+    read("cookie.setCookie('https://www.example.com/novel','PHPSESSID=jar-valid; Path=/')");
+
+    // 外站窗口不回写。
+    let foreign_page_cookies = vec![
+        record("PHPSESSID", "stale-webview", "example.com", "/", true),
+        record("logged_in", "no", "other.example.org", "/", true),
+    ];
+    let written = service
+        .set_source_window_cookies(
+            "https://www.example.com/novel",
+            Some("https://other.example.org/issues"),
+            &foreign_page_cookies,
+        )
+        .await
+        .unwrap();
+    assert_eq!(written, 0, "外站页面关闭不应回写书源 Cookie");
+    let cookie = read("cookie.getCookie('https://www.example.com/')");
+    assert!(cookie.contains("PHPSESSID=jar-valid"), "实际: {cookie}");
+    assert!(!cookie.contains("logged_in") && !cookie.contains("stale-webview"));
+
+    // 同站窗口过滤外站 Cookie。
+    let login_cookies = vec![
+        record("PHPSESSID", "new-session", "example.com", "/", true),
+        record("terms", "ok", "accounts.example.com", "/", false),
+        record("_octo", "gh", "other.example.org", "/", false),
+    ];
+    let written = service
+        .set_source_window_cookies(
+            "https://www.example.com/novel",
+            Some("https://accounts.example.com/login"),
+            &login_cookies,
+        )
+        .await
+        .unwrap();
+    assert_eq!(written, 2);
+    let cookie = read("cookie.getCookie('https://www.example.com/')");
+    assert!(cookie.contains("PHPSESSID=new-session"), "实际: {cookie}");
+    assert!(!cookie.contains("_octo") && !cookie.contains("terms=ok"));
+    let accounts = read("cookie.getCookie('https://accounts.example.com/')");
+    assert!(accounts.contains("terms=ok"), "实际: {accounts}");
+    assert!(accounts.contains("PHPSESSID=new-session"), "域级会话应对子域可见: {accounts}");
+    let nested = read("cookie.getCookie('https://m.accounts.example.com/')");
+    assert!(!nested.contains("terms=ok"), "accounts 的 host-only Cookie 不应升级成域级: {nested}");
+}
+
+/// 未变化的旧 Cookie 不回写覆盖新会话。
+#[test]
+fn unchanged_stale_window_cookie_is_not_written_back_over_newer_jar_cookie() {
+    let window_before = vec![record("PHPSESSID", "old-webview", "example.com", "/", true)];
+    let jar_before = vec![record("PHPSESSID", "new-jar", "www.example.com", "/", true)];
+    let current = vec![
+        record("PHPSESSID", "old-webview", "example.com", "/", true),
+        record("fresh_cookie", "v", "example.com", "/", false),
+    ];
+    let kept = reader_rust::service::webview_cookies::filter_window_cookie_updates(
+        current,
+        &window_before,
+        &jar_before,
+    );
+    let names: Vec<&str> = kept.iter().map(|cookie| cookie.name.as_str()).collect();
+    assert_eq!(names, vec!["fresh_cookie"]);
+
+    // 值变化时必须回收新会话。
+    let logged_in = vec![record("PHPSESSID", "brand-new", "example.com", "/", true)];
+    let kept = reader_rust::service::webview_cookies::filter_window_cookie_updates(
+        logged_in,
+        &window_before,
+        &jar_before,
+    );
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].value, "brand-new");
 }

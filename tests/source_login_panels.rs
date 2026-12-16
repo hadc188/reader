@@ -186,3 +186,32 @@ async fn unknown_control_types_are_skipped_instead_of_failing() {
     assert_eq!(fields[1]["type"], "label", "类型名大小写不敏感");
     assert!(view["values"].get("奇怪控件").is_none());
 }
+
+/// 登录表单的 `result` 支持 `result.get(...)`。
+#[tokio::test]
+async fn login_result_supports_java_map_get() {
+    let (service, _) = service();
+    let source = book_source_from_value(json!({
+        "bookSourceUrl":format!("聚合测试Map{}", uuid::Uuid::new_v4()), "bookSourceName":"Map",
+        "loginUi":[{"name":"书源设置","type":"text"},{"name":"恢复","type":"button","action":"backupRestore()"}],
+        "loginUrl":r#"
+            function backupRestore() {
+                let v = String(result.get("书源设置") || "").trim()
+                let missing = result.get("不存在")
+                source.setVariable([
+                    v,
+                    missing === null ? "null" : typeof missing,
+                    result.containsKey("书源设置"),
+                    result.size(),
+                    Object.keys(result).indexOf("get") === -1
+                ].join("|"))
+            }
+        "#
+    })).unwrap();
+    let values = serde_json::Map::from_iter([("书源设置".to_string(), json!("fixture-json"))]);
+    service.run_source_login(&source, Some("button:1".into()), Some(values)).await.unwrap();
+    assert_eq!(
+        read(&service, &source, "source.getVariable()"),
+        "fixture-json|null|true|1|true"
+    );
+}

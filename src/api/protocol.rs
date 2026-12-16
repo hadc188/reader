@@ -2313,7 +2313,7 @@ window.addEventListener("message", function (event) {{
 /// 「不引入运行时下载依赖」的前提冲突)。表外的多标签后缀会被当成普通域名,
 /// 例如 `www.abc.co.nz` 与 `evil.co.nz` 都会被折叠成 `co.nz` 而**误判为同站** ——
 /// 因此调用方不得把「同站」当作安全边界, 见 `set_panel_cookie` 的说明。
-fn registrable_domain_from_host(host: &str) -> String {
+pub(crate) fn registrable_domain_from_host(host: &str) -> String {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     let parts: Vec<&str> = host.split('.').filter(|part| !part.is_empty()).collect();
     if parts.len() < 2 {

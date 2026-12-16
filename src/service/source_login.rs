@@ -29,7 +29,14 @@ fn string(value: &Value) -> String {
 }
 
 fn evaluate(source: &BookSource, code: &str, values: &Map<String, Value>) -> anyhow::Result<String> {
-    let bindings = HashMap::from([("result".to_string(), Value::Object(values.clone())), ("isLongClick".to_string(), Value::Bool(false))]);
+    let bindings = HashMap::from([
+        ("isLongClick".to_string(), Value::Bool(false)),
+        // legado 登录表单的 result 是 Java Map，脚本会调用 result.get(...)。
+        (
+            "result".to_string(),
+            crate::parser::js::map_binding(&Value::Object(values.clone())),
+        ),
+    ]);
     // 登录界面没有书籍上下文，脚本中的 book 应为 null。
     crate::parser::js::with_book_absent(|| {
         eval_js_with_bindings(code, "", &source.book_source_url, &bindings)

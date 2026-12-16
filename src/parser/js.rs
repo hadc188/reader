@@ -602,6 +602,16 @@ pub fn elements_binding(values: &[serde_json::Value]) -> JsonValue {
     ))
 }
 
+/// legado Java `Map` 语义绑定（登录面板的 `result` 支持 `get/put/...`）。
+pub const MAP_BINDING_PREFIX: &str = "@map:";
+
+pub fn map_binding(value: &JsonValue) -> JsonValue {
+    JsonValue::String(format!(
+        "{MAP_BINDING_PREFIX}{}",
+        serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string())
+    ))
+}
+
 pub fn eval_js_with_bindings(
     script: &str,
     input: &str,
@@ -4154,6 +4164,39 @@ fn eval_js_inner_with_source(
                     let js_value = eval_script(
                         ctx.clone(),
                         &format!("__wrapElements(JSON.parse({literal}))"),
+                    )?;
+                    globals.set(key.as_str(), js_value)?;
+                    continue;
+                }
+                // `@map:`：登录表单 `result` 按 Java Map 包装，补不可枚举 Map 方法。
+                if let Some(raw) = value.as_str().filter(|raw| raw.starts_with(MAP_BINDING_PREFIX))
+                {
+                    let literal = raw.trim_start_matches(MAP_BINDING_PREFIX);
+                    let encoded = serde_json::to_string(literal).unwrap_or_else(|_| "\"{}\"".to_string());
+                    let js_value = eval_script(
+                        ctx.clone(),
+                        &format!(
+                            "(function () {{\n\
+                             var m = JSON.parse({encoded});\n\
+                             if (!m || typeof m !== 'object') m = {{}};\n\
+                             function def(name, fn) {{\n\
+                               Object.defineProperty(m, name, {{ value: fn, enumerable: false, writable: true, configurable: true }});\n\
+                             }}\n\
+                             function key(k) {{ return k === null || k === undefined ? '' : String(k); }}\n\
+                             function has(k) {{ return Object.prototype.hasOwnProperty.call(m, k); }}\n\
+                             def('get', function (k) {{ k = key(k); return has(k) ? m[k] : null; }});\n\
+                             def('put', function (k, v) {{ k = key(k); var old = has(k) ? m[k] : null; m[k] = v; return old; }});\n\
+                             def('remove', function (k) {{ k = key(k); var old = has(k) ? m[k] : null; delete m[k]; return old; }});\n\
+                             def('containsKey', function (k) {{ return has(key(k)); }});\n\
+                             def('getOrDefault', function (k, d) {{ k = key(k); return has(k) ? m[k] : d; }});\n\
+                             def('size', function () {{ return Object.keys(m).length; }});\n\
+                             def('isEmpty', function () {{ return Object.keys(m).length === 0; }});\n\
+                             def('keySet', function () {{ return Object.keys(m); }});\n\
+                             def('values', function () {{ return Object.keys(m).map(function (k) {{ return m[k]; }}); }});\n\
+                             def('toString', function () {{ return JSON.stringify(m); }});\n\
+                             return m;\n\
+                             }})()"
+                        ),
                     )?;
                     globals.set(key.as_str(), js_value)?;
                     continue;

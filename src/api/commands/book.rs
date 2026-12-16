@@ -5,14 +5,13 @@ use crate::model::{book::Book, book_chapter::BookChapter, book_source::BookSourc
 use crate::service::book_service::BookService;
 use crate::service::local_epub_book::{
     is_local_epub_origin, is_local_epub_url, LocalEpubBookService, LOCAL_EPUB_ORIGIN,
-    MAX_EPUB_UPLOAD_BYTES,
 };
 use crate::service::local_pdf_book::{
-    is_local_pdf_origin, is_local_pdf_url, LocalPdfBookService, MAX_PDF_UPLOAD_BYTES,
+    is_local_pdf_origin, is_local_pdf_url, LocalPdfBookService,
 };
 use crate::service::local_txt_book::{
     is_local_txt_origin, is_local_txt_url, LocalTxtBookService, RebuiltTxtToc, TxtTocRule,
-    LOCAL_TXT_ORIGIN, MAX_TXT_UPLOAD_BYTES,
+    LOCAL_TXT_ORIGIN,
 };
 use crate::service::local_txt_default_rules::default_txt_toc_rules;
 use crate::util::text::{normalize_source_url, repair_encoded_url};
@@ -1515,17 +1514,13 @@ pub async fn upload_txt_book(
     request: tauri::ipc::Request<'_>,
 ) -> Result<ApiResponse<Value>, AppError> {
     let user_ns = "default";
-    // 顺序与改动前一致：先校验大小，再解文件名。
-    // `decode_header_file_name` 会因缺 header/空名报错，若放在大小校验之前，
-    // "超大文件 + 坏文件名"的报错文案就会与原实现不同。
+    // 先解 body 再解文件名，保持原有的报错优先级。
     let file = decode_upload_body(request.body())?;
-    if file.len() > MAX_TXT_UPLOAD_BYTES {
-        return Err(AppError::BadRequest("TXT 文件不能超过 50MB".to_string()));
-    }
     let file_name = decode_header_file_name(&request)?;
+    // TXT 解析在 blocking 池执行。
     let book = state
         .local_txt_book_service
-        .import_txt_book(&user_ns, &file_name, &file)
+        .import_txt_book_owned(&user_ns, &file_name, file.into_owned())
         .await?;
     let saved = state.book_service.save_book(&user_ns, book).await?;
     Ok(ApiResponse::ok(
@@ -1540,9 +1535,6 @@ pub async fn upload_epub_book(
 ) -> Result<ApiResponse<Value>, AppError> {
     let user_ns = "default";
     let file = decode_upload_body(request.body())?;
-    if file.len() > MAX_EPUB_UPLOAD_BYTES {
-        return Err(AppError::BadRequest("EPUB 文件不能超过 80MB".to_string()));
-    }
     let file_name = decode_header_file_name(&request)?;
     let book = state
         .local_epub_book_service
@@ -1561,9 +1553,6 @@ pub async fn upload_pdf_book(
 ) -> Result<ApiResponse<Value>, AppError> {
     let user_ns = "default";
     let file = decode_upload_body(request.body())?;
-    if file.len() > MAX_PDF_UPLOAD_BYTES {
-        return Err(AppError::BadRequest("PDF 文件不能超过 100MB".to_string()));
-    }
     let file_name = decode_header_file_name(&request)?;
     let book = state
         .local_pdf_book_service
@@ -1709,103 +1698,111 @@ pub async fn import_local_book_folder(
         ));
     }
 
-    let mut results = Vec::with_capacity(files.len());
+    // 逐本解析并记录失败项，最后统一写入一次书架。
+    let mut parsed: Vec<(String, Result<Book, String>)> = Vec::with_capacity(files.len());
     for file in files {
         let path = file.relative.clone();
-        let result = import_local_book_from_path(
+        let result = parse_local_book_from_path(
             &state,
             &user_ns,
             &file.path,
             Some(&file.relative),
         )
         .await;
-        match result {
-            Ok(book) => results.push(ImportLocalBookFolderFile {
-                path,
-                book: Some(book),
-                error: None,
-            }),
-            Err(error) => results.push(ImportLocalBookFolderFile {
-                path,
-                book: None,
-                error: Some(error.to_string()),
-            }),
-        }
+        parsed.push((path, result.map_err(|error| error.to_string())));
     }
+
+    let ok_books: Vec<Book> = parsed
+        .iter()
+        .filter_map(|(_, result)| result.as_ref().ok().cloned())
+        .collect();
+    let saved = if ok_books.is_empty() {
+        Ok(Vec::new())
+    } else {
+        state
+            .book_service
+            .save_local_books_batch(&user_ns, ok_books.clone())
+            .await
+    };
+
+    let results = match saved {
+        Ok(saved) => {
+            let mut saved_iter = saved.into_iter();
+            parsed
+                .into_iter()
+                .map(|(path, result)| match result {
+                    Ok(_) => ImportLocalBookFolderFile {
+                        path,
+                        book: saved_iter.next(),
+                        error: None,
+                    },
+                    Err(error) => ImportLocalBookFolderFile {
+                        path,
+                        book: None,
+                        error: Some(error),
+                    },
+                })
+                .collect()
+        }
+        Err(error) => {
+            // 批量保存失败时清理已写入的本地书文件。
+            let _ = cleanup_local_book_files(&state, &user_ns, &ok_books, |_, _| {}).await;
+            let message = error.to_string();
+            parsed
+                .into_iter()
+                .map(|(path, result)| ImportLocalBookFolderFile {
+                    path,
+                    book: None,
+                    error: Some(match result {
+                        Ok(_) => message.clone(),
+                        Err(error) => error,
+                    }),
+                })
+                .collect()
+        }
+    };
     Ok(ApiResponse::ok(results))
 }
 
-async fn import_local_book_from_path(
+/// 解析本地书并写入书库目录，不写书架。
+async fn parse_local_book_from_path(
     state: &AppState,
     user_ns: &str,
     path: &Path,
     identity: Option<&str>,
 ) -> Result<Book, AppError> {
-    let extension = local_book_extension(&path)
+    let extension = local_book_extension(path)
         .ok_or_else(|| AppError::BadRequest("只支持导入 TXT、EPUB 或 PDF 文件".to_string()))?;
-    let limit = match extension {
-        "txt" => MAX_TXT_UPLOAD_BYTES,
-        "epub" => MAX_EPUB_UPLOAD_BYTES,
-        "pdf" => MAX_PDF_UPLOAD_BYTES,
-        _ => unreachable!(),
-    };
-    let size = fs::metadata(&path)
-        .await
-        .map_err(|error| AppError::Internal(error.into()))?
-        .len();
-    if size > limit as u64 {
-        return Err(AppError::BadRequest(format!(
-            "{} 文件不能超过 {}MB",
-            extension.to_ascii_uppercase(),
-            limit / 1024 / 1024
-        )));
-    }
-    let bytes = fs::read(&path)
-        .await
-        .map_err(|error| AppError::Internal(error.into()))?;
-    if bytes.len() > limit {
-        return Err(AppError::BadRequest(format!(
-            "{} 文件不能超过 {}MB",
-            extension.to_ascii_uppercase(),
-            limit / 1024 / 1024
-        )));
-    }
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| AppError::BadRequest("文件名无效".to_string()))?;
-    let parsed = match extension {
-        "txt" => state
-            .local_txt_book_service
-            .import_txt_book_with_identity(user_ns, file_name, identity, &bytes)
-            .await,
-        "epub" => state
-            .local_epub_book_service
-            .import_epub_book_with_identity(user_ns, file_name, identity, &bytes)
-            .await,
-        "pdf" => state
-            .local_pdf_book_service
-            .import_pdf_book_with_identity(user_ns, file_name, identity, &bytes)
-            .await,
-        _ => unreachable!(),
-    };
-    let book = match parsed {
-        Ok(book) => book,
-        Err(error) => return Err(error),
-    };
-    let parsed_book = book.clone();
-    match state.book_service.save_book(user_ns, book).await {
-        Ok(saved) => Ok(saved),
-        Err(error) => {
-            let _ = cleanup_local_book_files(
-                state,
-                user_ns,
-                std::slice::from_ref(&parsed_book),
-                |_, _| {},
-            )
-            .await;
-            Err(error)
+    match extension {
+        // TXT 读入内存交给 blocking 池解析；EPUB/PDF 直接按文件导入。
+        "txt" => {
+            let bytes = fs::read(path)
+                .await
+                .map_err(|error| AppError::Internal(error.into()))?;
+            state
+                .local_txt_book_service
+                .import_txt_book_owned_with_identity(user_ns, file_name, identity, bytes)
+                .await
         }
+        "epub" => {
+            state
+                .local_epub_book_service
+                .import_epub_book_from_path_with_identity(user_ns, file_name, identity, path)
+                .await
+        }
+        "pdf" => {
+            state
+                .local_pdf_book_service
+                .import_pdf_book_from_path_with_identity(user_ns, file_name, identity, path)
+                .await
+        }
+        _ => Err(AppError::BadRequest(
+            "只支持导入 TXT、EPUB 或 PDF 文件".to_string(),
+        )),
     }
 }
 

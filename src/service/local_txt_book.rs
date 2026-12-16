@@ -14,7 +14,6 @@ use tokio::fs;
 
 pub const LOCAL_TXT_ORIGIN: &str = "local-txt";
 pub const LOCAL_TXT_ORIGIN_NAME: &str = "本地 TXT";
-pub const MAX_TXT_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
 const LOCAL_BOOK_DIR: &str = "local_books";
 const LOCAL_TXT_HASH_LEN: usize = 32;
 const TXT_TOC_RULE_NAMESPACE: &str = "settings";
@@ -228,16 +227,91 @@ pub fn parse_txt_chapter_ranges_with_rules(
 }
 
 pub fn decode_txt_bytes(bytes: &[u8]) -> String {
+    decode_txt_bytes_borrowed(bytes).into_owned()
+}
+
+/// 解码 TXT 字节；合法 UTF-8 直接借用，其余按 BOM/GB18030 解码。
+pub fn decode_txt_bytes_borrowed(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+        return Cow::Owned(String::from_utf8_lossy(&bytes[3..]).into_owned());
     }
     match std::str::from_utf8(bytes) {
-        Ok(value) => value.to_string(),
+        Ok(value) => Cow::Borrowed(value),
         Err(_) => {
             let (decoded, _, _) = GB18030.decode(bytes);
-            decoded.into_owned()
+            decoded
         }
     }
+}
+
+struct PreparedTxtImport {
+    book_url: String,
+    index: StoredTxtIndex,
+    index_json: String,
+    text_bytes: Vec<u8>,
+}
+
+/// TXT 导入的纯计算部分，由 blocking 池执行。
+fn prepare_txt_import(
+    user_ns: &str,
+    identity: Option<&str>,
+    safe_file_name: &str,
+    bytes: Vec<u8>,
+    rules: &[TxtTocRule],
+) -> Result<PreparedTxtImport, AppError> {
+    let byte_len = bytes.len();
+    let has_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+    let decoded = decode_txt_bytes_borrowed(&bytes);
+    if decoded.trim().is_empty() {
+        return Err(AppError::BadRequest("TXT 文件内容不能为空".to_string()));
+    }
+    let content_hash = md5_hex(decoded.as_ref());
+    let hash = match identity {
+        Some(identity) => md5_hex(&format!(
+            "{}:{}:{}:{}",
+            user_ns, identity, safe_file_name, content_hash
+        )),
+        None => md5_hex(&format!("{}:{}:{}", user_ns, safe_file_name, content_hash)),
+    };
+    let book_url = format!("{}:{}", LOCAL_TXT_ORIGIN, hash);
+    let chapters = parse_txt_chapter_ranges_with_rules(&book_url, decoded.as_ref(), rules);
+    let char_len = decoded.chars().count();
+    let index = StoredTxtIndex {
+        book_url: book_url.clone(),
+        name: book_name_from_file_name(safe_file_name),
+        file_name: safe_file_name.to_string(),
+        byte_len,
+        char_len,
+        chapters: chapters
+            .into_iter()
+            .map(|chapter| StoredTxtChapter {
+                title: chapter.title,
+                url: chapter.url,
+                index: chapter.index,
+                start: chapter.start,
+                end: chapter.end,
+                is_volume: chapter.is_volume,
+            })
+            .collect(),
+    };
+    let index_json =
+        serde_json::to_string_pretty(&index).map_err(|e| AppError::Internal(e.into()))?;
+    let text_bytes = if let std::borrow::Cow::Owned(owned) = decoded {
+        owned.into_bytes()
+    } else if has_bom {
+        // BOM 分支已由前面转为 Owned，这里只是兜底。
+        bytes[3..].to_vec()
+    } else {
+        // 合法 UTF-8 无 BOM，直接复用原字节。
+        bytes
+    };
+    Ok(PreparedTxtImport {
+        book_url,
+        index,
+        index_json,
+        text_bytes,
+    })
 }
 
 pub fn sanitize_txt_file_name(file_name: &str) -> String {
@@ -272,9 +346,6 @@ pub fn validate_txt_upload(file_name: &str, byte_len: usize) -> Result<(), AppEr
     }
     if byte_len == 0 {
         return Err(AppError::BadRequest("TXT 文件不能为空".to_string()));
-    }
-    if byte_len > MAX_TXT_UPLOAD_BYTES {
-        return Err(AppError::BadRequest("TXT 文件不能超过 50MB".to_string()));
     }
     Ok(())
 }
@@ -321,7 +392,18 @@ impl LocalTxtBookService {
         file_name: &str,
         bytes: &[u8],
     ) -> Result<Book, AppError> {
-        self.import_txt_book_with_identity(user_ns, file_name, None, bytes)
+        self.import_txt_book_owned(user_ns, file_name, bytes.to_vec())
+            .await
+    }
+
+    /// 所有权版本，解析在 blocking 池执行。
+    pub async fn import_txt_book_owned(
+        &self,
+        user_ns: &str,
+        file_name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Book, AppError> {
+        self.import_txt_book_owned_with_identity(user_ns, file_name, None, bytes)
             .await
     }
 
@@ -334,73 +416,51 @@ impl LocalTxtBookService {
         identity: Option<&str>,
         bytes: &[u8],
     ) -> Result<Book, AppError> {
+        self.import_txt_book_owned_with_identity(user_ns, file_name, identity, bytes.to_vec())
+            .await
+    }
+
+    pub async fn import_txt_book_owned_with_identity(
+        &self,
+        user_ns: &str,
+        file_name: &str,
+        identity: Option<&str>,
+        bytes: Vec<u8>,
+    ) -> Result<Book, AppError> {
         validate_txt_upload(file_name, bytes.len())?;
         let safe_file_name = sanitize_txt_file_name(file_name);
-        let text = decode_txt_bytes(bytes);
-        if text.trim().is_empty() {
-            return Err(AppError::BadRequest("TXT 文件内容不能为空".to_string()));
-        }
+        let rules = self.load_toc_rules().await;
+        let user_ns_owned = user_ns.to_string();
+        let identity_owned = identity.map(|value| value.to_string());
+        // 避免阻塞 runtime。
+        let prepared = tokio::task::spawn_blocking(move || {
+            prepare_txt_import(
+                &user_ns_owned,
+                identity_owned.as_deref(),
+                &safe_file_name,
+                bytes,
+                &rules,
+            )
+        })
+        .await
+        .map_err(|error| AppError::Internal(error.into()))??;
 
-        let content_hash = md5_hex(&text);
-        let hash = match identity {
-            Some(identity) => md5_hex(&format!(
-                "{}:{}:{}:{}",
-                user_ns, identity, safe_file_name, content_hash
-            )),
-            None => md5_hex(&format!("{}:{}:{}", user_ns, safe_file_name, content_hash)),
-        };
-        let book_url = format!("{}:{}", LOCAL_TXT_ORIGIN, hash);
-        // 同一本书重新导入会复用同一个 book_url，旧目录缓存必须先作废，否则会按
-        // 上一次分章的区间去读新文件（章号可能对不上）。
+        let PreparedTxtImport {
+            book_url,
+            index,
+            index_json,
+            text_bytes,
+        } = prepared;
+        // 重新导入会复用 book_url，先作废旧索引缓存。
         self.invalidate_index(user_ns, &book_url).await;
-        // 只要区间: 旧实现为每章复制一份正文却从不使用(索引只存 start/end)。
-        let mut rules = if let Some(document_service) = self.document_service.as_ref() {
-            match document_service
-                .read_list::<TxtTocRule>(TXT_TOC_RULE_NAMESPACE, TXT_TOC_RULE_NAME)
-                .await
-            {
-                Ok(rules) => rules,
-                Err(error) => {
-                    tracing::warn!("failed to read local txt toc rules, using defaults: {error}");
-                    Vec::new()
-                }
-            }
-        } else {
-            Vec::new()
-        };
-        if rules.is_empty() {
-            rules = default_txt_toc_rules();
-        }
-        let chapters = parse_txt_chapter_ranges_with_rules(&book_url, &text, &rules);
         let book_dir = self.book_dir(user_ns, &book_url)?;
         fs::create_dir_all(&book_dir)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
-        fs::write(book_dir.join("book.txt"), text.as_bytes())
+        fs::write(book_dir.join("book.txt"), text_bytes)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
-
-        let index = StoredTxtIndex {
-            book_url: book_url.clone(),
-            name: book_name_from_file_name(&safe_file_name),
-            file_name: safe_file_name,
-            byte_len: bytes.len(),
-            char_len: text.chars().count(),
-            chapters: chapters
-                .into_iter()
-                .map(|chapter| StoredTxtChapter {
-                    title: chapter.title,
-                    url: chapter.url,
-                    index: chapter.index,
-                    start: chapter.start,
-                    end: chapter.end,
-                    is_volume: chapter.is_volume,
-                })
-                .collect(),
-        };
-        let data =
-            serde_json::to_string_pretty(&index).map_err(|e| AppError::Internal(e.into()))?;
-        fs::write(book_dir.join("chapters.json"), data)
+        fs::write(book_dir.join("chapters.json"), index_json)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
 
@@ -420,6 +480,27 @@ impl LocalTxtBookService {
             word_count: Some(format!("{}字", index.char_len)),
             ..Book::default()
         })
+    }
+
+    async fn load_toc_rules(&self) -> Vec<TxtTocRule> {
+        let mut rules = if let Some(document_service) = self.document_service.as_ref() {
+            match document_service
+                .read_list::<TxtTocRule>(TXT_TOC_RULE_NAMESPACE, TXT_TOC_RULE_NAME)
+                .await
+            {
+                Ok(rules) => rules,
+                Err(error) => {
+                    tracing::warn!("failed to read local txt toc rules, using defaults: {error}");
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        if rules.is_empty() {
+            rules = default_txt_toc_rules();
+        }
+        rules
     }
 
     pub async fn get_book_info(&self, user_ns: &str, book_url: &str) -> Result<Book, AppError> {
@@ -570,9 +651,7 @@ impl LocalTxtBookService {
         if chapter.start > chapter.end {
             return Err(AppError::BadRequest("章节索引无效".to_string()));
         }
-        // 只读本章那一段字节，而不是每次翻章都把整本（最大 50MB）读进内存。
-        // 旧实现 `read_to_string` 整本 + 切片，一本大书光读盘就是几十毫秒 ——
-        // 本地书"翻页应该无感"的体验正是被这一步拖出来的。
+        // 只读取当前章节对应的字节区间。
         let path = self.book_dir(user_ns, &book_url)?.join("book.txt");
         let mut file = fs::File::open(path)
             .await

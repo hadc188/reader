@@ -3683,14 +3683,41 @@ impl BookService {
         apply_book_read_config_override(&mut book);
         let _write_guard = self.bookshelf_write_lock.lock().await;
         let mut list = self.read_bookshelf(user_ns).await?;
-        let mut exist_idx: Option<usize> = None;
-        for (i, b) in list.iter().enumerate() {
-            if books_match_for_save(b, &book) {
-                exist_idx = Some(i);
-                break;
-            }
-        }
+        let book = Self::apply_book_to_shelf(&mut list, book);
+        self.write_bookshelf(user_ns, &list).await?;
+        Ok(book)
+    }
 
+    /// 批量加入本地书：一次读取并写入书架。
+    pub async fn save_local_books_batch(
+        &self,
+        user_ns: &str,
+        books: Vec<Book>,
+    ) -> Result<Vec<Book>, AppError> {
+        let _write_guard = self.bookshelf_write_lock.lock().await;
+        let mut list = self.read_bookshelf(user_ns).await?;
+        let mut saved = Vec::with_capacity(books.len());
+        for mut book in books {
+            sanitize_book_urls(&mut book);
+            if book.origin.trim().is_empty() {
+                return Err(AppError::BadRequest("missing origin".to_string()));
+            }
+            if book.book_url.trim().is_empty() {
+                return Err(AppError::BadRequest("bookUrl required".to_string()));
+            }
+            if book.intro.as_deref() == Some("") {
+                book.intro = None;
+            }
+            apply_book_read_config_override(&mut book);
+            saved.push(Self::apply_book_to_shelf(&mut list, book));
+        }
+        self.write_bookshelf(user_ns, &list).await?;
+        Ok(saved)
+    }
+
+    /// 将一本书合并进书架列表。
+    fn apply_book_to_shelf(list: &mut Vec<Book>, mut book: Book) -> Book {
+        let exist_idx = list.iter().position(|b| books_match_for_save(b, &book));
         if let Some(i) = exist_idx {
             let exist = list[i].clone();
             merge_book_read_config(&exist, &mut book);
@@ -3739,9 +3766,7 @@ impl BookService {
             ensure_current_source_candidate(&mut book);
             list.push(book.clone());
         }
-
-        self.write_bookshelf(user_ns, &list).await?;
-        Ok(book)
+        book
     }
 
     pub async fn save_books(&self, user_ns: &str, books: Vec<Book>) -> Result<Vec<Book>, AppError> {

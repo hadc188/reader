@@ -1,6 +1,6 @@
 use crate::error::error::AppError;
 use crate::model::{book::Book, book_chapter::BookChapter};
-use crate::util::hash::{md5_hex, md5_hex_bytes};
+use crate::util::hash::{md5_hex, md5_hex_bytes, md5_hex_file};
 // PDF 解析统一走 pdf-extract 重导出的 lopdf: 与文本提取共用同一版本, 页序
 // 只有一个来源, 章节页号和提取出的页文本不会错位。
 use pdf_extract::{Dictionary, Document, Object, ObjectId};
@@ -11,17 +11,16 @@ use tokio::fs;
 
 pub const LOCAL_PDF_ORIGIN: &str = "local-pdf";
 pub const LOCAL_PDF_ORIGIN_NAME: &str = "本地 PDF";
-pub const MAX_PDF_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
 const LOCAL_BOOK_DIR: &str = "local_books";
 const LOCAL_PDF_HASH_LEN: usize = 32;
 const MIN_DOUBLED_RENDER_PAIRS: usize = 3;
 /// 无书签且正文里也认不出章节标题时, 按固定页数分段 (Legado 用 10,
 /// 大书取 20 平衡目录长度)
 pub const PAGES_PER_CHAPTER: usize = 20;
-/// chapters.json 结构版本。5 = 导入只做目录/封面/元数据, 正文按页交给前端
-/// 渲染 (Legado 的 PdfFile 分工)。更早版本 (≤4) 的缓存是文本提取产物,
-/// 用户重新导入同一文件即可升级 (hash 幂等覆盖)。
-const EXTRACTOR_VERSION: u32 = 5;
+/// chapters.json 结构版本；6 = 无书签 PDF 限制正文标题扫描页数。
+const EXTRACTOR_VERSION: u32 = 6;
+/// 无书签 PDF 猜标题时最多扫描的页数，超出部分按固定页数分段。
+const PDF_HEADING_SCAN_MAX_PAGES: usize = 300;
 /// 书签总条目/层级深度上限, 防损坏或恶意 PDF 的书签环拖垮导入。
 /// 同层兄弟 (Next 链) 走循环不占栈, 深度只计 First 嵌套层级, 因此可以
 /// 收得很紧; 环由 visited 去重截断。
@@ -108,9 +107,6 @@ pub fn validate_pdf_upload(file_name: &str, byte_len: usize) -> Result<(), AppEr
     if byte_len == 0 {
         return Err(AppError::BadRequest("PDF 文件不能为空".to_string()));
     }
-    if byte_len > MAX_PDF_UPLOAD_BYTES {
-        return Err(AppError::BadRequest("PDF 文件不能超过 100MB".to_string()));
-    }
     Ok(())
 }
 
@@ -194,6 +190,39 @@ fn extract_pages_serial(doc: &Document, page_ids: &[ObjectId]) -> Vec<String> {
 fn load_pdf(bytes: &[u8]) -> Result<Document, AppError> {
     Document::load_mem(bytes)
         .map_err(|e| AppError::BadRequest(format!("无法解析 PDF 文件: {e}")))
+}
+
+type ParsedPdfSummary = (
+    usize,
+    Vec<OutlineItem>,
+    Option<(Vec<u8>, &'static str)>,
+    PdfDocMeta,
+);
+
+/// 解析 PDF：页数、书签或正文标题、封面和元数据。
+fn parse_pdf_bytes(bytes: Vec<u8>) -> Result<ParsedPdfSummary, AppError> {
+    let doc = load_pdf(&bytes)?;
+    let page_ids = collect_page_ids(&doc);
+    let cover = extract_cover(&doc);
+    let meta = extract_doc_meta(&doc);
+    // 优先使用书签；没有书签时扫描前若干页正文识别标题。
+    let mut outline = extract_outline(&doc, &page_ids);
+    if outline.is_empty() {
+        let scanned = page_ids.len().min(PDF_HEADING_SCAN_MAX_PAGES);
+        let pages: Vec<String> = extract_pages_from_doc(&doc, &page_ids[..scanned])
+            .iter()
+            .map(|p| normalize_page_text(p))
+            .collect();
+        outline = detect_headings(&pages);
+        append_fallback_tail_outline(&mut outline, page_ids.len(), scanned);
+    }
+    Ok((page_ids.len(), outline, cover, meta))
+}
+
+/// 从磁盘文件解析 PDF。
+fn parse_pdf_file(path: &Path) -> Result<ParsedPdfSummary, AppError> {
+    let bytes = std::fs::read(path).map_err(|e| AppError::Internal(e.into()))?;
+    parse_pdf_bytes(bytes)
 }
 
 /// CJK 统一表意文字 (含扩展A/兼容表意), 双重渲染折叠只对汉字生效,
@@ -458,6 +487,27 @@ fn detect_headings(pages: &[String]) -> Vec<OutlineItem> {
         }
     }
     items
+}
+
+/// 为未扫描的尾部补充固定分段标题。
+fn append_fallback_tail_outline(
+    outline: &mut Vec<OutlineItem>,
+    page_count: usize,
+    scanned_pages: usize,
+) {
+    if outline.is_empty() || scanned_pages == 0 || scanned_pages >= page_count {
+        return;
+    }
+    let mut start = scanned_pages;
+    while start < page_count && outline.len() < MAX_OUTLINE_ITEMS {
+        let end = (start + PAGES_PER_CHAPTER - 1).min(page_count - 1);
+        let seq = outline.len() + 1;
+        outline.push(OutlineItem {
+            title: format!("第 {seq} 部分 (P{}-P{})", start + 1, end + 1),
+            page_index: start,
+        });
+        start = end + 1;
+    }
 }
 
 fn is_heading_line(line: &str, max_chars: usize) -> bool {
@@ -783,34 +833,89 @@ impl LocalPdfBookService {
     ) -> Result<Book, AppError> {
         validate_pdf_upload(file_name, bytes.len())?;
         let safe_file_name = sanitize_pdf_file_name(file_name);
-
-        let owned = bytes.to_vec();
-        let parsed = tokio::task::spawn_blocking(move || {
-            let doc = load_pdf(&owned)?;
-            let page_ids = collect_page_ids(&doc);
-            let cover = extract_cover(&doc);
-            let meta = extract_doc_meta(&doc);
-            // 书签是权威目录; 没有书签才退回正文识别
-            let mut outline = extract_outline(&doc, &page_ids);
-            if outline.is_empty() {
-                let pages: Vec<String> = extract_pages_from_doc(&doc, &page_ids)
-                    .iter()
-                    .map(|p| normalize_page_text(p))
-                    .collect();
-                outline = detect_headings(&pages);
-            }
-            Ok::<_, AppError>((page_ids.len(), outline, cover, meta))
-        })
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("PDF 解析任务失败: {e}")))??;
-
-        let (page_count, outline, cover, meta) = parsed;
-        if page_count == 0 {
-            return Err(AppError::BadRequest("PDF 文件没有可读页面".to_string()));
-        }
-
-        // hash 基于文件字节: 同一文件重复导入幂等覆盖
+        // 基于文件字节生成哈希，重复导入会覆盖同一本书。
         let content_hash = md5_hex_bytes(bytes);
+        let (book_url, book_dir) =
+            self.pdf_book_location(user_ns, identity, &safe_file_name, &content_hash)?;
+        let existed = book_dir.exists();
+        fs::create_dir_all(&book_dir)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        fs::write(book_dir.join("book.pdf"), bytes)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        // 从落盘后的 PDF 文件解析。
+        let pdf_path = book_dir.join("book.pdf");
+        let parsed = tokio::task::spawn_blocking(move || parse_pdf_file(&pdf_path))
+            .await
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("PDF 解析任务失败: {e}")))?;
+        let parsed = match parsed {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                if !existed {
+                    let _ = fs::remove_dir_all(&book_dir).await;
+                }
+                return Err(error);
+            }
+        };
+        self.finish_pdf_import(&book_url, &book_dir, safe_file_name, bytes.len(), parsed)
+            .await
+    }
+
+    /// 从磁盘文件直接导入，流式计算哈希并复制文件。
+    pub async fn import_pdf_book_from_path_with_identity(
+        &self,
+        user_ns: &str,
+        file_name: &str,
+        identity: Option<&str>,
+        source_path: &Path,
+    ) -> Result<Book, AppError> {
+        let metadata = fs::metadata(source_path)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        let byte_len = metadata.len() as usize;
+        validate_pdf_upload(file_name, byte_len)?;
+        let safe_file_name = sanitize_pdf_file_name(file_name);
+        let content_hash = {
+            let source_path = source_path.to_path_buf();
+            tokio::task::spawn_blocking(move || md5_hex_file(&source_path))
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?
+                .map_err(|e| AppError::Internal(e.into()))?
+        };
+        let (book_url, book_dir) =
+            self.pdf_book_location(user_ns, identity, &safe_file_name, &content_hash)?;
+        let existed = book_dir.exists();
+        fs::create_dir_all(&book_dir)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        fs::copy(source_path, book_dir.join("book.pdf"))
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        let pdf_path = book_dir.join("book.pdf");
+        let parsed = tokio::task::spawn_blocking(move || parse_pdf_file(&pdf_path))
+            .await
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("PDF 解析任务失败: {e}")))?;
+        let parsed = match parsed {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                if !existed {
+                    let _ = fs::remove_dir_all(&book_dir).await;
+                }
+                return Err(error);
+            }
+        };
+        self.finish_pdf_import(&book_url, &book_dir, safe_file_name, byte_len, parsed)
+            .await
+    }
+
+    fn pdf_book_location(
+        &self,
+        user_ns: &str,
+        identity: Option<&str>,
+        safe_file_name: &str,
+        content_hash: &str,
+    ) -> Result<(String, PathBuf), AppError> {
         let hash = match identity {
             Some(identity) => md5_hex(&format!(
                 "{}:{}:{}:{}",
@@ -819,24 +924,35 @@ impl LocalPdfBookService {
             None => md5_hex(&format!("{}:{}:{}", user_ns, safe_file_name, content_hash)),
         };
         let book_url = format!("{}:{}", LOCAL_PDF_ORIGIN, hash);
+        let book_dir = self.book_dir(user_ns, &book_url)?;
+        Ok((book_url, book_dir))
+    }
+
+    async fn finish_pdf_import(
+        &self,
+        book_url: &str,
+        book_dir: &Path,
+        safe_file_name: String,
+        byte_len: usize,
+        parsed: ParsedPdfSummary,
+    ) -> Result<Book, AppError> {
+        let (page_count, outline, cover, meta) = parsed;
+        if page_count == 0 {
+            return Err(AppError::BadRequest("PDF 文件没有可读页面".to_string()));
+        }
         let chapters = renumber_chapters(
-            &book_url,
-            build_chapters(&book_url, page_count, &outline),
+            book_url,
+            build_chapters(book_url, page_count, &outline),
         );
         if chapters.is_empty() {
             return Err(AppError::BadRequest("PDF 文件没有可读章节".to_string()));
         }
-
-        let book_dir = self.book_dir(user_ns, &book_url)?;
-        fs::create_dir_all(&book_dir)
-            .await
-            .map_err(|e| AppError::Internal(e.into()))?;
-        fs::write(book_dir.join("book.pdf"), bytes)
-            .await
-            .map_err(|e| AppError::Internal(e.into()))?;
         if let Some((cover_bytes, ext)) = &cover {
             let _ = fs::write(book_dir.join(format!("cover.{ext}")), cover_bytes).await;
         }
+        let hash = book_url
+            .strip_prefix(&format!("{LOCAL_PDF_ORIGIN}:"))
+            .unwrap_or_default();
 
         let name = meta
             .title
@@ -851,10 +967,10 @@ impl LocalPdfBookService {
             .cloned()
             .unwrap_or_else(|| "本地导入".to_string());
         let index = StoredPdfIndex {
-            book_url: book_url.clone(),
+            book_url: book_url.to_string(),
             name: name.clone(),
             file_name: safe_file_name,
-            byte_len: bytes.len(),
+            byte_len,
             char_len: 0,
             page_count,
             extractor_version: EXTRACTOR_VERSION,
@@ -871,13 +987,13 @@ impl LocalPdfBookService {
         Ok(Book {
             name,
             author,
-            book_url: book_url.clone(),
+            book_url: book_url.to_string(),
             origin: LOCAL_PDF_ORIGIN.to_string(),
             origin_name: Some(LOCAL_PDF_ORIGIN_NAME.to_string()),
             cover_url: cover
                 .as_ref()
                 .map(|(_, ext)| format!("/local-pdf/{hash}/cover.{ext}")),
-            toc_url: Some(book_url),
+            toc_url: Some(book_url.to_string()),
             can_update: Some(false),
             dur_chapter_index: Some(0),
             dur_chapter_pos: Some(0),
@@ -1225,6 +1341,41 @@ mod tests {
         let items = detect_headings(&[toc, body, repeat]);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].page_index, 1);
+    }
+
+    #[test]
+    fn heading_scan_caps_text_extraction_and_fills_tail_segments() {
+        // 验证扫描页数上限及尾部分段。
+        assert!(PDF_HEADING_SCAN_MAX_PAGES > 0);
+        let mut outline = vec![
+            chapter_outline("第一回", 0),
+            chapter_outline("第二回", PDF_HEADING_SCAN_MAX_PAGES - 1),
+        ];
+        let page_count = PDF_HEADING_SCAN_MAX_PAGES + PAGES_PER_CHAPTER + 7;
+        append_fallback_tail_outline(&mut outline, page_count, PDF_HEADING_SCAN_MAX_PAGES);
+        // 尾部两段：完整一段和剩余 7 页。
+        assert_eq!(outline.len(), 4);
+        assert_eq!(outline[2].page_index, PDF_HEADING_SCAN_MAX_PAGES);
+        assert!(outline[2].title.contains(&format!(
+            "P{}-P{}",
+            PDF_HEADING_SCAN_MAX_PAGES + 1,
+            PDF_HEADING_SCAN_MAX_PAGES + PAGES_PER_CHAPTER
+        )));
+        assert_eq!(
+            outline[3].page_index,
+            PDF_HEADING_SCAN_MAX_PAGES + PAGES_PER_CHAPTER
+        );
+        assert!(outline[3].title.contains(&format!("-P{}", page_count)));
+
+        // 全书都在扫描范围内时不补充。
+        let mut small = vec![chapter_outline("第一回", 0)];
+        append_fallback_tail_outline(&mut small, 100, 100);
+        assert_eq!(small.len(), 1);
+
+        // 未识别到标题时不补充。
+        let mut empty: Vec<OutlineItem> = Vec::new();
+        append_fallback_tail_outline(&mut empty, 1000, PDF_HEADING_SCAN_MAX_PAGES);
+        assert!(empty.is_empty());
     }
 
     #[test]

@@ -14,9 +14,6 @@ use tokio::fs;
 
 pub const LOCAL_EPUB_ORIGIN: &str = "local-epub";
 pub const LOCAL_EPUB_ORIGIN_NAME: &str = "本地 EPUB";
-pub const MAX_EPUB_UPLOAD_BYTES: usize = 80 * 1024 * 1024;
-const MAX_EPUB_UNPACKED_BYTES: u64 = 300 * 1024 * 1024;
-const MAX_EPUB_FILE_COUNT: usize = 3_000;
 const LOCAL_BOOK_DIR: &str = "local_books";
 const LOCAL_EPUB_HASH_LEN: usize = 32;
 
@@ -26,7 +23,7 @@ const TITLE_SCAN_BYTES: usize = 8 * 1024;
 /// 为发现"漏登记的 CSS", 导入时最多扫几章 XHTML 的 `<link>`。
 const HTML_STYLE_SCAN_COUNT: usize = 8;
 
-/// 单个 zip 条目允许解压出的最大字节数(实际读取量, 不看中央目录的声明值)。
+/// 单个 zip 条目的解压上限，防止畸形压缩包。
 const MAX_EPUB_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 
 /// 无 `<link>` 章节使用的通用图片样式在 `styles/` 下的文件名。
@@ -257,21 +254,93 @@ impl LocalEpubBookService {
         let book_url = format!("{}:{}", LOCAL_EPUB_ORIGIN, hash);
         let book_dir = self.book_dir(user_ns, &book_url)?;
 
+        self.prepare_import_dir(user_ns, &book_url, &book_dir).await?;
+        fs::write(book_dir.join("original.epub"), bytes)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        self.finish_epub_import(book_dir, book_url, safe_file_name, bytes.len())
+            .await
+    }
+
+    /// 从磁盘文件直接导入，流式计算哈希并复制文件。
+    pub async fn import_epub_book_from_path_with_identity(
+        &self,
+        user_ns: &str,
+        file_name: &str,
+        identity: Option<&str>,
+        source_path: &Path,
+    ) -> Result<Book, AppError> {
+        let metadata = fs::metadata(source_path)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        let byte_len = metadata.len() as usize;
+        validate_epub_upload(file_name, byte_len)?;
+        let safe_file_name = sanitize_epub_file_name(file_name);
+        let prefix = match identity {
+            Some(identity) => format!("{}:{}:{}:", user_ns, identity, safe_file_name),
+            None => format!("{}:{}:", user_ns, safe_file_name),
+        };
+        let hash = {
+            let source_path = source_path.to_path_buf();
+            tokio::task::spawn_blocking(move || -> Result<String, AppError> {
+                use md5::{Digest, Md5};
+                let mut hasher = Md5::new();
+                hasher.update(prefix.as_bytes());
+                let mut file = File::open(&source_path).map_err(|e| AppError::Internal(e.into()))?;
+                let mut buffer = [0u8; 64 * 1024];
+                loop {
+                    use std::io::Read;
+                    let read = file
+                        .read(&mut buffer)
+                        .map_err(|e| AppError::Internal(e.into()))?;
+                    if read == 0 {
+                        break;
+                    }
+                    hasher.update(&buffer[..read]);
+                }
+                Ok(hex::encode(hasher.finalize()))
+            })
+            .await
+            .map_err(|e| AppError::Internal(e.into()))??
+        };
+        let book_url = format!("{}:{}", LOCAL_EPUB_ORIGIN, hash);
+        let book_dir = self.book_dir(user_ns, &book_url)?;
+
+        self.prepare_import_dir(user_ns, &book_url, &book_dir).await?;
+        fs::copy(source_path, book_dir.join("original.epub"))
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        self.finish_epub_import(book_dir, book_url, safe_file_name, byte_len)
+            .await
+    }
+
+    async fn prepare_import_dir(
+        &self,
+        user_ns: &str,
+        book_url: &str,
+        book_dir: &Path,
+    ) -> Result<(), AppError> {
         if book_dir.exists() {
             // 同一本书重新导入会复用同一个 book_url, 必须先丢掉旧句柄与旧目录缓存。
-            self.invalidate_archive(&book_url).await;
-            self.invalidate_index(user_ns, &book_url).await;
-            fs::remove_dir_all(&book_dir)
+            self.invalidate_archive(book_url).await;
+            self.invalidate_index(user_ns, book_url).await;
+            fs::remove_dir_all(book_dir)
                 .await
                 .map_err(|e| AppError::Internal(e.into()))?;
         }
         fs::create_dir_all(book_dir.join("assets"))
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
-        fs::write(book_dir.join("original.epub"), bytes)
-            .await
-            .map_err(|e| AppError::Internal(e.into()))?;
+        Ok(())
+    }
 
+    async fn finish_epub_import(
+        &self,
+        book_dir: PathBuf,
+        book_url: String,
+        safe_file_name: String,
+        byte_len: usize,
+    ) -> Result<Book, AppError> {
         let extract = {
             let epub_path = book_dir.join("original.epub");
             tokio::task::spawn_blocking(move || extract_epub(&epub_path))
@@ -279,7 +348,7 @@ impl LocalEpubBookService {
                 .map_err(|e| AppError::Internal(e.into()))??
         };
         let index = self
-            .materialize_index(&book_dir, &book_url, safe_file_name, bytes.len(), extract)
+            .materialize_index(&book_dir, &book_url, safe_file_name, byte_len, extract)
             .await?;
         Ok(book_from_index(index))
     }
@@ -299,10 +368,9 @@ impl LocalEpubBookService {
             title_map,
         } = extract;
 
-        // 图片与样式表落盘(数量少、总价低), 正文不落盘 —— 翻到那一章时才解压。
+        // 图片按需解压，索引只记录资源清单。
         let asset_paths = collect_asset_paths(&package, &files);
-        let mut stored_assets = Vec::new();
-        write_assets(book_dir, &files, &asset_paths, &mut stored_assets).await?;
+        let stored_assets = collect_stored_assets(&asset_paths);
         write_stylesheets(book_dir, &files, &package, book_url, &asset_paths).await?;
 
         let chapters = build_chapter_list(&files, &package, book_url, &title_map)?;
@@ -416,13 +484,27 @@ impl LocalEpubBookService {
             .iter()
             .find(|asset| asset.path == path)
             .ok_or_else(|| AppError::BadRequest("EPUB 资源不存在".to_string()))?;
-        let bytes = fs::read(self.book_dir(user_ns, book_url)?.join("assets").join(&path))
+        let content_type = asset.content_type.clone();
+        let assets_dir = self.book_dir(user_ns, book_url)?.join("assets");
+        let cache_path = safe_child_path(&assets_dir, &path)?;
+        if let Ok(bytes) = fs::read(&cache_path).await {
+            return Ok(LocalEpubAsset { bytes, content_type });
+        }
+        // 缓存未命中时从 original.epub 按需解压，并写入 assets/ 缓存。
+        let extract_dir = self.book_dir(user_ns, book_url)?;
+        let extract_path = path.clone();
+        let bytes = tokio::task::spawn_blocking(move || extract_asset_from_epub(&extract_dir, &extract_path))
             .await
-            .map_err(map_local_epub_read_error)?;
-        Ok(LocalEpubAsset {
-            bytes,
-            content_type: asset.content_type.clone(),
-        })
+            .map_err(|error| AppError::Internal(error.into()))??;
+        // 写缓存失败不影响本次返回。
+        if let Some(parent) = cache_path.parent() {
+            if fs::create_dir_all(parent).await.is_ok()
+                && write_file_atomic(&cache_path, &bytes).await.is_err()
+            {
+                tracing::warn!("cache epub asset failed: {path}");
+            }
+        }
+        Ok(LocalEpubAsset { bytes, content_type })
     }
 
     /// 原始 EPUB 是否还在（manifest/正文可以重建，`original.epub` 没了才真读不了）。
@@ -588,7 +670,8 @@ async fn write_file_atomic(path: &Path, data: impl AsRef<[u8]>) -> Result<(), Ap
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("tmp");
-    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    // 使用唯一临时文件名，避免并发写入冲突。
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
     fs::write(&tmp, data.as_ref())
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
@@ -598,31 +681,26 @@ async fn write_file_atomic(path: &Path, data: impl AsRef<[u8]>) -> Result<(), Ap
     Ok(())
 }
 
-/// 把 manifest 里的图片落盘到 `assets/`, 同时收集索引条目。
-async fn write_assets(
-    book_dir: &Path,
-    files: &HashMap<String, Vec<u8>>,
-    asset_paths: &HashSet<String>,
-    stored_assets: &mut Vec<StoredEpubAsset>,
-) -> Result<(), AppError> {
-    for path in asset_paths {
-        let Some(data) = files.get(path) else {
-            continue;
-        };
-        let content_type = content_type_for_path(path);
-        let target = safe_child_path(&book_dir.join("assets"), path)?;
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
-                .await
-                .map_err(|e| AppError::Internal(e.into()))?;
-        }
-        write_file_atomic(&target, data).await?;
-        stored_assets.push(StoredEpubAsset {
+/// 收集图片清单，不解压内容。
+fn collect_stored_assets(asset_paths: &HashSet<String>) -> Vec<StoredEpubAsset> {
+    let mut assets: Vec<StoredEpubAsset> = asset_paths
+        .iter()
+        .map(|path| StoredEpubAsset {
             path: path.clone(),
-            content_type,
-        });
-    }
-    Ok(())
+            content_type: content_type_for_path(path),
+        })
+        .collect();
+    assets.sort_by(|left, right| left.path.cmp(&right.path));
+    assets
+}
+
+/// 从 original.epub 解压单个图片条目。
+fn extract_asset_from_epub(book_dir: &Path, path: &str) -> Result<Vec<u8>, AppError> {
+    let file = File::open(book_dir.join("original.epub")).map_err(map_local_epub_read_error)?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|_| AppError::BadRequest("EPUB 文件损坏".to_string()))?;
+    read_zip_entry(&mut archive, path)?
+        .ok_or_else(|| AppError::BadRequest("EPUB 资源不存在".to_string()))
 }
 
 /// 按 spine 顺序建立章节索引。
@@ -767,8 +845,7 @@ async fn rebuild_from_dir(dir: &Path, fallback: &StoredEpubIndex) -> Result<Stor
     } = extract;
 
     let asset_paths = collect_asset_paths(&package, &files);
-    let mut stored_assets = Vec::new();
-    write_assets(dir, &files, &asset_paths, &mut stored_assets).await?;
+    let stored_assets = collect_stored_assets(&asset_paths);
     write_stylesheets(dir, &files, &package, &book_url, &asset_paths).await?;
 
     let chapters = build_chapter_list(&files, &package, &book_url, &title_map)?;
@@ -812,9 +889,6 @@ fn validate_epub_upload(file_name: &str, byte_len: usize) -> Result<(), AppError
     }
     if byte_len == 0 {
         return Err(AppError::BadRequest("EPUB 文件不能为空".to_string()));
-    }
-    if byte_len > MAX_EPUB_UPLOAD_BYTES {
-        return Err(AppError::BadRequest("EPUB 文件不能超过 80MB".to_string()));
     }
     Ok(())
 }
@@ -861,11 +935,7 @@ fn extract_epub(epub_path: &Path) -> Result<EpubExtract, AppError> {
     let file = File::open(epub_path).map_err(map_local_epub_read_error)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|_| AppError::BadRequest("EPUB 文件损坏".to_string()))?;
-    if archive.len() > MAX_EPUB_FILE_COUNT {
-        return Err(AppError::BadRequest("EPUB 文件数量过多".to_string()));
-    }
-    // 体积校验走中央目录的声明大小, 不解压: 既不触发解压开销, 也仍然能挡住 zip bomb。
-    let mut declared_bytes = 0u64;
+    // 校验条目路径；单个条目大小由 MAX_EPUB_ENTRY_BYTES 限制。
     for index in 0..archive.len() {
         let entry = archive
             .by_index(index)
@@ -876,10 +946,6 @@ fn extract_epub(epub_path: &Path) -> Result<EpubExtract, AppError> {
         if entry.enclosed_name().is_none() {
             return Err(AppError::BadRequest("EPUB 包含非法路径".to_string()));
         }
-        declared_bytes = declared_bytes.saturating_add(entry.size());
-    }
-    if declared_bytes > MAX_EPUB_UNPACKED_BYTES {
-        return Err(AppError::BadRequest("EPUB 解压后体积过大".to_string()));
     }
 
     let container = read_zip_entry(&mut archive, "META-INF/container.xml")?
@@ -930,7 +996,7 @@ fn extract_epub(epub_path: &Path) -> Result<EpubExtract, AppError> {
     })
 }
 
-/// 导入需要读进内存的条目: 目录、图片、样式表, 以及少量 HTML 用于发现漏登记的 CSS。
+/// 导入需要读入内存的条目：目录、样式表和少量 HTML。
 fn import_entry_paths(package: &EpubPackage) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
     for id in [package.nav_id.as_ref(), package.ncx_id.as_ref()]
@@ -941,7 +1007,6 @@ fn import_entry_paths(package: &EpubPackage) -> Vec<String> {
             paths.push(item.path.clone());
         }
     }
-    paths.extend(collect_asset_paths(package, &HashMap::new()));
     paths.extend(
         package
             .manifest

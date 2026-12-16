@@ -57,14 +57,8 @@ pub fn decode_header_file_name(request: &tauri::ipc::Request<'_>) -> Result<Stri
 
 /// 提取上传的原始字节。
 ///
-/// 正常路径（custom protocol 可用）下 body 就是文件字节本身，这里借用零拷贝：
-/// 各上传处理只按 `&[u8]` 使用，上传上限允许 100MB，多一次 clone 就是多一份
-/// 整块内存与拷贝耗时。
-///
-/// 兜底：custom protocol 失败时 Tauri 会回落到 postMessage，那条路径把整个
-/// message 做 JSON 序列化（tauri 的 ipc-protocol.js:66-85），payload 里的
-/// `Uint8Array` 被降级成数字数组。此时仍按 `Vec<u8>` 还原 —— 慢一些，但不会
-/// 让上传直接失败。
+/// 正常路径下 body 就是文件字节本身，这里直接借用；兜底路径（postMessage）
+/// 把字节转成 JSON 数字数组，需要还原为 `Vec<u8>`。
 pub fn decode_upload_body(body: &tauri::ipc::InvokeBody) -> Result<Cow<'_, [u8]>, AppError> {
     match body {
         tauri::ipc::InvokeBody::Raw(bytes) => Ok(Cow::Borrowed(bytes.as_slice())),

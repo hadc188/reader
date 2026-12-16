@@ -789,3 +789,48 @@ async fn real_sample_epub_imports_from_repo_epub_folder_when_present() {
 
     let _ = std::fs::remove_dir_all(storage_dir);
 }
+
+#[tokio::test]
+async fn epub_path_import_matches_bytes_import_and_extracts_assets_lazily() {
+    let storage_dir = std::env::temp_dir().join(format!(
+        "reader-rust-local-epub-lazy-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&storage_dir);
+    let service = LocalEpubBookService::new(&storage_dir);
+    let bytes = epub3_fixture();
+    let source_dir = storage_dir.join("src");
+    std::fs::create_dir_all(&source_dir).unwrap();
+    let source_path = source_dir.join("测试.epub");
+    std::fs::write(&source_path, &bytes).unwrap();
+
+    let from_bytes = service
+        .import_epub_book("alice", "测试.epub", &bytes)
+        .await
+        .unwrap();
+    let from_path = service
+        .import_epub_book_from_path_with_identity("alice", "测试.epub", None, &source_path)
+        .await
+        .unwrap();
+    assert_eq!(from_path.book_url, from_bytes.book_url);
+
+    let hash = from_path.book_url.trim_start_matches("local-epub:");
+    let assets_dir = storage_dir
+        .join("data")
+        .join("alice")
+        .join("local_books")
+        .join(hash)
+        .join("assets");
+    // 导入后不预解压图片。
+    assert_eq!(std::fs::read_dir(&assets_dir).unwrap().count(), 0);
+
+    let asset = service
+        .get_asset("alice", &from_path.book_url, "OEBPS/Images/pic.png")
+        .await
+        .unwrap();
+    assert_eq!(asset.bytes, b"\x89PNG\r\n\x1a\n");
+    // 首次访问后写入缓存。
+    assert!(assets_dir.join("OEBPS/Images/pic.png").is_file());
+
+    let _ = std::fs::remove_dir_all(storage_dir);
+}

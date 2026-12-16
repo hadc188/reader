@@ -19,9 +19,6 @@ use crate::api::AppState;
 use crate::error::error::{ApiResponse, AppError};
 use crate::server::assets::StaticSource;
 use crate::server::WebOptions;
-use crate::service::local_epub_book::MAX_EPUB_UPLOAD_BYTES;
-use crate::service::local_pdf_book::MAX_PDF_UPLOAD_BYTES;
-use crate::service::local_txt_book::MAX_TXT_UPLOAD_BYTES;
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Multipart, State},
@@ -31,14 +28,6 @@ use axum::{
     Json, Router,
 };
 use serde_json::Value;
-
-/// multipart 信封(边界、字段头、CRLF)的余量。
-///
-/// `DefaultBodyLimit` 卡的是**整个请求体**, 而 `MAX_*_UPLOAD_BYTES` 卡的是
-/// 文件本身; 两者之间差着 boundary 与字段头那几十字节。不留余量的话, 恰好
-/// 等于上限的文件会在 extractor 层被 413 拦下, 而业务代码里的"不能超过 50MB"
-/// 提示永远看不到。1KB 足够覆盖这些固定开销。
-const MULTIPART_OVERHEAD: usize = 1024;
 
 /// `/reader3` 那批 JSON 接口的请求体上限。
 ///
@@ -53,35 +42,23 @@ const MULTIPART_OVERHEAD: usize = 1024;
 /// 一条限值至少保证不会因为一个畸形请求把内存吃干。
 const JSON_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
-/// 给上传路由算 body 上限。抽成函数是为了能单测"这层真的存在" ——
-/// 具体回归见 `tests::upload_routes_lift_the_two_megabyte_default`。
-fn multipart_body_limit(max_file_bytes: usize) -> DefaultBodyLimit {
-    DefaultBodyLimit::max(max_file_bytes.saturating_add(MULTIPART_OVERHEAD))
-}
-
-/// 构造三个上传路由, 各自套上**匹配该格式**的 body 上限。
+/// 构造三个上传路由。
 ///
-/// axum 0.7 的 `Multipart` 默认把请求体限制在 2MB(`multipart.rs:58` 原文:
-/// "by default, `Multipart` limits the request body size to 2MB")。而这个项目
-/// 明明声明支持 50/80/100MB 的本地书 —— 默认值一开着, 超过 2MB 的书会在
-/// extractor 层直接 413, handler 里的 `MAX_*_UPLOAD_BYTES` 判断形同虚设,
-/// 前端只看得到 "请求失败(413)" 这种没头没尾的提示。
-///
-/// 上限按**路由**分开设, 而不是给整个 Router 一个 100MB 的层: 普通 JSON 接口
-/// 不该因为"上传要大"而一起放宽, 否则一个畸形请求就能让进程吃掉上百 MB。
+/// 本地书上传不限制大小，但必须关闭 axum `Multipart` 默认的 2MB 请求体上限；
+/// 其他 JSON 接口仍保持 `JSON_BODY_LIMIT_BYTES`。
 fn upload_router(state: AppState) -> Router<AppState> {
     Router::new()
         .route(
             "/reader3/uploadTxtBook",
-            post(upload_txt_book).layer(multipart_body_limit(MAX_TXT_UPLOAD_BYTES)),
+            post(upload_txt_book).layer(DefaultBodyLimit::disable()),
         )
         .route(
             "/reader3/uploadEpubBook",
-            post(upload_epub_book).layer(multipart_body_limit(MAX_EPUB_UPLOAD_BYTES)),
+            post(upload_epub_book).layer(DefaultBodyLimit::disable()),
         )
         .route(
             "/reader3/uploadPdfBook",
-            post(upload_pdf_book).layer(multipart_body_limit(MAX_PDF_UPLOAD_BYTES)),
+            post(upload_pdf_book).layer(DefaultBodyLimit::disable()),
         )
         .with_state(state)
 }
@@ -333,14 +310,6 @@ async fn get_chapter_word_counts(
     envelope(book_cmd::get_chapter_word_counts_core(&state, req).await)
 }
 
-fn bad_request(message: &str) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(ApiResponse::<Value>::err(message)),
-    )
-        .into_response()
-}
-
 // ───────────────────────── 书签 / 替换规则 ─────────────────────────
 
 async fn get_bookmarks(State(state): State<AppState>) -> Response {
@@ -502,12 +471,9 @@ async fn upload_txt_book(State(state): State<AppState>, mut multipart: Multipart
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if bytes.len() > MAX_TXT_UPLOAD_BYTES {
-        return bad_request("TXT 文件不能超过 50MB");
-    }
     let imported = state
         .local_txt_book_service
-        .import_txt_book("default", &file_name, &bytes)
+        .import_txt_book_owned("default", &file_name, bytes)
         .await;
     envelope(save_imported_book(&state, imported).await)
 }
@@ -517,9 +483,6 @@ async fn upload_epub_book(State(state): State<AppState>, mut multipart: Multipar
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if bytes.len() > MAX_EPUB_UPLOAD_BYTES {
-        return bad_request("EPUB 文件不能超过 80MB");
-    }
     let imported = state
         .local_epub_book_service
         .import_epub_book("default", &file_name, &bytes)
@@ -532,9 +495,6 @@ async fn upload_pdf_book(State(state): State<AppState>, mut multipart: Multipart
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if bytes.len() > MAX_PDF_UPLOAD_BYTES {
-        return bad_request("PDF 文件不能超过 100MB");
-    }
     let imported = state
         .local_pdf_book_service
         .import_pdf_book("default", &file_name, &bytes)
@@ -642,11 +602,7 @@ mod tests {
     use axum::http::Request;
     use tower::ServiceExt;
 
-    /// 一份 3MB 的 multipart 请求体。
-    ///
-    /// 3MB 这个数字是关键: axum 的 `Multipart` 默认上限是 2MB, 而之前三个上传
-    /// 路由都没有覆盖它, 于是"支持 50MB TXT"实际是"最多 2MB"。用刚过默认值、
-    /// 又远小于真实上限的体积, 能精确区分"没有上限"和"有正确上限"。
+    /// 造一份指定文件体积的 multipart 请求体。
     fn multipart_body(file_bytes: usize) -> (String, Vec<u8>) {
         const BOUNDARY: &str = "reader-test-boundary";
         let mut body = Vec::with_capacity(file_bytes + 256);
@@ -695,54 +651,27 @@ mod tests {
         app.oneshot(request).await.unwrap().status()
     }
 
-    /// 回归: 上传路由必须显式放宽 axum 的 2MB 默认上限。
-    ///
-    /// 修复前 `upload_txt_book` 之类的 handler 里写着 "TXT 文件不能超过 50MB",
-    /// 但请求根本到不了那里 —— `Multipart` 的默认 `DefaultBodyLimit` 会在
-    /// 2MB 处直接把请求判成 413, 前端只看到一句"请求失败(413)"。
+    /// 上传路由应关闭 axum Multipart 默认的 2MB 上限。
     #[tokio::test]
-    async fn upload_routes_lift_the_two_megabyte_default() {
-        const THREE_MB: usize = 3 * 1024 * 1024;
+    async fn upload_routes_disable_the_two_megabyte_default() {
+        const SIXTY_MB: usize = 60 * 1024 * 1024;
 
-        // 对照组: 不加上限时 3MB 会被拦下 —— 证明这个数字确实越过默认值,
-        // 否则下面的断言会因为"默认值本来就够大"而失去意义。
+        // 默认配置下 3MB 请求被拒。
         let default_app: Router = Router::new().route("/upload", post(echo_size));
         assert_eq!(
-            post_body(default_app, THREE_MB).await,
+            post_body(default_app, 3 * 1024 * 1024).await,
             StatusCode::PAYLOAD_TOO_LARGE,
-            "3MB 应当超过 axum Multipart 的 2MB 默认上限"
+            "3MB 应超过 axum Multipart 默认上限"
         );
 
-        // 被测: 套上与真实路由相同的上限后应当放行。
-        let lifted_app: Router = Router::new().route(
-            "/upload",
-            post(echo_size).layer(multipart_body_limit(MAX_TXT_UPLOAD_BYTES)),
-        );
+        // 关闭上限后 60MB 请求可以进入 handler。
+        let app: Router = Router::new()
+            .route("/upload", post(echo_size).layer(DefaultBodyLimit::disable()));
         assert_eq!(
-            post_body(lifted_app, THREE_MB).await,
+            post_body(app, SIXTY_MB).await,
             StatusCode::OK,
-            "放宽后 3MB 的 TXT 必须能进 handler"
+            "关掉默认上限后 60MB 的本地书必须能进 handler"
         );
-    }
-
-    /// 上限仍然存在, 只是从 2MB 挪到了各格式自己的值: 超限的请求应该在
-    /// extractor 层被 413 拒掉, 不该先整个读进内存再判断。
-    #[tokio::test]
-    async fn upload_routes_still_reject_oversized_bodies() {
-        let app: Router = Router::new().route(
-            "/upload",
-            post(echo_size).layer(multipart_body_limit(1024)),
-        );
-        assert_eq!(
-            post_body(app, 4 * 1024).await,
-            StatusCode::PAYLOAD_TOO_LARGE
-        );
-    }
-
-    #[test]
-    fn body_limit_leaves_room_for_multipart_envelope() {
-        // 恰好等于业务上限的文件不能被信封开销挤掉。
-        assert!(MULTIPART_OVERHEAD >= 256);
     }
 
     /// 回归: `/reader3` 的 JSON 批量导入必须能超过 axum 的 2MB 默认上限。

@@ -369,7 +369,7 @@ async fn txt_import_saves_book_index_and_content_for_server_bookshelf() {
     assert_eq!(chapters.len(), 2);
     assert_eq!(chapters[0].title, "第1章 开始");
     assert_eq!(chapters[1].title, "第二章 后来");
-    assert_eq!(content.trim(), "第二章内容。");
+    assert_eq!(content.trim(), "这里是第二章内容。");
 
     let _ = std::fs::remove_dir_all(storage_dir);
 }

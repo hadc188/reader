@@ -44,9 +44,22 @@
                   <h3>WebDAV 网盘备份</h3>
                   <p>备份文件保存到配置目录根下，手机端可直接恢复。不会自动上传或恢复。</p>
                 </div>
-                <button class="action-btn" :disabled="remoteWorking" @click="testRemote">
-                  {{ remoteWorking && remoteAction === 'test' ? '测试中...' : '测试连接' }}
-                </button>
+                <div class="panel-heading-actions">
+                  <button class="action-btn" :disabled="remoteWorking" @click="testRemote">
+                    {{ remoteWorking && remoteAction === 'test' ? '测试中...' : '测试连接' }}
+                  </button>
+                  <template v-if="isTauriRuntime()">
+                    <button class="action-btn" type="button" @click="usageOpen = true">本月用量</button>
+                    <WebdavUsageDialog
+                      v-model:open="usageOpen"
+                      :config="usageConfig"
+                      :entries="remoteBackups"
+                      :loading="remoteLoading"
+                      :listed-at="listedAt"
+                      :list-failed="listFailed"
+                    />
+                  </template>
+                </div>
               </div>
               <div class="remote-config-grid">
                 <input v-model.trim="remoteDraft.url" type="url" autocomplete="url" placeholder="WebDAV 服务地址">
@@ -96,14 +109,6 @@
                   @click="appStore.setLegadoSyncPrompt(!appStore.legadoSyncPrompt)"
                 ><span></span></button>
               </div>
-              <WebdavUsagePanel
-                v-if="isTauriRuntime() && activeBackupTab === 'webdav'"
-                :config="usageConfig"
-                :entries="remoteBackups"
-                :loading="remoteLoading"
-                :listed-at="listedAt"
-                :list-failed="listFailed"
-              />
               <div v-if="remoteError" class="notice error remote-error">{{ remoteError }}</div>
               <div v-if="remoteLoading" class="empty-state compact-empty">正在读取网盘备份...</div>
               <div v-else-if="listedAt && remoteBackups.length === 0" class="empty-state compact-empty">网盘中暂无备份文件</div>
@@ -235,7 +240,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { isTauriRuntime } from '../api/transport'
-import WebdavUsagePanel from './WebdavUsagePanel.vue'
+import WebdavUsageDialog from './WebdavUsageDialog.vue'
 import { formatSize, knownSize } from '../utils/webdavUsage'
 import { useAppStore } from '../stores/app'
 import { toError } from '../api/invoke'
@@ -300,6 +305,7 @@ let listRevision = 0
 const remoteWorking = ref(false)
 const remoteAction = ref<'test' | 'upload' | 'restore' | 'download' | 'delete' | ''>('')
 const remoteError = ref('')
+const usageOpen = ref(false)
 const remoteConfigured = computed(() => Boolean(
   remoteDraft.value.url.trim() && remoteDraft.value.account.trim() && remoteDraft.value.password,
 ))
@@ -338,6 +344,7 @@ watch(
       if (remoteConfigured.value) void loadRemoteBackups()
     }
     if (!visible) {
+      usageOpen.value = false
       errorMessage.value = ''
       selectedPaths.value = []
     }
@@ -855,6 +862,14 @@ async function restoreBackup(entry: EntryRow) {
   margin-top: 4px;
   color: var(--color-text-secondary);
   font-size: var(--text-xs);
+}
+
+.panel-heading-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
 }
 
 .remote-config-grid {

@@ -1,4 +1,4 @@
-use chrono::Local;
+use chrono::{Datelike, Local, NaiveDate};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
@@ -47,10 +47,20 @@ enum Event {
 impl WebdavUsage {
     // Serialize writes and reads so a refresh observes all preceding requests.
     // Never wait for a locked database on the sync path.
+    /// 清理早于「上个月第一天」的记录，只保留当月和上个月的数据。
     pub fn new(pool: SqlitePool) -> Self {
         let (tx, mut rx) = mpsc::channel(512);
         tokio::spawn(async move {
+            let mut last_pruned = String::new();
             while let Some(event) = rx.recv().await {
+                let today = Local::now().date_naive();
+                let today_key = today.format("%Y-%m-%d").to_string();
+                if today_key != last_pruned {
+                    match prune(&pool, today).await {
+                        Ok(()) => last_pruned = today_key,
+                        Err(error) => tracing::warn!(%error, "WebDAV usage cleanup failed"),
+                    }
+                }
                 match event {
                     Event::Write(key, day, row) => {
                         if let Err(error) = write(&pool, &key, &day, row).await {
@@ -87,6 +97,24 @@ impl WebdavUsage {
     }
 }
 
+/// 保留当月和上个月，因此删除早于上个月第一天的数据。
+fn retention_cutoff(today: NaiveDate) -> String {
+    let (year, month) = if today.month() == 1 {
+        (today.year() - 1, 12)
+    } else {
+        (today.year(), today.month() - 1)
+    };
+    format!("{year:04}-{month:02}-01")
+}
+
+async fn prune(pool: &SqlitePool, today: NaiveDate) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM webdav_usage WHERE day < ?")
+        .bind(retention_cutoff(today))
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 async fn write(
     pool: &SqlitePool,
     key: &str,
@@ -120,6 +148,70 @@ async fn read(pool: &SqlitePool, key: &str, month: String) -> Result<MonthlyUsag
 mod tests {
     use super::*;
     use crate::storage::db::init_pool;
+
+    async fn insert_row(pool: &SqlitePool, key: &str, day: &str, requests: i64) {
+        sqlx::query(
+            "INSERT INTO webdav_usage
+             (bucket, day, category, requests, failures, retries, submitted_bytes, received_bytes, uncertain)
+             VALUES (?, ?, 'backup', ?, 0, 0, 0, 0, 0)",
+        )
+        .bind(key)
+        .bind(day)
+        .bind(requests)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn cutoff_is_the_first_day_of_previous_month() {
+        assert_eq!(
+            retention_cutoff(NaiveDate::from_ymd_opt(2026, 1, 15).unwrap()),
+            "2025-12-01"
+        );
+        assert_eq!(
+            retention_cutoff(NaiveDate::from_ymd_opt(2026, 12, 16).unwrap()),
+            "2026-11-01"
+        );
+    }
+
+    #[tokio::test]
+    async fn keeps_two_recent_months_and_prunes_older_rows() {
+        let path = std::env::temp_dir().join(format!("reader-{}.db", uuid::Uuid::new_v4()));
+        let url = path.to_str().unwrap();
+        let pool = init_pool(url).await.unwrap();
+        let key = bucket(
+            url::Url::parse("https://example.org/dav/").unwrap(),
+            "reader",
+        );
+        let cutoff = retention_cutoff(Local::now().date_naive());
+        let old_day = (NaiveDate::parse_from_str(&cutoff, "%Y-%m-%d").unwrap()
+            - chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+        insert_row(&pool, &key, &old_day, 1).await;
+        insert_row(&pool, &key, &cutoff, 1).await;
+
+        let service = WebdavUsage::new(pool.clone());
+        service.current(key.clone()).await.unwrap();
+
+        let old_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM webdav_usage WHERE day = ?")
+            .bind(&old_day)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let kept_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM webdav_usage WHERE day = ?")
+            .bind(&cutoff)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(old_count, 0);
+        assert_eq!(kept_count, 1);
+
+        drop(service);
+        pool.close().await;
+        let _ = std::fs::remove_file(path);
+    }
 
     #[tokio::test]
     async fn daily_totals_survive_reopen_and_stay_in_month() {
@@ -165,6 +257,6 @@ mod tests {
             .categories
             .is_empty());
         pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        let _ = std::fs::remove_file(path);
     }
 }

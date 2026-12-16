@@ -14,22 +14,28 @@ export function backupSummary(entries: LegadoWebdavBackupEntry[]) {
   return { bytes, unknown }
 }
 
+export type UsageCategory = 'backup' | 'progress' | 'other'
+
 export const categoryLabels = {
-  progress: '进度同步',
   backup: '备份恢复',
-  directory: '目录操作',
+  progress: '进度同步',
   other: '其他',
-} satisfies Record<WebdavUsageRow['category'], string>
+} satisfies Record<UsageCategory, string>
+
+// 旧版本记录的 directory 行也归入“其他”
+function displayCategory(category: WebdavUsageRow['category']): UsageCategory {
+  return category === 'backup' || category === 'progress' ? category : 'other'
+}
 
 export function summarizeUsage(categories: WebdavUsageRow[]) {
   const empty = () => ({
     requests: 0, failures: 0, retries: 0, uncertain: 0, submittedBytes: 0, receivedBytes: 0,
   })
   const total = empty()
-  const rows = (Object.keys(categoryLabels) as WebdavUsageRow['category'][]).map(category => {
+  const rows = (Object.keys(categoryLabels) as UsageCategory[]).map(category => {
     const counts = empty()
     for (const row of categories) {
-      if (row.category !== category) continue
+      if (displayCategory(row.category) !== category) continue
       for (const key of Object.keys(counts) as (keyof typeof counts)[]) {
         counts[key] += row[key]
         total[key] += row[key]

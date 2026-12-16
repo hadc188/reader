@@ -89,6 +89,7 @@ export function uploadLegadoBookProgress(
 }
 
 export interface WebdavUsageRow {
+  // 'directory' 是旧版本写入的分类，读取时统一归入 other
   category: 'progress' | 'backup' | 'directory' | 'other'
   requests: number
   failures: number

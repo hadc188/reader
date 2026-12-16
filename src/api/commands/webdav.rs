@@ -727,7 +727,7 @@ pub async fn list_legado_webdav_backups(
     let (directory_urls, root_url) = legado_root_webdav_urls(&config)?;
     ensure_webdav_directories(&client, &directory_urls, &config).await?;
     let method = propfind_method()?;
-    let mut meter = client.attempt("directory", false);
+    let mut meter = client.attempt("other", false);
     let request = authorized_request(&client, method, &root_url, &config)
         .header("Depth", "1")
         .header(reqwest::header::CONTENT_TYPE, "application/xml")
@@ -1085,7 +1085,7 @@ async fn ensure_webdav_directories(
     let method = reqwest::Method::from_bytes(b"MKCOL")
         .map_err(|error| AppError::Internal(error.into()))?;
     for url in directory_urls {
-        let mut meter = client.attempt("directory", false);
+        let mut meter = client.attempt("other", false);
         let request = authorized_request(client, method.clone(), url, config);
         let response = meter.send(request).await?;
         ensure_webdav_status(&mut meter, response, &[200, 201, 204, 405]).await?;
@@ -1415,7 +1415,7 @@ async fn list_legado_progress_files(
     config: &LegadoWebdavConfig,
 ) -> Result<Vec<String>, AppError> {
     let method = propfind_method()?;
-    let mut meter = client.attempt("directory", false);
+    let mut meter = client.attempt("other", false);
     let request = authorized_request(client, method, progress_dir, config)
         .header("Depth", "1")
         .header(reqwest::header::CONTENT_TYPE, "application/xml")

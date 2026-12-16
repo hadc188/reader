@@ -648,11 +648,20 @@ export function useHorizontalPaging(
       constrainBlockMedia(block, pageHeight, lineHeightPx),
     )
 
+    // 宿主需携带 data-v-*，:deep 后代规则才能在测量端命中
+    const measurerHost = document.createElement('div')
+    measurerHost.setAttribute('aria-hidden', 'true')
+    measurerHost.style.display = 'contents'
+    for (const attribute of Array.from(container.attributes)) {
+      if (attribute.name.startsWith('data-v-')) measurerHost.setAttribute(attribute.name, attribute.value)
+    }
     const measurer = document.createElement('div')
     measurer.className = 'chapter-text horizontal-page-content'
     for (const attribute of Array.from(container.attributes)) {
       if (attribute.name.startsWith('data-v-')) measurer.setAttribute(attribute.name, attribute.value)
     }
+    measurer.style.setProperty('--p-spacing', `${config.value.paragraphSpacing}em`)
+    measurer.style.setProperty('--reader-line-height', String(config.value.lineHeight))
     measurer.style.position = 'fixed'
     measurer.style.left = '-99999px'
     measurer.style.top = '0'
@@ -669,7 +678,8 @@ export function useHorizontalPaging(
     measurer.style.wordBreak = 'normal'
     measurer.style.overflowWrap = 'break-word'
     measurer.style.textAlign = 'left'
-    document.body.appendChild(measurer)
+    measurerHost.appendChild(measurer)
+    document.body.appendChild(measurerHost)
 
     const pages: string[] = []
     let currentParts: string[] = [titleHtml]
@@ -822,7 +832,7 @@ export function useHorizontalPaging(
 
     const mergedPages = mergeOrphanPunctuationPages(pages)
 
-    document.body.removeChild(measurer)
+    document.body.removeChild(measurerHost)
     horizontalPages.value = mergedPages
     pagedContentSnapshot = contentSnapshot
     pagedLayoutSignature = layoutSignature

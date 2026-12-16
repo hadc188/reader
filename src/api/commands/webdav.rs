@@ -1,6 +1,7 @@
 use crate::api::commands::{decode_header_file_name, decode_upload_body};
 use crate::api::AppState;
 use crate::error::error::{ApiResponse, AppError};
+use crate::service::webdav_usage_service::{bucket, CategoryUsage, MonthlyUsage, WebdavUsage};
 use crate::util::time::now_ts;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -89,6 +90,7 @@ pub struct LegadoWebdavBackupUploadRequest {
 pub struct LegadoWebdavBackupEntry {
     pub name: String,
     pub size: u64,
+    pub size_known: bool,
     pub last_modified: i64,
 }
 
@@ -515,28 +517,157 @@ pub async fn open_webdav_folder(
     Ok(ApiResponse::ok(serde_json::json!({ "opened": true })))
 }
 
+#[derive(Deserialize)]
+pub struct UsageConfig {
+    url: String,
+    account: String,
+    directory: Option<String>,
+}
+
+#[tauri::command]
+pub async fn get_legado_webdav_usage(
+    state: tauri::State<'_, AppState>,
+    config: UsageConfig,
+) -> Result<ApiResponse<MonthlyUsage>, AppError> {
+    let key = usage_key(&config.url, &config.account, config.directory.as_deref())?;
+    Ok(ApiResponse::ok(state.webdav_usage.current(key).await?))
+}
+
+fn usage_key(url: &str, account: &str, directory: Option<&str>) -> Result<String, AppError> {
+    let (_, root) = normalized_root(url, account, directory)?;
+    Ok(bucket(root, account))
+}
+
+struct WebdavClient {
+    http: reqwest::Client,
+    usage: WebdavUsage,
+    key: String,
+}
+
+impl WebdavClient {
+    fn new(
+        http: reqwest::Client,
+        usage: &WebdavUsage,
+        config: &LegadoWebdavConfig,
+    ) -> Result<Self, AppError> {
+        Ok(Self {
+            http,
+            usage: usage.clone(),
+            key: bucket(authenticated_root(config)?.1, &config.account),
+        })
+    }
+
+    fn attempt(&self, category: &str, retry: bool) -> Attempt<'_> {
+        Attempt {
+            client: self,
+            day: chrono::Local::now().format("%Y-%m-%d").to_string(),
+            row: CategoryUsage {
+                category: category.into(),
+                requests: 1,
+                failures: 1,
+                retries: retry.into(),
+                submitted_bytes: 0,
+                received_bytes: 0,
+                uncertain: 1,
+            },
+            unknown_body: false,
+        }
+    }
+}
+
+// One application-level submission. Early returns (including validation errors)
+// are failures unless the caller explicitly accepts the result.
+struct Attempt<'a> {
+    client: &'a WebdavClient,
+    day: String,
+    row: CategoryUsage,
+    unknown_body: bool,
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        self.client
+            .usage
+            .record(&self.client.key, &self.day, std::mem::take(&mut self.row));
+    }
+}
+
+impl Attempt<'_> {
+    async fn send(
+        &mut self,
+        builder: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let request = builder.build()?;
+        if let Some(body) = request.body() {
+            match body.as_bytes() {
+                Some(bytes) => self.row.submitted_bytes = bytes.len() as i64,
+                None => self.unknown_body = true,
+            }
+        }
+        let response = self.client.http.execute(request).await?;
+        if response.content_length() == Some(0) {
+            self.complete_body();
+        }
+        Ok(response)
+    }
+
+    fn complete_body(&mut self) {
+        self.row.uncertain = self.unknown_body.into();
+    }
+
+    fn success(&mut self) {
+        self.row.failures = 0;
+    }
+
+    async fn bytes(&mut self, mut response: reqwest::Response) -> Result<Vec<u8>, reqwest::Error> {
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            self.row.received_bytes += chunk.len() as i64;
+            body.extend_from_slice(&chunk);
+        }
+        self.complete_body();
+        Ok(body)
+    }
+
+    async fn error_text(&mut self, response: reqwest::Response) -> String {
+        // Keep reqwest's text decoding (including feature-dependent charset handling).
+        let headers = response.headers().clone();
+        let Ok(body) = self.bytes(response).await else {
+            return String::new();
+        };
+        let mut buffered = http::Response::new(body);
+        *buffered.headers_mut() = headers;
+        reqwest::Response::from(buffered)
+            .text()
+            .await
+            .unwrap_or_default()
+    }
+}
+
 #[tauri::command]
 pub async fn test_legado_webdav(
+    state: tauri::State<'_, AppState>,
     config: LegadoWebdavConfig,
 ) -> Result<ApiResponse<Value>, AppError> {
-    let client = webdav_client()?;
+    let client = WebdavClient::new(webdav_client()?, &state.webdav_usage, &config)?;
     let (directory_urls, root_url) = legado_root_webdav_urls(&config)?;
     ensure_webdav_directories(&client, &directory_urls, &config).await?;
     let method = propfind_method()?;
-    let response = authorized_request(&client, method, &root_url, &config)
-        .header("Depth", "0")
-        .send()
-        .await?;
-    ensure_webdav_status(response, &[200, 207]).await?;
+    let mut meter = client.attempt("other", false);
+    let request = authorized_request(&client, method, &root_url, &config).header("Depth", "0");
+    let response = meter.send(request).await?;
+    ensure_webdav_status(&mut meter, response, &[200, 207]).await?;
+    meter.success();
     Ok(ApiResponse::ok(serde_json::json!({ "connected": true })))
 }
 
 #[tauri::command]
 pub async fn sync_legado_book_progress(
+    state: tauri::State<'_, AppState>,
     req: LegadoProgressRequest,
 ) -> Result<ApiResponse<LegadoProgressResponse>, AppError> {
     validate_progress(&req.progress)?;
-    let client = webdav_client()?;
+    let client = WebdavClient::new(webdav_client()?, &state.webdav_usage, &req.config)?;
     let (_, progress_dir) = ensure_legado_progress_dir(&client, &req.config).await?;
     let location =
         locate_legado_progress_file(&client, &progress_dir, &req.config, &req.progress).await?;
@@ -570,10 +701,11 @@ pub async fn sync_legado_book_progress(
 
 #[tauri::command]
 pub async fn upload_legado_book_progress(
+    state: tauri::State<'_, AppState>,
     req: LegadoProgressRequest,
 ) -> Result<ApiResponse<LegadoProgressResponse>, AppError> {
     validate_progress(&req.progress)?;
-    let client = webdav_client()?;
+    let client = WebdavClient::new(webdav_client()?, &state.webdav_usage, &req.config)?;
     let (_, progress_dir) = ensure_legado_progress_dir(&client, &req.config).await?;
     let location =
         locate_legado_progress_file(&client, &progress_dir, &req.config, &req.progress).await?;
@@ -588,63 +720,76 @@ pub async fn upload_legado_book_progress(
 
 #[tauri::command]
 pub async fn list_legado_webdav_backups(
+    state: tauri::State<'_, AppState>,
     config: LegadoWebdavConfig,
 ) -> Result<ApiResponse<Vec<LegadoWebdavBackupEntry>>, AppError> {
-    let client = webdav_client()?;
+    let client = WebdavClient::new(webdav_client()?, &state.webdav_usage, &config)?;
     let (directory_urls, root_url) = legado_root_webdav_urls(&config)?;
     ensure_webdav_directories(&client, &directory_urls, &config).await?;
     let method = propfind_method()?;
-    let response = authorized_request(&client, method, &root_url, &config)
+    let mut meter = client.attempt("other", false);
+    let request = authorized_request(&client, method, &root_url, &config)
         .header("Depth", "1")
         .header(reqwest::header::CONTENT_TYPE, "application/xml")
-        .body("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:getcontentlength/><d:getlastmodified/><d:resourcetype/></d:prop></d:propfind>")
-        .send()
-        .await?;
-    let response = ensure_webdav_status(response, &[200, 207]).await?;
-    let body = response.bytes().await?;
+        .body("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:getcontentlength/><d:getlastmodified/><d:resourcetype/></d:prop></d:propfind>");
+    let response = meter.send(request).await?;
+    let response = ensure_webdav_status(&mut meter, response, &[200, 207]).await?;
+    let body = meter.bytes(response).await?;
     let mut entries = parse_webdav_backup_entries(&body, &root_url)?;
+    meter.success();
     entries.sort_by(|left, right| right.last_modified.cmp(&left.last_modified));
     Ok(ApiResponse::ok(entries))
 }
 
 #[tauri::command]
 pub async fn upload_legado_webdav_backup(
+    state: tauri::State<'_, AppState>,
     req: LegadoWebdavBackupUploadRequest,
 ) -> Result<ApiResponse<LegadoWebdavBackupEntry>, AppError> {
     validate_archive_filename(&req.filename)?;
     let archive_bytes = tokio::task::spawn_blocking(move || build_backup_archive(req.files))
         .await
         .map_err(|error| AppError::Internal(error.into()))??;
-    let client = webdav_client()?;
+    let client = WebdavClient::new(webdav_client()?, &state.webdav_usage, &req.config)?;
     let (directory_urls, root_url) = legado_root_webdav_urls(&req.config)?;
     ensure_webdav_directories(&client, &directory_urls, &req.config).await?;
     let file_url = format!("{}{}", root_url, encode_webdav_filename(&req.filename));
     let size = archive_bytes.len() as u64;
-    let response = authorized_request(&client, reqwest::Method::PUT, &file_url, &req.config)
+    let mut meter = client.attempt("backup", false);
+    let request = authorized_request(&client, reqwest::Method::PUT, &file_url, &req.config)
         .header(reqwest::header::CONTENT_TYPE, "application/zip")
-        .body(archive_bytes)
-        .send()
-        .await?;
-    ensure_webdav_status(response, &[200, 201, 204]).await?;
+        .body(archive_bytes);
+    let response = meter.send(request).await?;
+    ensure_webdav_status(&mut meter, response, &[200, 201, 204]).await?;
+    meter.success();
     Ok(ApiResponse::ok(LegadoWebdavBackupEntry {
         name: req.filename,
         size,
+        size_known: true,
         last_modified: now_ts() * 1000,
     }))
 }
 
 #[tauri::command]
 pub async fn download_legado_webdav_backup(
+    state: tauri::State<'_, AppState>,
+    req: LegadoWebdavBackupRequest,
+) -> Result<BinaryResponse, AppError> {
+    download_backup(&state.webdav_usage, req).await
+}
+
+async fn download_backup(
+    usage: &WebdavUsage,
     req: LegadoWebdavBackupRequest,
 ) -> Result<BinaryResponse, AppError> {
     validate_archive_filename(&req.filename)?;
     let (_, root_url) = legado_root_webdav_urls(&req.config)?;
     let file_url = format!("{}{}", root_url, encode_webdav_filename(&req.filename));
-    let client = webdav_download_client()?;
+    let client = WebdavClient::new(webdav_download_client()?, usage, &req.config)?;
     let mut last_error = None;
 
     for attempt in 1..=WEBDAV_DOWNLOAD_ATTEMPTS {
-        match download_webdav_file_with_client(&client, &file_url, &req.config).await {
+        match download_webdav_file_with_client(&client, &file_url, &req.config, attempt > 1).await {
             Ok(bytes) => {
                 return Ok(BinaryResponse {
                     bytes,
@@ -672,11 +817,12 @@ pub async fn download_legado_webdav_backup(
 
 #[tauri::command]
 pub async fn save_legado_webdav_backup_as(
+    state: tauri::State<'_, AppState>,
     app: tauri::AppHandle,
     req: LegadoWebdavBackupRequest,
 ) -> Result<ApiResponse<Value>, AppError> {
     let file_name = req.filename.clone();
-    let binary = download_legado_webdav_backup(req).await?;
+    let binary = download_legado_webdav_backup(state, req).await?;
     let Some(file) = app
         .dialog()
         .file()
@@ -701,9 +847,10 @@ pub async fn save_legado_webdav_backup_as(
 
 #[tauri::command]
 pub async fn get_legado_webdav_backup_archive(
+    state: tauri::State<'_, AppState>,
     req: LegadoWebdavBackupRequest,
 ) -> Result<ApiResponse<Value>, AppError> {
-    let binary = download_legado_webdav_backup(req).await?;
+    let binary = download_legado_webdav_backup(state, req).await?;
     let contents = tokio::task::spawn_blocking(move || read_backup_archive(binary.bytes))
         .await
         .map_err(|error| AppError::Internal(error.into()))??;
@@ -712,16 +859,18 @@ pub async fn get_legado_webdav_backup_archive(
 
 #[tauri::command]
 pub async fn delete_legado_webdav_backup(
+    state: tauri::State<'_, AppState>,
     req: LegadoWebdavBackupRequest,
 ) -> Result<ApiResponse<String>, AppError> {
     validate_archive_filename(&req.filename)?;
-    let client = webdav_client()?;
+    let client = WebdavClient::new(webdav_client()?, &state.webdav_usage, &req.config)?;
     let (_, root_url) = legado_root_webdav_urls(&req.config)?;
     let file_url = format!("{}{}", root_url, encode_webdav_filename(&req.filename));
-    let response = authorized_request(&client, reqwest::Method::DELETE, &file_url, &req.config)
-        .send()
-        .await?;
-    ensure_webdav_status(response, &[200, 204, 404]).await?;
+    let mut meter = client.attempt("other", false);
+    let request = authorized_request(&client, reqwest::Method::DELETE, &file_url, &req.config);
+    let response = meter.send(request).await?;
+    ensure_webdav_status(&mut meter, response, &[200, 204, 404]).await?;
+    meter.success();
     Ok(ApiResponse::ok(String::new()))
 }
 
@@ -745,19 +894,22 @@ fn webdav_download_client() -> Result<reqwest::Client, AppError> {
 }
 
 async fn download_webdav_file_with_client(
-    client: &reqwest::Client,
+    client: &WebdavClient,
     file_url: &str,
     config: &LegadoWebdavConfig,
+    retry: bool,
 ) -> Result<Vec<u8>, WebdavDownloadError> {
-    let response = authorized_request(client, reqwest::Method::GET, file_url, config)
-        .header(reqwest::header::ACCEPT_ENCODING, "identity")
-        .send()
+    let mut meter = client.attempt("backup", retry);
+    let request = authorized_request(client, reqwest::Method::GET, file_url, config)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity");
+    let response = meter
+        .send(request)
         .await
         .map_err(WebdavDownloadError::Transport)?;
 
     if response.status() != reqwest::StatusCode::OK {
         let status = response.status().as_u16();
-        let message = response.text().await.unwrap_or_default();
+        let message = meter.error_text(response).await;
         let detail = message.trim().chars().take(160).collect::<String>();
         let error = AppError::BadRequest(if detail.is_empty() {
             format!("网盘请求失败（状态码 {status}）")
@@ -773,7 +925,7 @@ async fn download_webdav_file_with_client(
             "远端备份压缩包超过 128 MB".to_string(),
         )));
     }
-    let bytes = read_download_body(response, MAX_BACKUP_ARCHIVE_BYTES).await?;
+    let bytes = read_download_body(&mut meter, response, MAX_BACKUP_ARCHIVE_BYTES).await?;
     if bytes.len() as u64 > MAX_BACKUP_ARCHIVE_BYTES {
         return Err(WebdavDownloadError::Status(AppError::BadRequest(
             "远端备份压缩包超过 128 MB".to_string(),
@@ -790,6 +942,7 @@ async fn download_webdav_file_with_client(
             "远端备份下载不完整，ZIP 文件缺少结尾记录，请重试".to_string(),
         ));
     }
+    meter.success();
     Ok(bytes)
 }
 
@@ -808,6 +961,7 @@ fn has_zip_end_record(bytes: &[u8]) -> bool {
 }
 
 async fn read_download_body(
+    meter: &mut Attempt<'_>,
     response: reqwest::Response,
     max_bytes: u64,
 ) -> Result<Vec<u8>, WebdavDownloadError> {
@@ -815,6 +969,7 @@ async fn read_download_body(
     let mut bytes = Vec::new();
     while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
         let chunk = chunk.map_err(WebdavDownloadError::Body)?;
+        meter.row.received_bytes += chunk.len() as i64;
         let new_len = bytes.len().checked_add(chunk.len()).ok_or_else(|| {
             WebdavDownloadError::Status(AppError::BadRequest(
                 "远端备份压缩包超过 128 MB".to_string(),
@@ -827,22 +982,24 @@ async fn read_download_body(
         }
         bytes.extend_from_slice(&chunk);
     }
+    meter.complete_body();
     Ok(bytes)
 }
 
 fn authorized_request(
-    client: &reqwest::Client,
+    client: &WebdavClient,
     method: reqwest::Method,
     url: &str,
     config: &LegadoWebdavConfig,
 ) -> reqwest::RequestBuilder {
     client
+        .http
         .request(method, url)
         .basic_auth(config.account.trim(), Some(config.password.as_str()))
 }
 
 async fn ensure_legado_progress_dir(
-    client: &reqwest::Client,
+    client: &WebdavClient,
     config: &LegadoWebdavConfig,
 ) -> Result<(String, String), AppError> {
     let (directory_urls, progress_dir) = legado_webdav_urls(config)?;
@@ -865,8 +1022,26 @@ fn legado_webdav_urls(config: &LegadoWebdavConfig) -> Result<(Vec<String>, Strin
 }
 
 fn legado_root_webdav_urls(config: &LegadoWebdavConfig) -> Result<(Vec<String>, String), AppError> {
-    let raw_url = config.url.trim();
-    if raw_url.is_empty() || config.account.trim().is_empty() || config.password.is_empty() {
+    let (urls, root) = authenticated_root(config)?;
+    Ok((urls, root.to_string()))
+}
+
+fn authenticated_root(config: &LegadoWebdavConfig) -> Result<(Vec<String>, url::Url), AppError> {
+    if config.password.is_empty() {
+        return Err(AppError::BadRequest(
+            "请完整填写网盘地址、账号和密码".to_string(),
+        ));
+    }
+    normalized_root(&config.url, &config.account, config.directory.as_deref())
+}
+
+fn normalized_root(
+    raw_url: &str,
+    account: &str,
+    directory: Option<&str>,
+) -> Result<(Vec<String>, url::Url), AppError> {
+    let raw_url = raw_url.trim();
+    if raw_url.is_empty() || account.trim().is_empty() {
         return Err(AppError::BadRequest("请完整填写网盘地址、账号和密码".to_string()));
     }
     let mut url = url::Url::parse(raw_url)
@@ -877,9 +1052,7 @@ fn legado_root_webdav_urls(config: &LegadoWebdavConfig) -> Result<(Vec<String>, 
     url.set_query(None);
     url.set_fragment(None);
 
-    let directory = config
-        .directory
-        .as_deref()
+    let directory = directory
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or("legado");
@@ -901,22 +1074,22 @@ fn legado_root_webdav_urls(config: &LegadoWebdavConfig) -> Result<(Vec<String>, 
             .push("");
         urls.push(url.to_string());
     }
-    let root_url = urls.last().cloned().unwrap_or_default();
-    Ok((urls, root_url))
+    Ok((urls, url))
 }
 
 async fn ensure_webdav_directories(
-    client: &reqwest::Client,
+    client: &WebdavClient,
     directory_urls: &[String],
     config: &LegadoWebdavConfig,
 ) -> Result<(), AppError> {
     let method = reqwest::Method::from_bytes(b"MKCOL")
         .map_err(|error| AppError::Internal(error.into()))?;
     for url in directory_urls {
-        let response = authorized_request(client, method.clone(), url, config)
-            .send()
-            .await?;
-        ensure_webdav_status(response, &[200, 201, 204, 405]).await?;
+        let mut meter = client.attempt("other", false);
+        let request = authorized_request(client, method.clone(), url, config);
+        let response = meter.send(request).await?;
+        ensure_webdav_status(&mut meter, response, &[200, 201, 204, 405]).await?;
+        meter.success();
     }
     Ok(())
 }
@@ -955,6 +1128,7 @@ fn parse_webdav_backup_entries(
                                 current = Some(LegadoWebdavBackupEntry {
                                     name,
                                     size: 0,
+                                    size_known: false,
                                     last_modified: 0,
                                 });
                             }
@@ -962,7 +1136,9 @@ fn parse_webdav_backup_entries(
                     }
                     "getcontentlength" => {
                         if let Some(entry) = current.as_mut() {
-                            entry.size = value.trim().parse().unwrap_or(0);
+                            let size = value.trim().parse::<u64>();
+                            entry.size_known = size.is_ok();
+                            entry.size = size.unwrap_or(0);
                         }
                     }
                     "getlastmodified" => {
@@ -1083,7 +1259,7 @@ struct LegadoProgressLocation {
 /// 单个目标失败不中止其余写入（某个文件名可能恰好没权限），
 /// 但全部失败时必须把错误报出去，否则会静默地「同步成功却没写进去」。
 async fn upload_legado_progress_to_all(
-    client: &reqwest::Client,
+    client: &WebdavClient,
     location: &LegadoProgressLocation,
     config: &LegadoWebdavConfig,
     progress: &LegadoBookProgress,
@@ -1112,7 +1288,7 @@ async fn upload_legado_progress_to_all(
 /// 按书名找回两端各自写入的那份，选出进度最靠前的作为远端进度，
 /// 并把这些文件名全部作为上传目标，让两端都能读到、真正收敛。
 async fn locate_legado_progress_file(
-    client: &reqwest::Client,
+    client: &WebdavClient,
     progress_dir: &str,
     config: &LegadoWebdavConfig,
     progress: &LegadoBookProgress,
@@ -1234,23 +1410,26 @@ fn progress_file_url(
 
 /// 列举 `bookProgress` 目录下的进度文件名（已解码，只含文件名）。
 async fn list_legado_progress_files(
-    client: &reqwest::Client,
+    client: &WebdavClient,
     progress_dir: &str,
     config: &LegadoWebdavConfig,
 ) -> Result<Vec<String>, AppError> {
     let method = propfind_method()?;
-    let response = authorized_request(client, method, progress_dir, config)
+    let mut meter = client.attempt("other", false);
+    let request = authorized_request(client, method, progress_dir, config)
         .header("Depth", "1")
         .header(reqwest::header::CONTENT_TYPE, "application/xml")
-        .body("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/></d:prop></d:propfind>")
-        .send()
-        .await?;
-    let response = ensure_webdav_status(response, &[200, 207, 404]).await?;
+        .body("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/></d:prop></d:propfind>");
+    let response = meter.send(request).await?;
+    let response = ensure_webdav_status(&mut meter, response, &[200, 207, 404]).await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
+        meter.success();
         return Ok(Vec::new());
     }
-    let body = response.bytes().await?;
-    parse_webdav_file_names(&body, progress_dir)
+    let body = meter.bytes(response).await?;
+    let files = parse_webdav_file_names(&body, progress_dir)?;
+    meter.success();
+    Ok(files)
 }
 
 /// 从 PROPFIND 响应里提取单层文件名。
@@ -1295,48 +1474,52 @@ fn parse_webdav_file_names(body: &[u8], root_url: &str) -> Result<Vec<String>, A
 }
 
 async fn download_legado_progress(
-    client: &reqwest::Client,
+    client: &WebdavClient,
     url: &str,
     config: &LegadoWebdavConfig,
 ) -> Result<Option<LegadoBookProgress>, AppError> {
-    let response = authorized_request(client, reqwest::Method::GET, url, config)
-        .send()
-        .await?;
+    let mut meter = client.attempt("progress", false);
+    let request = authorized_request(client, reqwest::Method::GET, url, config);
+    let response = meter.send(request).await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
+        meter.success();
         return Ok(None);
     }
-    let response = ensure_webdav_status(response, &[200]).await?;
+    let response = ensure_webdav_status(&mut meter, response, &[200]).await?;
     if response.content_length().is_some_and(|size| size as usize > MAX_SYNC_PROGRESS_BYTES) {
         return Err(AppError::BadRequest("云端阅读进度文件过大".to_string()));
     }
-    let bytes = response.bytes().await?;
+    let bytes = meter.bytes(response).await?;
     if bytes.len() > MAX_SYNC_PROGRESS_BYTES {
         return Err(AppError::BadRequest("云端阅读进度文件过大".to_string()));
     }
     let progress = serde_json::from_slice::<LegadoBookProgress>(&bytes)
         .map_err(|_| AppError::BadRequest("云端阅读进度文件格式无效".to_string()))?;
     validate_progress(&progress)?;
+    meter.success();
     Ok(Some(progress))
 }
 
 async fn upload_legado_progress(
-    client: &reqwest::Client,
+    client: &WebdavClient,
     url: &str,
     config: &LegadoWebdavConfig,
     progress: &LegadoBookProgress,
 ) -> Result<(), AppError> {
     let body = serde_json::to_vec(progress)
         .map_err(|error| AppError::Internal(error.into()))?;
-    let response = authorized_request(client, reqwest::Method::PUT, url, config)
+    let mut meter = client.attempt("progress", false);
+    let request = authorized_request(client, reqwest::Method::PUT, url, config)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(body)
-        .send()
-        .await?;
-    ensure_webdav_status(response, &[200, 201, 204]).await?;
+        .body(body);
+    let response = meter.send(request).await?;
+    ensure_webdav_status(&mut meter, response, &[200, 201, 204]).await?;
+    meter.success();
     Ok(())
 }
 
 async fn ensure_webdav_status(
+    meter: &mut Attempt<'_>,
     response: reqwest::Response,
     accepted: &[u16],
 ) -> Result<reqwest::Response, AppError> {
@@ -1344,7 +1527,7 @@ async fn ensure_webdav_status(
     if accepted.contains(&status.as_u16()) {
         return Ok(response);
     }
-    let message = response.text().await.unwrap_or_default();
+    let message = meter.error_text(response).await;
     let detail = message.trim().chars().take(160).collect::<String>();
     Err(AppError::BadRequest(if detail.is_empty() {
         format!("网盘请求失败（状态码 {}）", status.as_u16())
@@ -1617,6 +1800,180 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    #[test]
+    fn usage_config_ignores_credentials_and_normalizes_directory() {
+        let config: UsageConfig =
+            serde_json::from_str(r#"{"url":"https://EXAMPLE.org/dav","account":" reader "}"#)
+                .unwrap();
+        let key = usage_key(&config.url, &config.account, config.directory.as_deref()).unwrap();
+        assert_eq!(
+            key,
+            usage_key(
+                "https://user:secret@example.org:443/dav/?q=x#y",
+                "reader",
+                Some("/legado/")
+            )
+            .unwrap()
+        );
+        assert_ne!(key, usage_key(&config.url, "other", None).unwrap());
+        assert_ne!(
+            key,
+            usage_key(&config.url, "reader", Some("other")).unwrap()
+        );
+        assert_eq!(key.len(), 64);
+    }
+
+    #[test]
+    fn backup_size_distinguishes_zero_from_invalid_or_missing() {
+        for (value, known) in [
+            ("", false),
+            ("0", true),
+            ("-1", false),
+            ("abc", false),
+            ("18446744073709551616", false),
+        ] {
+            let xml = format!("<response><href>/backup.zip</href><getcontentlength>{value}</getcontentlength></response>");
+            let entries =
+                parse_webdav_backup_entries(xml.as_bytes(), "https://example.org/").unwrap();
+            assert_eq!(entries[0].size, 0);
+            assert_eq!(
+                serde_json::to_value(&entries[0]).unwrap()["sizeKnown"],
+                known
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_counts_each_progress_candidate_and_tolerated_failure() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = LegadoWebdavConfig {
+            url: format!("http://{}/", listener.local_addr().unwrap()),
+            account: "reader".into(),
+            password: "secret".into(),
+            directory: None,
+        };
+        let progress = LegadoBookProgress {
+            name: "Fake".into(),
+            author: "A".into(),
+            dur_chapter_index: 1,
+            dur_chapter_pos: 0,
+            dur_chapter_time: 0,
+            dur_chapter_title: None,
+        };
+        let json = serde_json::to_string(&progress).unwrap();
+        let size = json.len() as i64;
+        let listing = "<multistatus><href>/legado/bookProgress/Fake_alt.json</href><href>/legado/bookProgress/Fake_bad.json</href></multistatus>";
+        let server = tokio::spawn(async move {
+            let mut submitted = 0;
+            for (method, status, body) in [
+                ("MKCOL", 405, ""),
+                ("MKCOL", 405, ""),
+                ("PROPFIND", 207, listing),
+                ("GET", 200, json.as_str()),
+                ("GET", 200, "!"),
+                ("GET", 404, ""),
+                ("PUT", 204, ""),
+                ("PUT", 500, "oops"),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                assert_eq!(line.split_whitespace().next(), Some(method));
+                let mut len = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut payload = vec![0; len];
+                socket.read_exact(&mut payload).await.unwrap();
+                if method == "PUT" {
+                    assert_eq!(payload, json.as_bytes());
+                }
+                submitted += len as i64;
+                let reply = format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+            (listener, submitted)
+        });
+        let pool = crate::storage::db::init_pool("sqlite::memory:")
+            .await
+            .unwrap();
+        let usage = WebdavUsage::new(pool.clone());
+        let client = WebdavClient::new(webdav_client().unwrap(), &usage, &config).unwrap();
+        let (_, dir) = ensure_legado_progress_dir(&client, &config).await.unwrap();
+        let location = locate_legado_progress_file(&client, &dir, &config, &progress)
+            .await
+            .unwrap();
+        assert!(location.remote.is_some());
+        upload_legado_progress_to_all(&client, &location, &config, &progress)
+            .await
+            .unwrap();
+        let (listener, submitted) = server.await.unwrap();
+        let rows = usage.current(client.key.clone()).await.unwrap().categories;
+        assert_eq!(rows.len(), 2);
+        let (directory, transfers) = (&rows[0], &rows[1]);
+        assert_eq!(
+            (
+                directory.requests,
+                directory.failures,
+                directory.received_bytes
+            ),
+            (3, 0, listing.len() as i64)
+        );
+        assert_eq!(
+            (
+                transfers.requests,
+                transfers.failures,
+                transfers.retries,
+                transfers.uncertain
+            ),
+            (5, 2, 0, 0)
+        );
+        assert_eq!(transfers.received_bytes, size + 5);
+        assert_eq!(transfers.submitted_bytes, size * 2);
+        assert_eq!(
+            directory.submitted_bytes + transfers.submitted_bytes,
+            submitted
+        );
+        assert!(usage
+            .current(usage_key(&config.url, "other", None).unwrap())
+            .await
+            .unwrap()
+            .categories
+            .is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
+
+        // A closed database must not turn an accepted remote result into an error.
+        pool.close().await;
+        let reply = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            socket.read(&mut request).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 404 Missing\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let (_, result) = tokio::join!(
+            reply,
+            download_legado_progress(&client, &config.url, &config)
+        );
+        assert!(result.unwrap().is_none());
+        assert!(usage.current(client.key.clone()).await.is_err());
+    }
+
     async fn spawn_truncated_zip_server() -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1662,13 +2019,30 @@ mod tests {
             directory: Some("legado".to_string()),
         };
 
-        let result = download_legado_webdav_backup(LegadoWebdavBackupRequest {
-            config,
-            filename: "backup-test.zip".to_string(),
-        })
+        let pool = crate::storage::db::init_pool("sqlite::memory:")
+            .await
+            .unwrap();
+        let usage = WebdavUsage::new(pool);
+        let key = usage_key(&config.url, &config.account, config.directory.as_deref()).unwrap();
+        let result = download_backup(
+            &usage,
+            LegadoWebdavBackupRequest {
+                config,
+                filename: "backup-test.zip".to_string(),
+            },
+        )
         .await;
 
-        assert!(result.is_ok());
+        let len = result.unwrap().bytes.len() as i64;
+        let rows = usage.current(key).await.unwrap().categories;
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.category, "backup");
+        assert_eq!(
+            (row.requests, row.failures, row.retries, row.uncertain),
+            (3, 2, 2, 2)
+        );
+        assert_eq!(row.received_bytes, len + 2 * (len / 2));
         assert_eq!(requests.load(Ordering::SeqCst), 3);
     }
 

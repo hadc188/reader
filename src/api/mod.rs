@@ -18,6 +18,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct AppState {
     pub config: AppConfig,
+    pub webdav_usage: crate::service::webdav_usage_service::WebdavUsage,
     pub book_service: Arc<BookService>,
     pub book_source_service: Arc<BookSourceService>,
     pub user_service: Arc<UserService>,
@@ -187,6 +188,7 @@ pub fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + '
         commands::webdav::sync_legado_book_progress,
         commands::webdav::upload_legado_book_progress,
         commands::webdav::list_legado_webdav_backups,
+        commands::webdav::get_legado_webdav_usage,
         commands::webdav::upload_legado_webdav_backup,
         commands::webdav::download_legado_webdav_backup,
         commands::webdav::save_legado_webdav_backup_as,

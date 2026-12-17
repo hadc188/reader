@@ -1499,8 +1499,8 @@ async function readChapter(index: number) {
 async function addToShelf() {
   const b = activeBook()
   try {
-    await saveBook(b)
-    await shelfStore.fetchBooks()
+    const saved = await saveBook(b)
+    shelfStore.applySavedBook(saved)
     appStore.showToast('成功加入书架', 'success')
   } catch (e: unknown) {
     appStore.showToast((e as Error).message || '加入书架失败', 'error')

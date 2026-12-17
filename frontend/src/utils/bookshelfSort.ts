@@ -113,7 +113,7 @@ const MAX_BOOK_SORT = BOOK_SORT_KEYS.author
  *  直接用 `Math.max` 比较会把所有书都判成「更新时间」相同, 综合排序形同失效。
  *  秒级阈值取 1e11 (约 5138 年): 毫秒时间戳自 1973 年起就超过它, 秒级则要到
  *  公元 5138 年, 现实数据不会误判。 */
-function toMillis(value: number | undefined): number {
+export function toMillis(value: number | undefined): number {
   if (!Number.isFinite(value) || !value || value <= 0) return 0
   const v = value as number
   return v < 1e11 ? v * 1000 : v

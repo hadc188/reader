@@ -5,6 +5,7 @@ import {
   getBookshelfWithCacheInfo,
   getBookGroups,
   deleteBooksWithProgress,
+  saveBook,
   saveBookGroup,
   saveBookGroupOrder,
   saveBooks,
@@ -16,6 +17,7 @@ vi.mock('../api/bookshelf', () => ({
   getBookGroups: vi.fn(),
   deleteBook: vi.fn(),
   deleteBooksWithProgress: vi.fn(),
+  saveBook: vi.fn(),
   saveBookGroupId: vi.fn(),
   saveBookGroup: vi.fn(),
   saveBookGroupOrder: vi.fn(),
@@ -89,6 +91,112 @@ describe('bookshelf search state', () => {
     expect(store.searchKey).toBe('星门')
     expect(store.searchScope).toBe('source')
     expect(store.searchSourceUrl).toBe('https://m.epsilon.example.com')
+  })
+})
+
+describe('fetchBooks 保留内存里更新的阅读进度', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.mocked(getBookshelfWithCacheInfo).mockReset()
+  })
+
+  it('后端快照还没落库时，不用旧 durChapterTime 把书闪回原位', async () => {
+    const bookUrl = 'https://source.example/book/recent'
+    vi.mocked(getBookshelfWithCacheInfo).mockResolvedValue([
+      { name: '在读', author: '作者', bookUrl, origin: 'https://source.example', durChapterIndex: 0, durChapterTime: 100 } as never,
+      { name: '其它', author: '作者', bookUrl: 'https://source.example/book/other', origin: 'https://source.example', durChapterIndex: 1, durChapterTime: 200 } as never,
+    ])
+    const store = useBookshelfStore()
+    await store.fetchBooks()
+
+    // 阅读页写进内存的新进度
+    store.books[0]!.durChapterIndex = 3
+    store.books[0]!.durChapterPos = 123
+    store.books[0]!.durChapterTitle = '第四章'
+    store.books[0]!.durChapterTime = 1_700_000_000_123
+
+    // 后端仍是旧快照
+    await store.fetchBooks()
+
+    expect(store.books[0]?.durChapterIndex).toBe(3)
+    expect(store.books[0]?.durChapterPos).toBe(123)
+    expect(store.books[0]?.durChapterTitle).toBe('第四章')
+    expect(store.books[0]?.durChapterTime).toBe(1_700_000_000_123)
+    expect(store.sortedBooks[0]?.bookUrl).toBe(bookUrl)
+  })
+
+  it('后端进度确实更新时以服务端为准', async () => {
+    const bookUrl = 'https://source.example/book/sync'
+    vi.mocked(getBookshelfWithCacheInfo).mockResolvedValue([
+      { name: '同步', author: '作者', bookUrl, origin: 'https://source.example', durChapterIndex: 1, durChapterTime: 1_700_000_100 } as never,
+    ])
+    const store = useBookshelfStore()
+    await store.fetchBooks()
+
+    store.books[0]!.durChapterTime = 1_700_000_000_000
+    store.books[0]!.durChapterIndex = 1
+    vi.mocked(getBookshelfWithCacheInfo).mockResolvedValue([
+      { name: '同步', author: '作者', bookUrl, origin: 'https://source.example', durChapterIndex: 5, durChapterTime: 1_800_000_000 } as never,
+    ])
+    await store.fetchBooks()
+
+    expect(store.books[0]?.durChapterIndex).toBe(5)
+    expect(store.books[0]?.durChapterTime).toBe(1_800_000_000)
+  })
+})
+
+describe('applySavedBook (加入书架后立刻标记已加入)', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.mocked(getBookshelfWithCacheInfo).mockResolvedValue([])
+    vi.mocked(saveBook).mockReset()
+  })
+
+  it('addBook 直接用保存返回的记录更新书架，不再整表刷新', async () => {
+    const store = useBookshelfStore()
+    await store.fetchBooks()
+    vi.mocked(getBookshelfWithCacheInfo).mockClear()
+    vi.mocked(saveBook).mockResolvedValue({
+      name: '新书',
+      author: '作者',
+      bookUrl: 'https://source.example/book/1',
+      origin: 'https://source.example',
+    })
+
+    await store.addBook({
+      name: '新书',
+      author: '作者',
+      bookUrl: 'https://source.example/book/1',
+      origin: 'https://source.example',
+    })
+
+    expect(store.books.some((book) => book.bookUrl === 'https://source.example/book/1')).toBe(true)
+    expect(getBookshelfWithCacheInfo).not.toHaveBeenCalled()
+  })
+
+  it('覆盖同书时保留已有的缓存章数', async () => {
+    vi.mocked(getBookshelfWithCacheInfo).mockResolvedValue([
+      {
+        name: '旧名',
+        author: '作者',
+        bookUrl: 'https://source.example/book/1',
+        origin: 'https://source.example',
+        cachedChapterCount: 7,
+      },
+    ] as never)
+    const store = useBookshelfStore()
+    await store.fetchBooks()
+
+    store.applySavedBook({
+      name: '新名',
+      author: '作者',
+      bookUrl: 'https://source.example/book/1',
+      origin: 'https://source.example',
+    })
+
+    expect(store.books).toHaveLength(1)
+    expect(store.books[0]?.name).toBe('新名')
+    expect(store.books[0]?.cachedChapterCount).toBe(7)
   })
 })
 

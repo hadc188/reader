@@ -23,9 +23,11 @@ import {
   normalizeBookSort,
   sortBooks,
   toAvailableBookSort,
+  toMillis,
 } from '../utils/bookshelfSort'
 import { clearRecentReadBooks, getRecentReadBookKey, loadRecentReadBooks, removeRecentReadBook } from '../utils/recentBooks'
 import { getSearchSessionCache } from '../utils/searchSessionCache'
+import { shelfMatchKey } from '../utils/searchRank'
 import { getSourceCandidateCache, sourceCandidateBookKey } from '../utils/sourceCandidateCache'
 import { clearReadHistory } from '../utils/readHistory'
 
@@ -112,9 +114,24 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
     }
   }
 
+  /** 刷新书架时保留内存里更新的阅读进度，避免旧快照把刚读过的书闪回原位。 */
+  function keepNewerLocalProgress(remote: Book, local: Book | undefined): Book {
+    if (!local) return remote
+    if (toMillis(local.durChapterTime) <= toMillis(remote.durChapterTime)) return remote
+    return {
+      ...remote,
+      durChapterIndex: local.durChapterIndex ?? remote.durChapterIndex,
+      durChapterPos: local.durChapterPos ?? remote.durChapterPos,
+      durChapterTitle: local.durChapterTitle ?? remote.durChapterTitle,
+      durChapterTime: local.durChapterTime,
+    }
+  }
+
   /// 共用的书架加载逻辑: 读取书架及应用本地缓存信息后刷新最近阅读。
   async function loadBooks(options: { prefetch?: boolean } = {}) {
-    books.value = await getBookshelfWithCacheInfo(options)
+    const fetched = await getBookshelfWithCacheInfo(options)
+    const localByUrl = new Map(books.value.map((book) => [book.bookUrl, book]))
+    books.value = fetched.map((book) => keepNewerLocalProgress(book, localByUrl.get(book.bookUrl)))
     // 只有真正拿到数据才算「已加载」: 抛错时保持 false, 阅读页便不会据此判定。
     loaded.value = true
     await refreshRecentBooks()
@@ -150,14 +167,33 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
     await refreshRecentBooks()
   }
 
-  /** 加入书架并立刻刷新列表。
-   *
-   *  阅读页的「加入书架」用这个而不是裸调 `saveBook`：加完之后 `books` 必须
-   *  同步更新，否则 `canAddToShelf` 仍会认为「未上架」，入口要等下次重新拉
-   *  书架才消失，看起来像没生效。 */
+  /** 把保存返回的书记录直接同步进内存书架，避免整表刷新。 */
+  function applySavedBook(book: Book) {
+    const identity = shelfMatchKey(book)
+    const hasIdentity = book.name.trim() !== ''
+    const index = books.value.findIndex((item) => (
+      item.bookUrl === book.bookUrl
+      || (hasIdentity && shelfMatchKey(item) === identity)
+    ))
+    if (index >= 0) {
+      const existing = books.value[index]!
+      const next = books.value.slice()
+      next[index] = {
+        ...book,
+        cachedChapterCount: book.cachedChapterCount ?? existing.cachedChapterCount,
+      }
+      books.value = next
+    } else {
+      books.value = [...books.value, book]
+    }
+    void refreshRecentBooks()
+  }
+
+  /** 加入书架并立刻同步内存书架，保证 canAddToShelf 即时生效。 */
   async function addBook(book: Book) {
-    await apiSaveBook(book)
-    await fetchBooks()
+    const saved = await apiSaveBook(book)
+    applySavedBook(saved ?? book)
+    return saved
   }
 
   // ─── Groups ───
@@ -641,7 +677,7 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
 
   return {
     books, recentBooks, loading, loaded, sorting,
-    fetchBooks, addBook, removeBook, setCachedChapterCounts,
+    fetchBooks, addBook, applySavedBook, removeBook, setCachedChapterCounts,
     refreshRecentBooks, removeRecentBook, clearAllRecentBooks,
     groups, activeGroupId, displayGroups, visibleGroups, filteredBooks,
     sortMode, activeGroupSort, effectiveSortMode, sortedBooks,

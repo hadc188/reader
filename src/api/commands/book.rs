@@ -1855,31 +1855,15 @@ pub async fn save_book_core(
         });
     }
 
-    if req.toc_url.is_none() || req.name.trim().is_empty() {
-        if let Some(source) = state
+    // 缺目录地址/书名时先落库返回，详情放后台补齐，避免阻塞「加入书架」。
+    let enrich_source = if req.toc_url.is_none() || req.name.trim().is_empty() {
+        state
             .book_source_service
             .get(&user_ns, &req.origin)
             .await?
-        {
-            match state
-                .book_service
-                .get_book_info(&user_ns, &source, &req.book_url)
-                .await
-            {
-                Ok(info) => {
-                    tracing::info!(
-                        "save_book get_book_info OK: name={} toc_url={:?}",
-                        info.name,
-                        info.toc_url
-                    );
-                    merge_book(&mut req, info);
-                }
-                Err(e) => {
-                    tracing::warn!("save_book get_book_info FAILED: {e:?}");
-                }
-            }
-        }
-    }
+    } else {
+        None
+    };
     tracing::info!(
         "save_book final: name={} toc_url={:?} book_url={}",
         req.name,
@@ -1907,6 +1891,54 @@ pub async fn save_book_core(
             );
         }
     }
+
+    if let Some(source) = enrich_source {
+        let state_for_enrich = state.clone();
+        let book_url = saved.book_url.clone();
+        let origin = normalize_source_url(&saved.origin);
+        tokio::spawn(async move {
+            match state_for_enrich
+                .book_service
+                .get_book_info(&user_ns, &source, &book_url)
+                .await
+            {
+                Ok(info) => {
+                    tracing::info!(
+                        "save_book background get_book_info OK: name={} toc_url={:?}",
+                        info.name,
+                        info.toc_url
+                    );
+                    let result = state_for_enrich
+                        .book_service
+                        .update_books_in_place(&user_ns, |books| {
+                            // 锁内确认原书仍在且未换源，只补缺失字段。
+                            let Some(book) = books.iter_mut().find(|book| {
+                                book.book_url == book_url
+                                    && normalize_source_url(&book.origin) == origin
+                            }) else {
+                                return Ok(false);
+                            };
+                            let before = serde_json::to_value(&*book).ok();
+                            merge_book(book, info);
+                            let after = serde_json::to_value(&*book).ok();
+                            Ok(before != after)
+                        })
+                        .await;
+                    if let Err(err) = result {
+                        tracing::warn!(
+                            book_url = %book_url,
+                            error = %err,
+                            "save_book 后台回填详情写入书架失败"
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("save_book background get_book_info FAILED: {e:?}");
+                }
+            }
+        });
+    }
+
     Ok(ApiResponse::ok(
         serde_json::to_value(saved).unwrap_or_default(),
     ))

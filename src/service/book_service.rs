@@ -983,6 +983,9 @@ pub struct ExploreActionOutcome {
 pub struct ExploreBookResult {
     pub books: Vec<SearchBook>,
     pub show_browser: Option<ShowBrowserRequest>,
+    pub messages: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1289,29 +1292,29 @@ impl BookService {
         }).await?
     }
 
-    async fn check_source_response(&self, user_ns: &str, source: &BookSource, res: FetchResponse) -> Result<FetchResponse, AppError> {
-        if source.login_check_js.as_deref().unwrap_or("").trim().is_empty() { return Ok(res); }
+    async fn check_source_response(&self, user_ns: &str, source: &BookSource, res: FetchResponse) -> Result<(FetchResponse, Vec<String>), AppError> {
+        if source.login_check_js.as_deref().unwrap_or("").trim().is_empty() { return Ok((res, Vec::new())); }
         let retry_url = res.url.clone();
-        let (checked, login_requested) = self.run_source_task(user_ns, source, move |source| apply_login_check_js(source, res)).await??;
+        let (checked, login_requested, messages) = self.run_source_task(user_ns, source, move |source| apply_login_check_js(source, res)).await??;
         // `source.login()`: 校验脚本已请求重新登录(典型: 响应 401/40101)。
         // 用已保存的登录信息重跑 loginUrl, 再用同一个 URL 重取一次。
-        if !login_requested { return Ok(checked); }
+        if !login_requested { return Ok((checked, messages)); }
         if let Err(err) = self.run_source_login(source, Some("login".into()), None).await {
             tracing::warn!("source.login() 重新登录失败: {err:?}");
-            return Ok(checked);
+            return Ok((checked, messages));
         }
         let spec = match crate::crawler::url_analyzer::analyze_url(&retry_url, "", 1, &retry_url, source) {
             Ok(spec) => spec,
             Err(err) => {
                 tracing::warn!("source.login() 重取请求构造失败: {err:?}");
-                return Ok(checked);
+                return Ok((checked, messages));
             }
         };
         match self.fetch_with_rate(user_ns, source, spec).await {
-            Ok(retried) => Ok(retried),
+            Ok(retried) => Ok((retried, messages)),
             Err(err) => {
                 tracing::warn!("source.login() 重取响应失败: {err:?}");
-                Ok(checked)
+                Ok((checked, messages))
             }
         }
     }
@@ -1453,6 +1456,12 @@ impl BookService {
             .unwrap_or("")
             .trim_matches('.')
             .to_ascii_lowercase();
+        let page_host = page_url
+            .and_then(|u| url::Url::parse(u.trim()).ok())
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_default()
+            .trim_matches('.')
+            .to_ascii_lowercase();
         let source_is_url = parsed_source.is_some();
         let source_root = if source_is_url {
             cookie_site_root(&source_host)
@@ -1483,7 +1492,11 @@ impl BookService {
                 .trim_end_matches('.')
                 .to_ascii_lowercase();
             let host = if domain.is_empty() {
-                source_host.clone()
+                if !page_host.is_empty() {
+                    page_host.clone()
+                } else {
+                    source_host.clone()
+                }
             } else {
                 domain.clone()
             };
@@ -1721,7 +1734,7 @@ impl BookService {
     ) -> Result<FetchResponse, AppError> {
         let spec = self.analyze_request(user_ns, source, url_rule, key, 1, base_url).await?;
         let res = self.fetch_with_rate(user_ns, source, spec).await?;
-        self.check_source_response(user_ns, source, res).await
+        self.check_source_response(user_ns, source, res).await.map(|(res, _)| res)
     }
 
     async fn fetch_with_rate(
@@ -2015,7 +2028,7 @@ impl BookService {
                 tracing::error!("fetch failed: {:?}", e);
                 e
             })?;
-        let res = self.check_source_response(user_ns, source, res).await?;
+        let (res, _messages) = self.check_source_response(user_ns, source, res).await?;
         tracing::debug!("fetch success, body length: {}", res.body.len());
         let books = self
             .parse_search_books_blocking(user_ns, source, &res.body, &res.url, key, page)
@@ -2040,14 +2053,14 @@ impl BookService {
     async fn parse_search_books_blocking(&self, user_ns: &str, source: &BookSource, body: &str, url: &str, key: &str, page: i32) -> Result<Vec<SearchBook>, AppError> {
         self.parse_book_list_blocking(user_ns, source, body, url, false, key.to_string(), page)
             .await
-            .map(|(books, _browser)| books)
+            .map(|(books, _browser, _messages)| books)
     }
 
-    async fn parse_explore_books_blocking(&self, user_ns: &str, source: &BookSource, body: &str, url: &str, page: i32) -> Result<(Vec<SearchBook>, Option<ShowBrowserRequest>), AppError> {
+    async fn parse_explore_books_blocking(&self, user_ns: &str, source: &BookSource, body: &str, url: &str, page: i32) -> Result<(Vec<SearchBook>, Option<ShowBrowserRequest>, Vec<String>), AppError> {
         self.parse_book_list_blocking(user_ns, source, body, url, true, String::new(), page).await
     }
 
-    async fn parse_book_list_blocking(&self, user_ns: &str, source: &BookSource, body: &str, url: &str, explore: bool, key: String, page: i32) -> Result<(Vec<SearchBook>, Option<ShowBrowserRequest>), AppError> {
+    async fn parse_book_list_blocking(&self, user_ns: &str, source: &BookSource, body: &str, url: &str, explore: bool, key: String, page: i32) -> Result<(Vec<SearchBook>, Option<ShowBrowserRequest>, Vec<String>), AppError> {
         let context = self.http.source_context(user_ns, &source.book_source_url, None).map_err(AppError::Internal)?;
         let parser = self.parser.clone();
         let (source, body, url) = (source.clone(), body.to_string(), url.to_string());
@@ -2062,9 +2075,9 @@ impl BookService {
                 if books.is_empty() && browser.is_none() {
                     if let Some(error) = first_js_error(&logs) { return Err(AppError::BadRequest(format!("书源解析失败: {error}"))); }
                 }
-                Ok((books, browser))
+                Ok((books, browser, toast_messages(&logs)))
             }
-            Err(err) if err.is_cancelled() => Ok((Vec::new(), None)),
+            Err(err) if err.is_cancelled() => Ok((Vec::new(), None, Vec::new())),
             Err(err) => std::panic::resume_unwind(err.into_panic()),
         }
     }
@@ -2125,12 +2138,23 @@ impl BookService {
 
 
         let res = self.fetch_with_rate_cancellable(user_ns, source, spec, cancel).await?;
-        let res = self.check_source_response(user_ns, source, res).await?;
-        let (books, browser) = self.parse_explore_books_blocking(user_ns, source, &res.body, &res.url, page).await?;
-        let show_browser = browser
-            .map(|request| prepare_explore_browser_request(source, request))
-            .transpose()?;
-        Ok(ExploreBookResult { books, show_browser })
+        let (res, mut messages) = self.check_source_response(user_ns, source, res).await?;
+        match self.parse_explore_books_blocking(user_ns, source, &res.body, &res.url, page).await {
+            Ok((books, browser, parse_messages)) => {
+                messages.extend(parse_messages);
+                let show_browser = browser
+                    .map(|request| prepare_explore_browser_request(source, request))
+                    .transpose()?;
+                Ok(ExploreBookResult { books, show_browser, messages, error: None })
+            }
+            Err(err) if !messages.is_empty() => Ok(ExploreBookResult {
+                books: Vec::new(),
+                show_browser: None,
+                messages,
+                error: Some(err.to_string()),
+            }),
+            Err(err) => Err(err),
+        }
     }
 
     /// 求值书源的发现页分类（exploreUrl）。
@@ -5476,17 +5500,25 @@ fn first_js_message(logs: &[String]) -> Option<String> {
 /// (返回 `result` 表示放行, 返回新响应对象表示替换)。脚本里的
 /// `source.login()` 会被记录, 由调用方用已存登录信息重跑登录。
 /// 返回 `(响应, 是否请求了重新登录)`。
-fn apply_login_check_js(source: &BookSource, res: FetchResponse) -> Result<(FetchResponse, bool), AppError> {
+fn toast_messages(logs: &[String]) -> Vec<String> {
+    logs.iter()
+        .filter_map(|line| line.strip_prefix("[toast] "))
+        .map(str::to_string)
+        .collect()
+}
+
+fn apply_login_check_js(source: &BookSource, res: FetchResponse) -> Result<(FetchResponse, bool, Vec<String>), AppError> {
     let Some(script) = source
         .login_check_js
         .as_deref()
         .filter(|script| !script.trim().is_empty())
     else {
-        return Ok((res, false));
+        return Ok((res, false, Vec::new()));
     };
 
     with_source(source, || {
         crate::parser::js::take_login_effects();
+        crate::parser::js::take_js_logs();
         let str_response = StrResponse::from(res.clone());
         let response_json = serde_json::to_value(&str_response).unwrap_or_else(|_| json!({}));
         // 为当前响应建立独立槽位，避免脚本内部请求覆盖它。
@@ -5499,7 +5531,7 @@ fn apply_login_check_js(source: &BookSource, res: FetchResponse) -> Result<(Fetc
         let output = crate::parser::js::with_base_response(&response_json.to_string(), || {
             eval_js_with_bindings(script, &res.body, &res.url, &bindings)
         });
-        match output {
+        let outcome = match output {
             Ok(output) if !output.trim().is_empty() => {
                 // 识别"替换响应"：带宿主信封标记，或含可辨识的响应字段
                 // (code/url/headers/isSuccessful)。纯书源数据(如详情 JSON)
@@ -5508,9 +5540,10 @@ fn apply_login_check_js(source: &BookSource, res: FetchResponse) -> Result<(Fetc
                 if let Some(next) = parse_resp_envelope(&output) {
                     // 返回原响应时直接复用，避免丢失二进制正文。
                     if next.url == res.url && next.code == res.status && next.body == res.body {
-                        return Ok((res, login_requested(())));
+                        Ok((res, login_requested(())))
+                    } else {
+                        Ok((FetchResponse::from(next), login_requested(())))
                     }
-                    Ok((FetchResponse::from(next), login_requested(())))
                 } else {
                     Ok((
                         FetchResponse {
@@ -5532,7 +5565,10 @@ fn apply_login_check_js(source: &BookSource, res: FetchResponse) -> Result<(Fetc
                 );
                 Ok((res, false))
             }
-        }
+        };
+        let logs = crate::parser::js::take_js_logs();
+        let messages = toast_messages(&logs);
+        outcome.map(|(checked, login)| (checked, login, messages))
     })
 }
 

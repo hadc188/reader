@@ -80,6 +80,8 @@ export interface ExploreActionOutcome {
 export interface ExploreBookResult {
   books: SearchBook[]
   showBrowser?: ShowBrowserRequest | null
+  messages?: string[]
+  error?: string | null
 }
 
 export type ExploreBookResponse = ExploreBookResult | SearchBook[]

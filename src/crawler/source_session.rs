@@ -29,8 +29,30 @@ impl SourceCookieJar {
     }
 
     pub fn get(&self, url: &Url) -> String {
-        self.store.lock().unwrap_or_else(|e| e.into_inner()).get_request_values(url)
-            .map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join("; ")
+        let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cookies = store.matches(url);
+        // 与手机端 CookieStore 的单域名 Map 一致：同名 Cookie 只保留一个，更具体的作用域优先。
+        cookies.sort_by(|a, b| {
+            let a_suffix = matches!(a.domain, cookie_store::CookieDomain::Suffix(_));
+            let b_suffix = matches!(b.domain, cookie_store::CookieDomain::Suffix(_));
+            b_suffix
+                .cmp(&a_suffix)
+                .then_with(|| a.path.as_ref().len().cmp(&b.path.as_ref().len()))
+        });
+        let mut pairs: Vec<(&str, &str)> = Vec::new();
+        for cookie in cookies {
+            let name = cookie.name();
+            if let Some((_, value)) = pairs.iter_mut().find(|(existing, _)| *existing == name) {
+                *value = cookie.value();
+            } else {
+                pairs.push((name, cookie.value()));
+            }
+        }
+        pairs
+            .into_iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ")
     }
 
     /// 当前 jar 里的全部 Cookie（供注入验证窗口，见
@@ -124,6 +146,7 @@ impl SourceCookieJar {
         let cookie = builder.build();
         let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = store.clone();
+        remove_same_name_site_cookies(&mut next, request_url, name);
         next.insert_raw(&cookie, request_url)
             .map_err(|e| anyhow::anyhow!("写入 Cookie 失败: {e}"))?;
         self.persist(&next)?;
@@ -162,7 +185,11 @@ impl SourceCookieJar {
         let mut next = store.clone();
         if replace { remove_url_cookies(&mut next, url); }
         for pair in header.split(';').map(str::trim).filter(|pair| !pair.is_empty()) {
-            anyhow::ensure!(pair.split_once('=').is_some_and(|(name, _)| !name.trim().is_empty()), "Cookie 格式无效");
+            let Some((name, _)) = pair.split_once('=') else { anyhow::bail!("Cookie 格式无效"); };
+            anyhow::ensure!(!name.trim().is_empty(), "Cookie 格式无效");
+            if !replace {
+                remove_same_name_site_cookies(&mut next, url, name.trim());
+            }
             next.parse(&format!("{pair}; Path=/"), url)
                 .map_err(|_| anyhow::anyhow!("Cookie 格式无效"))?;
         }
@@ -191,11 +218,41 @@ fn remove_url_cookies(store: &mut CookieStore, url: &Url) {
     for (domain, path, name) in keys { store.remove(&domain, &path, &name); }
 }
 
+fn remove_same_name_site_cookies(store: &mut CookieStore, url: &Url, name: &str) {
+    let Some(host) = url.host_str() else { return; };
+    let site = crate::service::book_service::cookie_site_root(host);
+    let keys = store
+        .iter_any()
+        .filter(|cookie| cookie.name() == name)
+        .filter_map(|cookie| {
+            let cookie_host = match &cookie.domain {
+                cookie_store::CookieDomain::Suffix(host)
+                | cookie_store::CookieDomain::HostOnly(host) => host.as_str(),
+                _ => return None,
+            };
+            if !site.is_empty() && crate::service::book_service::cookie_site_root(cookie_host) != site {
+                return None;
+            }
+            Some((
+                cookie.domain.as_cow()?.into_owned(),
+                cookie.path.as_ref().to_string(),
+                cookie.name().to_string(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    for (domain, path, name) in keys { store.remove(&domain, &path, &name); }
+}
+
 impl ReqwestCookieStore for SourceCookieJar {
     fn set_cookies(&self, headers: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
         let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         for header in headers {
-            if let Ok(value) = header.to_str() { let _ = store.parse(value, url); }
+            if let Ok(value) = header.to_str() {
+                if let Some(name) = value.split('=').next().map(str::trim).filter(|name| !name.is_empty()) {
+                    remove_same_name_site_cookies(&mut store, url, name);
+                }
+                let _ = store.parse(value, url);
+            }
         }
         if let Err(err) = self.persist(&store) { tracing::warn!("保存书源会话失败: {err}"); }
     }

@@ -25,7 +25,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 /// 「配置错误」标记：算法名 / 模式 / 密钥长度这类**写错了就永远算不出来**的
@@ -426,12 +426,55 @@ fn load_js_store() -> HashMap<String, String> {
         .unwrap_or_default()
 }
 
+const STORE_EXPIRY_PREFIX: &str = "\u{1}exp:";
+
+fn store_expiry_key(key: &str) -> String {
+    format!("{STORE_EXPIRY_PREFIX}{key}")
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 fn store_get(key: &str) -> Option<String> {
-    JS_STORE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(key)
-        .cloned()
+    let now = now_millis();
+    let (value, expired) = {
+        let map = JS_STORE.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = map
+            .get(&store_expiry_key(key))
+            .and_then(|raw| raw.parse::<i64>().ok());
+        if deadline.is_some_and(|deadline| deadline != 0 && deadline <= now) {
+            (None, true)
+        } else {
+            (map.get(key).cloned(), false)
+        }
+    };
+    if expired {
+        let expiry = store_expiry_key(key);
+        store_write(|map| {
+            map.remove(key);
+            map.remove(&expiry);
+        });
+    }
+    value
+}
+
+fn store_put_with_ttl(key: String, value: String, ttl_seconds: Option<i64>) {
+    store_write(|map| {
+        map.insert(key.clone(), value);
+        let expiry = store_expiry_key(&key);
+        match ttl_seconds {
+            Some(seconds) if seconds != 0 => {
+                map.insert(expiry, (now_millis() + seconds.saturating_mul(1000)).to_string());
+            }
+            _ => {
+                map.remove(&expiry);
+            }
+        }
+    });
 }
 
 /// Source-script reading preferences for this book. Merge these into a Book's
@@ -2947,7 +2990,12 @@ const JS_PRELUDE: &str = r#"(function (g) {
 
   g.cache = {
     get: function (k) { return g.__store_get(S(k)); },
-    put: function (k, v) { g.__store_put(S(k), S(v)); return v; },
+    put: function (k, v, saveSeconds) {
+      var ttl = saveSeconds === undefined || saveSeconds === null ? 0 : Number(saveSeconds);
+      if (!isFinite(ttl) || ttl === 0) g.__store_put(S(k), S(v));
+      else g.__store_put_ttl(S(k), S(v), Math.trunc(ttl));
+      return v;
+    },
     'delete': function (k) { g.__store_del(S(k)); },
     getFile: function (k) { return g.__store_get('file:' + S(k)); },
     putFile: function (k, v) { g.__store_put('file:' + S(k), S(v)); return v; },
@@ -3816,16 +3864,22 @@ fn eval_js_inner_with_source(
         globals.set(
             "__store_put",
             Func::new(|key: String, value: String| {
-                store_write(|map| {
-                    map.insert(key, value);
-                })
+                store_put_with_ttl(key, value, None)
+            }),
+        )?;
+        globals.set(
+            "__store_put_ttl",
+            Func::new(|key: String, value: String, seconds: i64| {
+                store_put_with_ttl(key, value, Some(seconds))
             }),
         )?;
         globals.set(
             "__store_del",
             Func::new(|key: String| {
+                let expiry = store_expiry_key(&key);
                 store_write(|map| {
                     map.remove(&key);
+                    map.remove(&expiry);
                 })
             }),
         )?;

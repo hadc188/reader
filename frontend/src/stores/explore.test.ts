@@ -1067,6 +1067,32 @@ describe('explore pagination', () => {
     expect(exploreBookMock.mock.calls.length).toBe(calls + 1)
     expect(store.pendingBrowser).toEqual(request)
   })
+
+  it('surfaces login messages and keeps the category retryable when parse returns an error', async () => {
+    const sourceStore = useSourceStore()
+    sourceStore.sources = [{
+      bookSourceName: '登录提示源',
+      bookSourceUrl: 'https://login.example.test',
+      enabledExplore: true,
+      exploreUrl: JSON.stringify([{ title: '推荐', url: '/recommend' }]),
+    }]
+    exploreBookMock.mockResolvedValue({
+      books: [],
+      messages: ['登录状态异常，请使用备份恢复'],
+      error: '书源解析失败: unexpected token',
+    })
+    const store = useExploreStore()
+
+    await store.init()
+
+    expect(store.error).toContain('书源解析失败')
+    expect(store.pendingMessages).toEqual(['登录状态异常，请使用备份恢复'])
+    expect(store.hasMore).toBe(true)
+    const calls = exploreBookMock.mock.calls.length
+    exploreBookMock.mockResolvedValue({ books: [], messages: [], error: null })
+    await store.fetchMore()
+    expect(exploreBookMock.mock.calls.length).toBe(calls + 1)
+  })
 })
 
 function sourceWithExplore(): BookSource {

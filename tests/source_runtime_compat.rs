@@ -328,6 +328,39 @@ async fn explore_category_inline_html_stays_in_hosted_panel() {
     server.abort();
 }
 
+/// 登录校验脚本的 toast 应随发现页结果回传，解析失败时也不能丢掉。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_returns_login_check_toast_when_parse_fails() {
+    let router = Router::new().route(
+        "/novels",
+        get(|| async { "<html><body>not json</body></html>" }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let source = book_source_from_value(json!({
+        "bookSourceName": "登录提示",
+        "bookSourceUrl": base.clone(),
+        "loginCheckJs": "java.longToast('登录状态异常，请使用备份恢复');\njava.getStrResponse(null, null)",
+        "ruleExplore": {
+            "bookList": "@js:\nJSON.parse(result).body.page.items"
+        }
+    }))
+    .unwrap();
+    let root = std::env::temp_dir().join(format!("reader-explore-toast-{}", uuid::Uuid::new_v4()));
+    let svc = service(&root);
+
+    let result = svc
+        .explore_book_result("default", &source, &format!("{base}/novels"), 1)
+        .await
+        .expect("带登录提示的解析失败应以结果形式返回");
+    assert!(result.books.is_empty());
+    assert_eq!(result.messages, vec!["登录状态异常，请使用备份恢复"]);
+    assert!(result.error.as_deref().is_some_and(|err| err.contains("书源解析失败")), "{:?}", result.error);
+    server.abort();
+}
+
 /// 发现页控件的 action 中 startBrowser(http URL) 应走独立窗口。
 #[test]
 fn explore_action_external_start_browser_stays_external_window() {

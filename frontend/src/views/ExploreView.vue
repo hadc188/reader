@@ -412,6 +412,13 @@ function handleIntents() {
   }
 }
 
+watch(
+  () => store.pendingMessages.length,
+  (length) => {
+    if (length > 0) handleIntents()
+  },
+)
+
 function onBrowserToast(message: string) {
   appStore.showToast(message)
 }

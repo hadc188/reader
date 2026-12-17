@@ -602,10 +602,17 @@ export const useExploreStore = defineStore('explore', () => {
       // 期间用户切了源/分类：本轮结果作废，且不能碰任何共享状态。
       if (token !== booksToken) return
 
-      // 兼容返回 SearchBook[] 或 { books, showBrowser } 两种结构。
+      // 兼容返回 SearchBook[] 或 { books, showBrowser, messages, error } 两种结构。
       const result = Array.isArray(response) ? response : response.books ?? []
       const browser = Array.isArray(response) ? null : response.showBrowser ?? null
       if (browser) pendingBrowser.value = browser
+      const messages = Array.isArray(response) ? [] : response.messages ?? []
+      if (messages.length > 0) pendingMessages.value = [...pendingMessages.value, ...messages]
+      const resultError = Array.isArray(response) ? null : response.error ?? null
+      if (resultError) {
+        error.value = resultError
+        return
+      }
 
       if (result && result.length > 0) {
         // 与 legado 的 `SearchBookMergeUtils.appendReplacing` 对齐：

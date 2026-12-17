@@ -207,6 +207,57 @@ async fn window_cookie_sync_filters_foreign_domains_and_keeps_subdomain_scope() 
     assert!(!nested.contains("terms=ok"), "accounts 的 host-only Cookie 不应升级成域级: {nested}");
 }
 
+/// 同名 Cookie 只保留一份，且更具体的作用域覆盖域级。
+#[test]
+fn same_name_cookies_are_deduplicated_by_specificity() {
+    let jar = jar();
+    let www = Url::parse("https://www.example.com/").unwrap();
+    jar.set_detailed("sid", "parent", ".example.com", "/", true, true, &www).unwrap();
+    jar.set_detailed("sid", "host", "", "/", true, true, &www).unwrap();
+    let got = jar.get(&www);
+    assert_eq!(got, "sid=host", "同名 Cookie 应只出现一次: {got}");
+
+    // 再次写入域级同名 Cookie 时清理子域旧项，避免两份值并存。
+    jar.set_detailed("sid", "parent2", ".example.com", "/", true, true, &www).unwrap();
+    let got = jar.get(&www);
+    assert_eq!(got, "sid=parent2", "实际: {got}");
+}
+
+/// 窗口 Cookie 缺少 domain 时回退到页面 host，而不是书源主域。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_domain_window_cookie_uses_page_host() {
+    let root = std::env::temp_dir().join(format!("reader-cookie-empty-domain-{}", uuid::Uuid::new_v4()));
+    let service = BookService::new(
+        HttpClient::new(5, None).unwrap(),
+        RuleEngine::new().unwrap(),
+        FileCache::new(root.join("cache")),
+        root.to_str().unwrap(),
+    );
+    let source = BookSource {
+        book_source_url: "https://www.example.com/novel".into(),
+        ..Default::default()
+    };
+    let read = |code: &str| {
+        service
+            .source_scope("default", &source, || eval_js(code, "", ""))
+            .unwrap()
+            .unwrap()
+    };
+    let written = service
+        .set_source_window_cookies(
+            "https://www.example.com/novel",
+            Some("https://accounts.example.com/login"),
+            &[record("terms", "ok", "", "/", false)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(written, 1);
+    let accounts = read("cookie.getCookie('https://accounts.example.com/')");
+    assert!(accounts.contains("terms=ok"), "实际: {accounts}");
+    let www = read("cookie.getCookie('https://www.example.com/')");
+    assert!(!www.contains("terms=ok"), "空 domain 不应污染书源主域: {www}");
+}
+
 /// 未变化的旧 Cookie 不回写覆盖新会话。
 #[test]
 fn unchanged_stale_window_cookie_is_not_written_back_over_newer_jar_cookie() {

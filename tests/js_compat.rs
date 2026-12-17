@@ -362,3 +362,27 @@ fn symmetric_crypto_keeps_text_key_as_utf8() {
     .unwrap();
     assert_eq!(result, "2eba350dfc5b48107c691e21bff41cb6");
 }
+
+/// `cache.put` 第三参数与手机端 CacheManager 一致：0/缺省永不过期，非 0 按秒过期。
+#[test]
+fn cache_put_honors_save_seconds() {
+    let key = format!("__ttl_{}", uuid::Uuid::new_v4().simple());
+    let persistent = format!("__ttl_keep_{}", uuid::Uuid::new_v4().simple());
+    let script = format!(
+        "cache.put('{key}', 'brief', 1); cache.put('{persistent}', 'stay', 0); String(cache.get('{key}'))"
+    );
+    assert_eq!(eval_js(&script, "", "https://cache.test").unwrap(), "brief");
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+
+    let expired = format!("String(cache.get('{key}'))");
+    assert_eq!(eval_js(&expired, "", "https://cache.test").unwrap(), "undefined");
+    let kept = format!("String(cache.get('{persistent}'))");
+    assert_eq!(eval_js(&kept, "", "https://cache.test").unwrap(), "stay");
+
+    // 不带 TTL 重写应清除旧的过期时间。
+    let overwrite = format!(
+        "cache.put('{key}', 'fresh', 1); cache.put('{key}', 'forever'); String(cache.get('{key}'))"
+    );
+    assert_eq!(eval_js(&overwrite, "", "https://cache.test").unwrap(), "forever");
+}

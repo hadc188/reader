@@ -98,6 +98,7 @@ fn reveal(window: &tauri::WebviewWindow, state: &RevealState) {
     reader_rust::api::commands::window::reapply_window_opacity(window);
     let _ = window.show();
     let _ = window.set_focus();
+    reader_rust::api::commands::window::force_full_redraw(window);
 }
 
 /// 显示主窗口前先恢复 WebView2 的正常内存级别。

@@ -13,6 +13,8 @@ import { useSourceStore } from './source'
 import type { SearchBook, BookSource } from '../types'
 import type { ShowBrowserRequest } from '../api/sourceClick'
 import { getInitialExploreCategoryUrl, isJsExploreUrl, parseExploreCategories } from '../utils/exploreCategories'
+import { AGG_URL } from '../utils/exploreAggregate'
+import { createExploreAgg } from './exploreAgg'
 
 /**
  * 发现页（对齐 legado ExploreFragment / ExploreAdapter）。
@@ -132,6 +134,43 @@ export const useExploreStore = defineStore('explore', () => {
   const hasMore = ref(true)
   const error = ref<string | null>(null)
 
+  /**
+   * 跨源聚合书海引擎（⭐ 聚合书海）。
+   *
+   * 仅当用户在下拉里主动选择 `AGG_URL` 才进入；默认单源模式不触碰本引擎。
+   * 引擎直接读写上面这套视图状态（books / kinds / activeCategoryUrl /
+   * loading / hasMore / page / error），因此视图与上游既有逻辑无需分叉。
+   */
+  const agg = createExploreAgg({
+    getBooks: () => books.value,
+    setBooks: (value) => {
+      books.value = value
+    },
+    getLoading: () => loading.value,
+    setLoading: (value) => {
+      loading.value = value
+    },
+    getHasMore: () => hasMore.value,
+    setHasMore: (value) => {
+      hasMore.value = value
+    },
+    getPage: () => page.value,
+    setPage: (value) => {
+      page.value = value
+    },
+    getActiveCategoryUrl: () => activeCategoryUrl.value,
+    setActiveCategoryUrl: (value) => {
+      activeCategoryUrl.value = value
+    },
+    setKinds: (value) => {
+      kinds.value = value
+    },
+    setError: (value) => {
+      error.value = value
+    },
+    getSources: () => sourceStore.sources,
+  })
+
   /** 进阅读页前记下的列表滚动位置，返回时原地续看。 */
   const readerReturnScrollTop = ref<number | null>(null)
 
@@ -151,7 +190,8 @@ export const useExploreStore = defineStore('explore', () => {
     return books.value.length > 0
       && activeSourceUrl.value !== ''
       && activeCategoryUrl.value !== ''
-      && exploreSources.value.some((source) => source.bookSourceUrl === activeSourceUrl.value)
+      && (activeSourceUrl.value === AGG_URL
+        || exploreSources.value.some((source) => source.bookSourceUrl === activeSourceUrl.value))
   }
 
   /**
@@ -503,6 +543,11 @@ export const useExploreStore = defineStore('explore', () => {
   }
 
   async function ensureActiveSource() {
+    // 聚合书海：不依赖 exploreSources 里的真实书源；重新挂载时只重建左侧列表。
+    if (activeSourceUrl.value === AGG_URL) {
+      agg.restore()
+      return
+    }
     if (exploreSources.value.length === 0) {
       categoriesToken += 1
       activeSourceUrl.value = ''
@@ -529,6 +574,25 @@ export const useExploreStore = defineStore('explore', () => {
   }
 
   async function setSource(url: string) {
+    if (url === AGG_URL) {
+      const changed = activeSourceUrl.value !== AGG_URL
+      if (changed) {
+        activeSourceUrl.value = AGG_URL
+        // 切入聚合模式：作废在途的单源列表请求并清掉上一个源的控件取值。
+        booksToken += 1
+        loading.value = false
+        infoMap.value = {}
+        books.value = []
+        kinds.value = []
+        hasMore.value = false
+        error.value = null
+      }
+      categoriesError.value = null
+      categoriesLoading.value = false
+      agg.enter()
+      return
+    }
+    if (agg.state.active) agg.leave()
     const sourceChanged = activeSourceUrl.value !== url
     if (sourceChanged) {
       activeSourceUrl.value = url
@@ -547,6 +611,16 @@ export const useExploreStore = defineStore('explore', () => {
   async function setCategory(url: string, force = false) {
     const nextUrl = url.trim()
     if (!nextUrl) return
+    if (agg.state.active) {
+      // 按源浏览：点真实书源 → 退回单源模式
+      if (nextUrl.startsWith('AGG@')) {
+        agg.leave()
+        await setSource(nextUrl.slice(4))
+        return
+      }
+      await agg.selectCategoryUrl(nextUrl, force)
+      return
+    }
     if (activeCategoryUrl.value === nextUrl) {
       // 列表为空时允许强制刷新当前分类。
       if (force && !loading.value && books.value.length === 0) {
@@ -578,10 +652,18 @@ export const useExploreStore = defineStore('explore', () => {
     page.value = 1
     hasMore.value = true
     error.value = null
+    if (agg.state.active) {
+      await agg.reloadCurrent()
+      return
+    }
     await fetchMore()
   }
 
   async function fetchMore() {
+    if (agg.state.active) {
+      await agg.loadMore()
+      return
+    }
     if (loading.value || !hasMore.value || !activeSourceUrl.value || !activeCategoryUrl.value) return
 
     // 快照本次请求的源与分类：响应回来时若已切走，一律丢弃。
@@ -713,6 +795,7 @@ export const useExploreStore = defineStore('explore', () => {
     setCategory,
     fetchMore,
     resetAndFetch,
+    agg,
   }
 })
 

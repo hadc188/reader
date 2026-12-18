@@ -58,6 +58,18 @@
         <span v-if="sourceGroup" class="source-chip source-group">{{ sourceGroup }}</span>
       </div>
 
+      <!-- 聚合书海：同一本书被多少个书源命中（只统计 >1 的跨源合并） -->
+      <span v-if="(aggCount ?? 0) > 1" class="agg-badge" :title="`聚合自 ${aggCount} 个书源`">
+        🔗 {{ aggCount }} 源
+      </span>
+
+      <!-- 发现页简介：undefined 表示不渲染（非发现页/尚未有结果），'' 为隐藏占位 -->
+      <p
+        v-if="intro !== undefined"
+        class="book-intro"
+        :class="{ 'is-empty': !intro && !introMissing, 'is-missing': introMissing }"
+      >{{ introMissing ? (intro || '简介暂缺') : intro }}</p>
+
       <div class="chapter-lines">
         <p v-if="asBook.durChapterTitle && !isSearch" class="book-progress">
           已读：{{ asBook.durChapterTitle }}
@@ -103,6 +115,12 @@ const props = defineProps<{
   inShelf?: boolean
   dragging?: boolean
   showDeleteAction?: boolean
+  /** 发现页卡片简介文本；undefined = 不渲染简介，'' = 隐藏占位（待拉取）。 */
+  intro?: string
+  /** 简介为失败/无简介占位（斜体「简介暂缺」）。 */
+  introMissing?: boolean
+  /** 聚合书海：同一本书被多少个书源命中（>1 时显示「🔗 n 源」角标）。 */
+  aggCount?: number
 }>()
 
 const emit = defineEmits<{
@@ -451,6 +469,43 @@ const sourceCount = computed(() => {
   flex-wrap: wrap;
   gap: 6px;
   min-height: 24px;
+}
+
+/* 聚合书海角标（🔗 n 源）：与简介样式一起只在发现页卡片上出现 */
+.agg-badge {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+  color: color-mix(in srgb, var(--color-primary) 70%, var(--color-text));
+  background: rgba(var(--color-primary-rgb), 0.1);
+  border: 1px solid rgba(var(--color-primary-rgb), 0.22);
+}
+
+/* 发现页卡片简介：最多 2 行，溢出省略；缺省/占位用隐藏与斜体区分 */
+.book-intro {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-all;
+}
+
+.book-intro.is-empty {
+  display: none;
+}
+
+.book-intro.is-missing {
+  font-style: italic;
+  opacity: 0.7;
 }
 
 .source-chip {

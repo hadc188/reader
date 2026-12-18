@@ -1,5 +1,5 @@
 <template>
-  <div class="explore-view" :style="{ '--color-primary': '#c97f3a' }">
+  <div class="explore-view" :class="{ 'hide-source-row': hideSourceRow }" :style="{ '--color-primary': '#c97f3a' }">
     <!-- 顶部工具区：书源切换 + 书源自己的控件。
          刻意做得很矮 —— 发现页的主角是书grid, 早先"大标题 + 独占一行的书源下拉 +
          换行的控件栏"要吃掉约 250px, 窗口模式下书籍区只剩一半。 -->
@@ -7,12 +7,13 @@
       <div class="toolbar-primary">
         <h1 class="view-title">发现书海</h1>
 
-        <div class="source-selector" v-if="store.exploreSources.length > 0">
+        <div class="source-selector" v-if="store.exploreSources.length > 0 || store.agg.state.active">
           <select
             class="field source-select"
             :value="store.activeSourceUrl"
             @change="onSourceChange"
           >
+            <option v-if="aggAvailable" :value="AGG_URL">⭐ 聚合书海</option>
             <option
               v-for="src in store.exploreSources"
               :key="src.bookSourceUrl"
@@ -130,6 +131,36 @@
       </div>
     </header>
 
+    <!-- 聚合书海工具条（仅聚合模式显示）：频道切换 / 来源行开关 / 源成功摘要。
+         失败源摘要变红，点击清该分类缓存并重拉。 -->
+    <div v-if="store.agg.state.active" class="agg-toolbar">
+      <button
+        v-for="btn in AGG_CHANNEL_BUTTONS"
+        :key="btn.ch"
+        type="button"
+        class="agg-tab"
+        :class="{ on: store.agg.state.channel === btn.ch }"
+        @click="store.agg.selectChannel(btn.ch)"
+      >
+        {{ btn.label }}
+      </button>
+      <button
+        type="button"
+        class="agg-tab agg-toggle"
+        :class="{ on: showSourceRow }"
+        title="切换书海卡片是否显示书源来源行（只影响本机界面）"
+        @click="toggleSourceRow"
+      >
+        {{ showSourceRow ? '隐藏来源行' : '显示来源行' }}
+      </button>
+      <span
+        class="agg-sub"
+        :class="{ 'has-fail': aggSummary.failed.length > 0 }"
+        :title="aggStatusTitle"
+        @click="onAggRetry"
+      >{{ aggStatusText }}</span>
+    </div>
+
     <div class="explore-body">
       <!-- 桌面端侧边分类 / 移动端顶部分类滑动条 -->
       <aside class="categories-panel">
@@ -161,6 +192,7 @@
             :is-search="true"
             :shelf-book-urls="shelfBookUrls"
             :shelf-book-keys="shelfBookKeys"
+            :intro-map="introMap"
             empty-text="暂无数据"
             @click="handleBookInfo"
             @info="handleBookInfo"
@@ -234,6 +266,13 @@ import { exploreKindLabel, exploreKindType, type ExploreKind } from '../api/expl
 import { shelfMatchKey } from '../utils/searchRank'
 import { isBookOnShelf } from '../utils/bookEdit'
 import { useBookshelfStore } from '../stores/bookshelf'
+import {
+  AGG_CHANNEL_BUTTONS,
+  AGG_URL,
+  isSourceRowShown,
+  persistSourceRowShown,
+} from '../utils/exploreAggregate'
+import { useExploreIntro } from '../composables/useExploreIntro'
 
 const store = useExploreStore()
 const readerStore = useReaderStore()
@@ -245,6 +284,42 @@ const scrollContainer = ref<HTMLElement>()
 const openingBookUrl = ref('')
 const selectedBook = ref<Book | SearchBook | null>(null)
 const showDetail = ref(false)
+
+/** 发现页卡片简介（懒加载 + 缓存）；状态由本 composable 维护，BookGrid 只读渲染。 */
+const introMap = useExploreIntro({
+  books: () => store.books,
+  container: scrollContainer,
+  listKey: () => `${store.activeSourceUrl}\u0000${store.activeCategoryUrl}`,
+})
+
+/** 来源行是否显示：默认隐藏（与增强版一致），localStorage 显式存 '0' 才显示。 */
+const showSourceRow = ref(isSourceRowShown(typeof localStorage !== 'undefined' ? localStorage : null))
+const hideSourceRow = computed(() => !showSourceRow.value)
+
+function toggleSourceRow() {
+  showSourceRow.value = !showSourceRow.value
+  persistSourceRowShown(showSourceRow.value, typeof localStorage !== 'undefined' ? localStorage : null)
+}
+
+/** 是否显示「⭐ 聚合书海」选项（至少有一个启用中、带发现规则的书源）。 */
+const aggAvailable = computed(() => store.agg.hasSources())
+const aggSummary = computed(() => store.agg.summary())
+const aggStatusText = computed(() => {
+  const sum = aggSummary.value
+  const busy = store.agg.state.busy
+  let text = busy && sum.ok === 0 ? `合并中…（0/${sum.total} 源）` : `源 ${sum.ok}/${sum.total} 成功`
+  if (sum.failed.length) text += ` · 失败 ${sum.failed.length}（点击重试）`
+  return text
+})
+const aggStatusTitle = computed(() =>
+  aggSummary.value.failed.length
+    ? `失败源：${aggSummary.value.failed.join('、')}`
+    : '同一分类自动合并所有书源',
+)
+
+function onAggRetry() {
+  if (aggSummary.value.failed.length > 0) void store.agg.retryFailed()
+}
 
 /** 文本框输入防抖计时器（key 为控件标题）。 */
 const textTimers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -267,15 +342,21 @@ const MAX_AUTO_FILL_PAGES = 3
 let autoFillPages = 0
 
 const emptyCategoryHint = computed(() => {
+  if (store.agg.state.active) return '暂无可聚合的书源分类'
   if (store.categoriesLoading) return '分类加载中…'
   if (store.categoriesError) return store.categoriesError
   return '该源暂无可用分类'
 })
 
 /** 空列表时的占位文案。 */
-const emptyContentText = computed(() =>
-  store.activeCategoryUrl ? '该分类内容为空' : '暂无内容',
-)
+const emptyContentText = computed(() => {
+  if (store.agg.state.active) {
+    if (store.agg.state.channel === '__sources__') return '从左侧选择一个书源浏览（🚫 为已停用）'
+    if (!store.agg.state.cat) return '从左侧选择频道，或点击上方频道按钮开始聚合'
+    return '该分类内容为空'
+  }
+  return store.activeCategoryUrl ? '该分类内容为空' : '暂无内容'
+})
 
 // 已在书架的书集合, 用于发现页卡片显示「已加入」并禁用重复加入。
 // 少了这两个集合, 「加入书架」在本页永不 disabled, 点到已在书架的书会走
@@ -785,6 +866,72 @@ function handleBookInfo(book: Book | SearchBook) {
 .control-text input {
   width: 200px;
   padding: 0 var(--space-3);
+}
+
+/* ── 聚合书海工具条（仅聚合模式显示） ── */
+.agg-toolbar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: var(--space-2) var(--space-5);
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-bg-elevated);
+}
+
+.agg-tab {
+  cursor: pointer;
+  user-select: none;
+  padding: 5px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border);
+  background: var(--color-bg);
+  color: var(--color-text-secondary);
+  font-family: inherit;
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  white-space: nowrap;
+  transition:
+    border-color var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out),
+    background var(--duration-fast) var(--ease-out);
+}
+
+.agg-tab:hover {
+  border-color: color-mix(in srgb, var(--color-primary) 45%, var(--color-border));
+  color: var(--color-primary);
+}
+
+.agg-tab.on {
+  background: color-mix(in srgb, var(--color-primary) 12%, transparent);
+  border-color: color-mix(in srgb, var(--color-primary) 45%, var(--color-border));
+  color: color-mix(in srgb, var(--color-primary) 60%, var(--color-text));
+  font-weight: 600;
+}
+
+.agg-toggle {
+  font-size: var(--text-xs);
+  padding: 4px 12px;
+}
+
+.agg-sub {
+  margin-left: auto;
+  font-size: var(--text-xs);
+  color: var(--color-text-tertiary);
+  white-space: nowrap;
+}
+
+.agg-sub.has-fail {
+  color: var(--color-danger);
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+/* 来源行开关：默认隐藏发现页卡片的书源来源行（与增强版一致），
+   localStorage['readerui.hideSourceRow']==='0' 时才显示。 */
+.explore-view.hide-source-row :deep(.book-card .book-source-row) {
+  display: none;
 }
 
 /* ── 主体：分类栏 + 书籍网格 ── */

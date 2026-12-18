@@ -45,6 +45,9 @@
           :in-shelf="isBookInShelf(item)"
           :dragging="sortable && draggedUrl === item.bookUrl"
           :show-delete-action="showDeleteAction"
+          :intro="introOf(item)"
+          :intro-missing="introMissingOf(item)"
+          :agg-count="aggCountOf(item)"
           @click="$emit('click', $event)"
           @info="$emit('info', $event)"
           @delete="$emit('delete', $event)"
@@ -86,6 +89,8 @@ import { computed, nextTick, ref, TransitionGroup } from 'vue'
 import BookCard from './BookCard.vue'
 import type { Book, SearchBook } from '../types'
 import { shelfMatchKey } from '../utils/searchRank'
+import { introKeyOf } from '../utils/bookIntro'
+import type { AggBook } from '../utils/exploreAggregate'
 
 type DisplayItem = (Book | SearchBook) | { __placeholder: true }
 const PLACEHOLDER_KEY = '__drag-placeholder__'
@@ -116,6 +121,13 @@ const props = withDefaults(defineProps<{
   shelfBookUrls?: Set<string>
   /** 已在书架的书名与作者标识，跨书源判断同一本书。 */
   shelfBookKeys?: Set<string>
+  /**
+   * 发现页卡片简介状态（键 = `origin|bookUrl`）。
+   *
+   * 缺省（undefined）时卡片不渲染简介；发现页传入后由 BookCard 渲染
+   * `.book-intro`（空文本为隐藏占位、`missing` 为斜体「简介暂缺」）。
+   */
+  introMap?: Record<string, { text: string; missing: boolean }>
 }>(), {
   animate: true,
 })
@@ -139,6 +151,30 @@ function isBookInShelf(book: Book | SearchBook): boolean {
     // 搜索到的网络版《遮天》显示成「已加入」。
     || props.shelfBookKeys?.has(shelfMatchKey(book))
     || false
+}
+
+/** 简介文本；发现页未传 introMap 或该书尚未有结果时为 undefined（不渲染）。 */
+function introOf(book: Book | SearchBook): string | undefined {
+  if (!props.introMap) return undefined
+  return props.introMap[introKeyOf(book)]?.text
+}
+
+function introMissingOf(book: Book | SearchBook): boolean {
+  if (!props.introMap) return false
+  return props.introMap[introKeyOf(book)]?.missing === true
+}
+
+/**
+ * 聚合书海的跨源覆盖数（`_srcCount` 仅在聚合结果上存在）。
+ *
+ * 刻意作为原始数值 prop 传给 BookCard，而不是让它自己读 `book._srcCount`：
+ * 聚合过程每次 flush 都原地改 `_srcCount` 并换新的 books 数组，BookGrid 重渲染时
+ * 这个数值 prop 变化会稳定驱动 BookCard 更新；若在子组件里用 computed 读同一
+ * 对象的字段，对象身份不变时可能读到旧缓存值。
+ */
+function aggCountOf(book: Book | SearchBook): number {
+  const count = (book as AggBook)._srcCount
+  return typeof count === 'number' && count > 1 ? count : 0
 }
 
 const draggedUrl = ref('')

@@ -5363,7 +5363,7 @@ watch(
   height: 100%;
   overflow: hidden;
   overflow-wrap: break-word;
-  text-align: left;
+  text-align: justify;
   word-break: normal;
   box-sizing: border-box;
 }

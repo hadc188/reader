@@ -1,7 +1,7 @@
 use crate::crawler::{
     fetcher::{fetch_with_client, FetchResponse, RequestSpec, StrResponse},
     http_client::{HttpClient, ProxyMode, ProxyStatus},
-    url_analyzer::{analyze_url, split_url_options},
+    url_analyzer::analyze_url,
 };
 use crate::error::error::AppError;
 use crate::model::{
@@ -5964,18 +5964,8 @@ impl BookService {
     // Chapter list cache methods
     fn chapter_list_cache_path(&self, user_ns: &str, toc_url: &str) -> PathBuf {
         let name = md5_hex(toc_url);
-        // The aggregate catalog embeds chapter payloads and review scripts in
-        // data URLs. Older java.put/get and getCookie implementations could
-        // cache incomplete URLs, so rebuild only this protocol's catalogs once.
-        // Content files stay available as offline fallbacks.
-        let (url, options) = split_url_options(toc_url);
-        let aggregate_catalog = url.starts_with("data:")
-            && options
-                .and_then(|options| serde_json::from_str::<serde_json::Value>(options).ok())
-                .is_some_and(|options| {
-                    options.get("type").and_then(|value| value.as_str()) == Some("gycatalog")
-                });
-        let revision = if aggregate_catalog { "v3" } else { "v2" };
+        // v3：目录去重与 formatJs 语义修正，旧缓存作废重拉。
+        let revision = "v3";
         self.storage_dir
             .join("data")
             .join(user_ns)

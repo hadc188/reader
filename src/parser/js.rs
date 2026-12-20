@@ -2430,17 +2430,27 @@ const JS_PRELUDE: &str = r#"(function (g) {
   // 脚本抛 "not a function", 整条 chapterList 直接失败 → 目录 0 章。
   // 方法定义成**不可枚举**, 避免 `JSON.stringify` / `for..in` 把函数当字符项。
   function javaStringProto() {
+    var nativeReplaceAll = String.prototype.replaceAll;
+    // 原生 JS 的字符串参数按字面量匹配；书源也会把属性值当 Java String 传正则。
+    // 字面量命中时走原生，未命中且参数像正则/带 $1 时再按 Java 正则兜底。
+    function looksLikeJavaRegex(pattern, replacement) {
+      if (/\$[0-9<]/.test(replacement)) return true;
+      if (/\\([dDwWsSbBux]|[.*+?()\[\]{}|^$\/-])/.test(pattern)) return true;
+      return /\[[^\]]*\]|\([^)]*\)|\.\*|\.\+|\|[^|]|\{[0-9]+,?[0-9]*\}/.test(pattern);
+    }
     var proto = {
       isEmpty: function () { return String(this).length === 0; },
       length: function () { return String(this).length; },
-      // Java `String.replaceAll(regex, repl)`: 第一个参数是**正则**。
-      // 原生 replaceAll 传字符串时按字面量匹配, 与 Java 语义不同, 这里补包装;
-      // 传 RegExp 时仍走原生(书源里两种写法都出现过)。
       replaceAll: function (pattern, replacement) {
+        var text = String(this), repl = S(replacement);
         if (pattern !== null && typeof pattern === 'object' && typeof pattern.test === 'function') {
-          return String(this).replace(pattern, S(replacement));
+          return nativeReplaceAll ? nativeReplaceAll.call(text, pattern, repl) : text.replace(pattern, repl);
         }
-        return String(this).replace(new RegExp(S(pattern), 'g'), S(replacement));
+        var needle = S(pattern);
+        if (text.indexOf(needle) >= 0 || !looksLikeJavaRegex(needle, repl)) {
+          return nativeReplaceAll ? nativeReplaceAll.call(text, needle, repl) : text.split(needle).join(repl);
+        }
+        return text.replace(new RegExp(needle, 'g'), repl);
       },
       replaceFirst: function (pattern, replacement) {
         if (pattern !== null && typeof pattern === 'object' && typeof pattern.test === 'function') {

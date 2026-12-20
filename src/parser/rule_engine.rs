@@ -508,10 +508,15 @@ impl RuleEngine {
             let (mut chapters, next_urls) = self.parse_toc_list(
                 &prepared_body, base_url, &rule, list_rule, &mut context,
             );
-                apply_toc_format_js(&mut chapters, rule.format_js.as_deref(), base_url);
+                // 先还原顺序再执行 formatJs，保证其 index 与最终顺序一致。
                 if reverse {
                     chapters.reverse();
                 }
+                for (index, chapter) in chapters.iter_mut().enumerate() {
+                    chapter.index = index as i32;
+                }
+                apply_toc_format_js(&mut chapters, rule.format_js.as_deref(), base_url);
+                // formatJs 可能整表重排，重新编号。
                 for (index, chapter) in chapters.iter_mut().enumerate() {
                     chapter.index = index as i32;
                 }
@@ -1136,81 +1141,31 @@ impl RuleEngine {
         let next_urls = toc_next_urls(body, base_url, rule);
 
         if let Some(items) = parse_js_output_items(&output) {
-            let mut out = Vec::with_capacity(items.len());
-            let mut seen_urls = std::collections::HashSet::new();
+            let mut raw_chapters = Vec::new();
             for item in items {
                 // 脚本返回的是**包着列表的对象**时(如 `{"data":{"chapters":[...]}}`),
                 // legado 的 `getElements` 会在整个对象上继续按字段规则求值; 字段
                 // 规则是 `$.name` 这种相对路径时, 必须先下钻到真正的列表节点,
                 // 否则外层对象上取不到 `name`, 整本目录解析出 0 章。
                 for candidate in expand_toc_item(item) {
-                    if let Some(chapter) =
-                        build_chapter_from_json(&candidate, base_url, rule, ctx, out.len())
-                    {
-                        if seen_urls.insert(chapter.url.clone()) {
-                            out.push(chapter);
-                        }
+                    let raw = eval_chapter_fields(rule, &candidate, base_url, ctx);
+                    if !raw.title.is_empty() {
+                        raw_chapters.push(raw);
                     }
                 }
             }
-            return (out, next_urls);
+            return (chapters_from_raw(raw_chapters, base_url), next_urls);
         }
 
         let doc = html::parse_document(&output);
-        let mut out = Vec::new();
-        let mut seen_urls = std::collections::HashSet::new();
+        let mut raw_chapters = Vec::new();
         for el in html::document_top_elements(&doc) {
-            let title = rule
-                .chapter_name
-                .as_ref()
-                .and_then(|r| eval_field_html_with_ctx(r, &el, base_url, ctx))
-                .unwrap_or_default();
-            if title.is_empty() {
-                continue;
+            let raw = eval_chapter_fields_from_element(rule, &el, base_url, ctx);
+            if !raw.title.is_empty() {
+                raw_chapters.push(raw);
             }
-            let raw_url = rule
-                .chapter_url
-                .as_ref()
-                .and_then(|r| eval_field_html_with_ctx(r, &el, base_url, ctx))
-                .unwrap_or_default();
-            let tag = rule
-                .update_time
-                .as_ref()
-                .and_then(|r| eval_field_html_with_ctx(r, &el, base_url, ctx));
-            let is_volume = rule
-                .is_volume
-                .as_ref()
-                .and_then(|r| eval_field_html_with_ctx(r, &el, base_url, ctx))
-                .map(is_truthy)
-                .unwrap_or(false);
-            let is_vip = rule
-                .is_vip
-                .as_ref()
-                .and_then(|r| eval_field_html_with_ctx(r, &el, base_url, ctx))
-                .map(is_truthy)
-                .unwrap_or(false);
-            let is_pay = rule
-                .is_pay
-                .as_ref()
-                .and_then(|r| eval_field_html_with_ctx(r, &el, base_url, ctx))
-                .map(is_truthy)
-                .unwrap_or(false);
-            let url = finalize_chapter_url(base_url, &raw_url, &title, is_volume, out.len());
-            if !seen_urls.insert(url.clone()) {
-                continue;
-            }
-            out.push(BookChapter {
-                title,
-                url,
-                index: out.len() as i32,
-                tag,
-                is_vip,
-                is_pay,
-                is_volume,
-                ..Default::default()
-            });
         }
-        (out, next_urls)
+        (chapters_from_raw(raw_chapters, base_url), next_urls)
     }
 
     fn parse_chapter_list_regex(
@@ -1229,8 +1184,7 @@ impl RuleEngine {
             Err(_) => return (vec![], vec![]),
         };
 
-        let mut out = Vec::new();
-        let mut seen_urls = std::collections::HashSet::new();
+        let mut raw_chapters = Vec::new();
         for captures in re.captures_iter(body) {
             let title =
                 capture_rule_value(rule.chapter_name.as_deref(), &captures).unwrap_or_default();
@@ -1249,22 +1203,16 @@ impl RuleEngine {
             let is_pay = capture_rule_value(rule.is_pay.as_deref(), &captures)
                 .map(is_truthy)
                 .unwrap_or(false);
-            let url = finalize_chapter_url(base_url, &raw_url, &title, is_volume, out.len());
-            if !seen_urls.insert(url.clone()) {
-                continue;
-            }
-            out.push(BookChapter {
+            raw_chapters.push(RawChapter {
                 title,
-                url,
-                index: out.len() as i32,
+                url: raw_url,
                 tag,
+                is_volume,
                 is_vip,
                 is_pay,
-                is_volume,
-                ..Default::default()
             });
         }
-        (out, vec![])
+        (chapters_from_raw(raw_chapters, base_url), vec![])
     }
 
     fn search_books_html(
@@ -1710,6 +1658,105 @@ fn parse_chapter_list_html(
     chapters_from_elements(items, base_url, rule, ctx, body)
 }
 
+/// 在章节元素上求值全部章节字段。
+fn eval_chapter_fields_from_element(
+    rule: &TocRule,
+    el: &scraper::ElementRef,
+    base_url: &str,
+    ctx: &mut HashMap<String, String>,
+) -> RawChapter {
+    let title = rule
+        .chapter_name
+        .as_ref()
+        .and_then(|r| eval_field_html_with_ctx(r, el, base_url, ctx))
+        .unwrap_or_default();
+    let url = rule
+        .chapter_url
+        .as_ref()
+        .and_then(|r| eval_field_html_with_ctx(r, el, base_url, ctx))
+        .unwrap_or_default();
+    let tag = rule
+        .update_time
+        .as_ref()
+        .and_then(|r| eval_field_html_with_ctx(r, el, base_url, ctx));
+    let is_volume = rule
+        .is_volume
+        .as_ref()
+        .and_then(|r| eval_field_html_with_ctx(r, el, base_url, ctx))
+        .map(is_truthy)
+        .unwrap_or(false);
+    let is_vip = rule
+        .is_vip
+        .as_ref()
+        .and_then(|r| eval_field_html_with_ctx(r, el, base_url, ctx))
+        .map(is_truthy)
+        .unwrap_or(false);
+    let is_pay = rule
+        .is_pay
+        .as_ref()
+        .and_then(|r| eval_field_html_with_ctx(r, el, base_url, ctx))
+        .map(is_truthy)
+        .unwrap_or(false);
+    RawChapter {
+        title,
+        url,
+        tag,
+        is_volume,
+        is_vip,
+        is_pay,
+    }
+}
+
+/// 大目录且字段规则含 JS 时并发求值，语义与串行一致。
+fn eval_chapter_fields_html_parallel(
+    rule: &TocRule,
+    outer_htmls: &[String],
+    base_url: &str,
+) -> Vec<RawChapter> {
+    let total = outer_htmls.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    let thread_context = crate::parser::js::JsThreadContext::capture();
+    let limit = toc_parallel_thread_limit();
+    let chunk = TOC_PARALLEL_CHUNK.min(total.div_ceil(limit).max(1));
+    let chunks: Vec<&[String]> = outer_htmls.chunks(chunk).collect();
+    let mut parts: Vec<Vec<RawChapter>> = Vec::with_capacity(chunks.len());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|slice| {
+                let context = thread_context.clone();
+                scope.spawn(move || {
+                    context.replay(|| {
+                        let mut ctx: HashMap<String, String> = HashMap::new();
+                        slice
+                            .iter()
+                            .map(|outer_html| {
+                                let doc = html::parse_document(outer_html);
+                                let elements = html::document_top_elements(&doc);
+                                match elements.first() {
+                                    Some(el) => {
+                                        eval_chapter_fields_from_element(rule, el, base_url, &mut ctx)
+                                    }
+                                    None => RawChapter::default(),
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+            })
+            .collect();
+        for handle in handles {
+            match handle.join() {
+                Ok(part) => parts.push(part),
+                Err(_) => parts.push(Vec::new()),
+            }
+        }
+    });
+    parts.into_iter().flatten().collect()
+}
+
 /// 逐项套 `chapterName` / `chapterUrl` 等字段规则，产出章节列表。
 fn chapters_from_elements(
     items: Vec<scraper::ElementRef<'_>>,
@@ -1718,63 +1765,18 @@ fn chapters_from_elements(
     ctx: &mut HashMap<String, String>,
     next_url_body: &str,
 ) -> (Vec<BookChapter>, Vec<String>) {
-    // Use a set to deduplicate chapters by URL
-    let mut seen_urls = std::collections::HashSet::new();
-    let mut out = Vec::with_capacity(items.len());
-
-    for el in items {
-        let title = rule
-            .chapter_name
-            .as_ref()
-            .and_then(|r| eval_field_html_with_ctx(r, &el, base_url, ctx))
-            .unwrap_or_default();
-        let url = rule
-            .chapter_url
-            .as_ref()
-            .and_then(|r| eval_field_html_with_ctx(r, &el, base_url, ctx))
-            .unwrap_or_default();
-        let tag = rule
-            .update_time
-            .as_ref()
-            .and_then(|r| eval_field_html_with_ctx(r, &el, base_url, ctx));
-        let is_volume = rule
-            .is_volume
-            .as_ref()
-            .and_then(|r| eval_field_html_with_ctx(r, &el, base_url, ctx))
-            .map(is_truthy)
-            .unwrap_or(false);
-        let is_vip = rule
-            .is_vip
-            .as_ref()
-            .and_then(|r| eval_field_html_with_ctx(r, &el, base_url, ctx))
-            .map(is_truthy)
-            .unwrap_or(false);
-        let is_pay = rule
-            .is_pay
-            .as_ref()
-            .and_then(|r| eval_field_html_with_ctx(r, &el, base_url, ctx))
-            .map(is_truthy)
-            .unwrap_or(false);
-        let url_abs = finalize_chapter_url(base_url, &url, &title, is_volume, out.len());
-
-        // Skip duplicate chapters (same URL)
-        if seen_urls.contains(&url_abs) {
-            continue;
-        }
-
-        seen_urls.insert(url_abs.clone());
-
-        out.push(BookChapter {
-            title,
-            url: url_abs,
-            index: out.len() as i32,
-            tag,
-            is_vip,
-            is_pay,
-            is_volume,
-            ..Default::default()
-        });
-    }
+    let raw_chapters: Vec<RawChapter> = if items.len() >= TOC_PARALLEL_MIN_ITEMS
+        && toc_rule_has_js(rule)
+    {
+        let outer_htmls: Vec<String> = items.iter().map(|el| el.html()).collect();
+        eval_chapter_fields_html_parallel(rule, &outer_htmls, base_url)
+    } else {
+        items
+            .iter()
+            .map(|el| eval_chapter_fields_from_element(rule, el, base_url, ctx))
+            .collect()
+    };
+    let out = chapters_from_raw(raw_chapters, base_url);
 
     // Extract next_toc_url(s)
     //
@@ -1949,6 +1951,7 @@ fn toc_rule_has_js(rule: &TocRule) -> bool {
 }
 
 /// 单章的求值结果（尚未分配索引与去重）。
+#[derive(Default)]
 struct RawChapter {
     title: String,
     url: String,
@@ -1956,6 +1959,50 @@ struct RawChapter {
     is_volume: bool,
     is_vip: bool,
     is_pay: bool,
+}
+
+/// 按 URL 去重，保留最后一次出现并维持原顺序（对齐 legado）。
+fn dedup_chapters_keep_last(chapters: &mut Vec<BookChapter>) {
+    let mut seen = std::collections::HashSet::with_capacity(chapters.len());
+    let mut kept_rev = Vec::with_capacity(chapters.len());
+    for chapter in chapters.drain(..).rev() {
+        if seen.insert(chapter.url.clone()) {
+            kept_rev.push(chapter);
+        }
+    }
+    kept_rev.reverse();
+    for (index, chapter) in kept_rev.iter_mut().enumerate() {
+        chapter.index = index as i32;
+    }
+    *chapters = kept_rev;
+}
+
+/// 把求值结果定稿为章节列表（补全地址、去重、编号）。
+fn chapters_from_raw(raw_chapters: Vec<RawChapter>, base_url: &str) -> Vec<BookChapter> {
+    let mut out: Vec<BookChapter> = raw_chapters
+        .into_iter()
+        .enumerate()
+        .map(|(index, raw)| {
+            let url = finalize_chapter_url(
+                base_url,
+                &raw.url,
+                &raw.title,
+                raw.is_volume,
+                index,
+            );
+            BookChapter {
+                title: raw.title,
+                url,
+                index: index as i32,
+                tag: raw.tag,
+                is_vip: raw.is_vip,
+                is_pay: raw.is_pay,
+                is_volume: raw.is_volume,
+            }
+        })
+        .collect();
+    dedup_chapters_keep_last(&mut out);
+    out
 }
 
 /// 在一条 item 上求值全部章节字段。
@@ -2099,27 +2146,7 @@ fn parse_chapter_list_json(
             .collect()
     };
 
-    let mut seen_urls = std::collections::HashSet::new();
-    let mut out = Vec::with_capacity(raw_chapters.len());
-    for raw in raw_chapters {
-        let url_abs = finalize_chapter_url(base_url, &raw.url, &raw.title, raw.is_volume, out.len());
-
-        if seen_urls.contains(&url_abs) {
-            continue;
-        }
-        seen_urls.insert(url_abs.clone());
-
-        out.push(BookChapter {
-            title: raw.title,
-            url: url_abs,
-            index: out.len() as i32,
-            tag: raw.tag,
-            is_vip: raw.is_vip,
-            is_pay: raw.is_pay,
-            is_volume: raw.is_volume,
-            ..Default::default()
-        });
-    }
+    let out = chapters_from_raw(raw_chapters, base_url);
 
     let next_urls: Vec<String> = rule
         .next_toc_url
@@ -4060,23 +4087,108 @@ fn prepare_toc_body(body: &str, base_url: &str, rule: &TocRule) -> String {
     }
 }
 
-fn apply_toc_format_js(chapters: &mut [BookChapter], format_js: Option<&str>, base_url: &str) {
+fn script_references_chapters(script: &str) -> bool {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"\bchapters\b").unwrap())
+        .is_match(script)
+}
+
+fn json_truthy(v: &Value) -> bool {
+    match v {
+        Value::Bool(b) => *b,
+        Value::String(s) => is_truthy(s.clone()),
+        Value::Number(n) => n.as_f64().map(|x| x != 0.0).unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// 整表 formatJs：绑定 `chapters` 数组执行一次并写回结果。
+fn apply_toc_format_js_batch(chapters: &mut Vec<BookChapter>, script: &str, base_url: &str) {
+    let items: Vec<Value> = chapters
+        .iter()
+        .filter_map(|chapter| serde_json::to_value(chapter).ok())
+        .collect();
+    let mut bindings = HashMap::new();
+    bindings.insert("chapters".to_string(), Value::Array(items));
+    // 追加取值，带回脚本结束时的 `chapters`。
+    let wrapped = format!(
+        "{script}\n;JSON.stringify(typeof chapters !== 'undefined' ? chapters : null)"
+    );
+    let Ok(result) = eval_js_with_bindings(&wrapped, "", base_url, &bindings) else {
+        return;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(result.trim()) else {
+        return;
+    };
+    let Some(array) = value.as_array() else {
+        return;
+    };
+    let mut out = Vec::with_capacity(array.len());
+    for item in array {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let title = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let url = obj
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if title.is_empty() && url.is_empty() {
+            continue;
+        }
+        let flag = |key: &str| obj.get(key).map(json_truthy).unwrap_or(false);
+        out.push(BookChapter {
+            title,
+            url,
+            index: 0,
+            tag: obj
+                .get("tag")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            is_vip: flag("isVip"),
+            is_pay: flag("isPay"),
+            is_volume: flag("isVolume"),
+        });
+    }
+    // 脚本异常或无有效结果时保留原目录。
+    if !out.is_empty() {
+        *chapters = out;
+    }
+}
+
+fn apply_toc_format_js(chapters: &mut Vec<BookChapter>, format_js: Option<&str>, base_url: &str) {
     let Some(script) = format_js.filter(|s| !s.trim().is_empty()) else {
         return;
     };
     let script = strip_js_rule(script);
+    // 含 `chapters` 的整表脚本一次执行。
+    if script_references_chapters(script) {
+        apply_toc_format_js_batch(chapters, script, base_url);
+        return;
+    }
     for (index, chapter) in chapters.iter_mut().enumerate() {
         let mut bindings = HashMap::new();
+        bindings.insert("gInt".to_string(), json!(0));
         bindings.insert("index".to_string(), json!(index + 1));
         bindings.insert("title".to_string(), json!(chapter.title.clone()));
         bindings.insert(
             "chapter".to_string(),
             serde_json::to_value(&*chapter).unwrap_or_else(|_| json!({})),
         );
-        if let Ok(result) = eval_js_with_bindings(script, &chapter.title, base_url, &bindings) {
-            if !result.trim().is_empty() {
-                chapter.title = result;
+        match eval_js_with_bindings(script, &chapter.title, base_url, &bindings) {
+            Ok(result) => {
+                if !result.trim().is_empty() {
+                    chapter.title = result;
+                }
             }
+            // 首次失败即停止，避免逐章重建 JS 上下文。
+            Err(_) => break,
         }
     }
 }
@@ -4321,59 +4433,6 @@ fn build_search_book_from_json(
         update_time,
         word_count,
         book_source_urls: None,
-    })
-}
-
-fn build_chapter_from_json(
-    item: &Value,
-    base_url: &str,
-    rule: &TocRule,
-    ctx: &mut HashMap<String, String>,
-    index: usize,
-) -> Option<BookChapter> {
-    let title = eval_field_json_with_ctx(
-        rule.chapter_name.as_deref().unwrap_or(""),
-        item,
-        base_url,
-        ctx,
-    )
-    .unwrap_or_default();
-    if title.is_empty() {
-        return None;
-    }
-    let raw_url = eval_field_json_with_ctx(
-        rule.chapter_url.as_deref().unwrap_or(""),
-        item,
-        base_url,
-        ctx,
-    )
-    .unwrap_or_default();
-    let tag = eval_field_json_with_ctx(
-        rule.update_time.as_deref().unwrap_or(""),
-        item,
-        base_url,
-        ctx,
-    );
-    let is_volume =
-        eval_field_json_with_ctx(rule.is_volume.as_deref().unwrap_or(""), item, base_url, ctx)
-            .map(is_truthy)
-            .unwrap_or(false);
-    let is_vip =
-        eval_field_json_with_ctx(rule.is_vip.as_deref().unwrap_or(""), item, base_url, ctx)
-            .map(is_truthy)
-            .unwrap_or(false);
-    let is_pay =
-        eval_field_json_with_ctx(rule.is_pay.as_deref().unwrap_or(""), item, base_url, ctx)
-            .map(is_truthy)
-            .unwrap_or(false);
-    Some(BookChapter {
-        title: title.clone(),
-        url: finalize_chapter_url(base_url, &raw_url, &title, is_volume, index),
-        index: index as i32,
-        tag,
-        is_vip,
-        is_pay,
-        is_volume,
     })
 }
 

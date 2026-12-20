@@ -108,6 +108,22 @@ fn java_string_helpers_are_available() {
     assert_eq!(out, "true|false|p_123");
 }
 
+/// 原生 JS 字符串参数按字面量替换（如反转义 HTML 内嵌 JSON 的 `\"`），
+/// 不能因为兼容 Java 正则而破坏。
+#[test]
+fn replace_all_keeps_native_literal_semantics() {
+    let out = js::eval_js(
+        r#"const raw = 'xx"categories\\":[{\\"name\\":\\"sci-fi\\",\\"id\\":3}]yy';
+         const tags = JSON.parse(raw.match(/categories\\":(\[[^\]]+\])/)[1].replaceAll('\\"', '"'));
+         [tags[0].name, tags[0].id, 'a.b.c'.replaceAll('.', '-'), 'abc'.replaceAll('.', '-'),
+          'abc'.replaceAll('$', 'x'), 'a1b2'.replaceAll('[0-9]', '')].join('|')"#,
+        "",
+        "",
+    )
+    .unwrap();
+    assert_eq!(out, "sci-fi|3|a-b-c|abc|abc|ab");
+}
+
 /// `Element.text(value)` / `attr(name, value)` 是 setter, 要能写回元素,
 /// 之后 `JSON.stringify` 出来的快照里带着新值。
 #[test]

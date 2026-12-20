@@ -24,11 +24,6 @@
         variant="card"
       />
 
-      <!-- Unread badge -->
-      <div v-if="unreadCount > 0 && !editMode" class="unread-badge">
-        {{ unreadCount > 99 ? '99+' : unreadCount }}
-      </div>
-
       <!-- Selection overlay -->
       <div v-if="editMode" class="selection-overlay">
         <div class="checkbox" :class="{ checked: selected }">
@@ -68,6 +63,9 @@
       </div>
 
       <div class="card-footer">
+        <span v-if="unreadCount > 0 && !editMode" class="unread-chip">
+          未读 <strong class="unread-chip-count">{{ unreadCount }}</strong>
+        </span>
         <div v-if="!isSearch && serverCachedCount > 0" class="book-cache-row">
           <span v-if="serverCachedCount > 0" class="cache-chip">本地 {{ serverCachedCount }} 章</span>
         </div>
@@ -240,21 +238,25 @@ const sourceCount = computed(() => {
   pointer-events: none;
 }
 
-.unread-badge {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  background: linear-gradient(135deg, var(--color-primary), var(--color-primary-dark));
-  color: white;
-  font-size: 10px;
-  font-weight: 800;
-  padding: 2px 7px;
-  border-radius: var(--radius-full);
-  min-width: 18px;
-  text-align: center;
-  line-height: 15px;
-  box-shadow: 0 6px 14px rgba(var(--color-primary-rgb), 0.24);
-  z-index: 1;
+.unread-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 25px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: var(--color-bg-hover);
+  color: var(--color-text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.unread-chip-count {
+  color: var(--color-text);
+  font-weight: 600;
 }
 
 .card-delete-btn {

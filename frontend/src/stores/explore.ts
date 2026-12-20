@@ -608,6 +608,9 @@ export const useExploreStore = defineStore('explore', () => {
       if (browser) pendingBrowser.value = browser
       const messages = Array.isArray(response) ? [] : response.messages ?? []
       if (messages.length > 0) pendingMessages.value = [...pendingMessages.value, ...messages]
+      if (messages.some((message) => message.includes('站点验证已完成'))) {
+        void refreshCategories(false)
+      }
       const resultError = Array.isArray(response) ? null : response.error ?? null
       if (resultError) {
         error.value = resultError

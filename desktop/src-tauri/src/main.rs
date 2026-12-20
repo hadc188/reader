@@ -484,6 +484,21 @@ fn start(app: &mut App, paths: &portable::Paths) -> anyhow::Result<()> {
         });
     }
 
+    // 主窗口销毁时关闭残留的后台网页窗口，避免进程无法退出。
+    {
+        let app_handle = app.handle().clone();
+        window.on_window_event(move |event| {
+            if matches!(event, WindowEvent::Destroyed) {
+                let app_handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    reader_rust::api::commands::book_source::shutdown_background_webviews(
+                        &app_handle,
+                    );
+                });
+            }
+        });
+    }
+
     #[cfg(target_os = "windows")]
     setup_webview_memory_events(window.clone(), Arc::clone(&reveal_state));
 

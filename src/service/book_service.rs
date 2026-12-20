@@ -62,10 +62,8 @@ pub struct ShowBrowserRequest {
     pub external_window: bool,
     /// 发起这次打开操作的**书源地址**（`bookSourceUrl`）。
     ///
-    /// 前端拿到后要原样传给 `open_external_window` 的 `bookSourceUrl` 参数：
-    /// 独立窗口要用书源自己的 User-Agent、按移动/桌面尺寸渲染、并把已有的
-    /// Cookie 注入窗口 —— 缺了它就退化成「WebView2 默认桌面 UA + 默认尺寸」，
-    /// 移动端 H5 登录页（`fanqienovel.com` 这类）会显示不全且滑不动。
+    /// 前端拿到后要原样传给 `open_external_window`，以便窗口使用书源 UA、
+    /// 按移动/桌面尺寸渲染并注入已有 Cookie。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub book_source_url: Option<String>,
     /// 「等这个窗口关闭」的确认标识。
@@ -78,6 +76,20 @@ pub struct ShowBrowserRequest {
     /// 这个是独立窗口的「关窗即完成」信号，两者语义和生命周期都不同。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub await_panel_id: Option<String>,
+    /// `webView:true` 时返回隐藏页面最终文档。
+    /// 对应 Legado 的 `BackstageWebView`。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub headless: bool,
+    /// 页面加载完成后的额外等待时间。
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub delay_ms: u64,
+    /// 后台 `webView:true` 导航请求头。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<(String, String)>,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 thread_local! {
@@ -373,6 +385,9 @@ pub async fn handle_source_panel_bridge(
                 book_source_url: Some(entry.book_source_url.clone())
                     .filter(|u| !u.trim().is_empty()),
                 await_panel_id: None,
+                headless: false,
+                delay_ms: 0,
+                headers: Vec::new(),
             }, entry.clone()).map_err(|e| e.to_string())?;
             Ok(json!(request))
         }
@@ -541,7 +556,7 @@ fn strip_leading_text_title(content: &str, chapter_title: &str) -> String {
 /// - `<h1>第六十七章 荒塔与绿铜</h1>` —— 标题标签；
 /// - `<p class="chapter-title">…</p>` / `<div class="tt-title">…</div>` —— 标题类名；
 /// - `<header><div class="tt-title">第60章 灵识，莲花丹炉</div></header>`
-///   （番茄系模板）—— 外层容器本身不带标题类名，但**整块文字就是本章标题**。
+///   —— 外层容器本身不带标题类名，但整块文字就是本章标题。
 ///
 /// 最后一种按文字判断，与手机端 `ContentProcessor` 的
 /// `^(\s|\p{P}|书名)*标题(\s)*` 同义：允许书名与标点前缀、行尾标点，但整块必须
@@ -1199,10 +1214,36 @@ impl BookService {
         &self, user_ns: &str, source: &BookSource,
         f: impl FnOnce(&BookSource) -> T + Send + 'static,
     ) -> Result<T, AppError> {
+        self.run_source_task_with_browser(user_ns, source, None, f).await
+    }
+
+    async fn run_source_task_with_browser<T: Send + 'static>(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        browser: Option<crate::service::source_browser::BrowserHandler>,
+        f: impl FnOnce(&BookSource) -> T + Send + 'static,
+    ) -> Result<T, AppError> {
         let context = self.http.source_context(user_ns, &source.book_source_url, None).map_err(AppError::Internal)?;
         let source = source.clone();
-        tokio::task::spawn_blocking(move || crate::parser::js::with_http_context(context, || with_source(&source, || f(&source))))
-            .await.map_err(|err| AppError::Internal(anyhow::anyhow!("书源任务失败: {err}")))
+        tokio::task::spawn_blocking(move || {
+            let run = || {
+                crate::parser::js::with_http_context(context, || {
+                    with_source(&source, || f(&source))
+                })
+            };
+            match browser {
+                Some(handler) => crate::service::source_browser::with_browser_handler(
+                    &source,
+                    Some(handler),
+                    run,
+                )
+                .map_err(|error| AppError::Internal(error)),
+                None => Ok(run()),
+            }
+        })
+        .await
+        .map_err(|err| AppError::Internal(anyhow::anyhow!("书源任务失败: {err}")))?
     }
 
     async fn analyze_request(&self, user_ns: &str, source: &BookSource, rule: &str, key: &str, page: i32, base: &str) -> Result<RequestSpec, AppError> {
@@ -1210,20 +1251,34 @@ impl BookService {
         self.run_source_task(user_ns, source, move |source| crate::parser::js::with_search_context(&key, page, || analyze_url(&rule, &key, page, &base, source))).await?
     }
 
-    async fn parse_toc_page(&self, user_ns: &str, source: &BookSource, res: &FetchResponse, book_url: &str) -> Result<(Vec<BookChapter>, Vec<String>), AppError> {
+    async fn parse_toc_page(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        res: &FetchResponse,
+        book_url: &str,
+        browser: Option<crate::service::source_browser::BrowserHandler>,
+    ) -> Result<(Vec<BookChapter>, Vec<String>), AppError> {
         let mut book_ctx = self.js_book_context(user_ns, book_url, "").await.unwrap_or_default();
         book_ctx.book["tocUrl"] = json!(book_url);
         let source_key = book_ctx.book["bookUrl"].as_str().unwrap_or(book_url).to_string();
         // 分页脚本依赖当前页地址，不能沿用首目录地址。
         let (body, url) = (res.body.clone(), if res.url.trim().is_empty() { book_url.to_string() } else { res.url.clone() });
-        self.run_source_task(user_ns, source, move |source| {
+        self.run_source_task_with_browser(user_ns, source, browser, move |source| {
             with_book_context(Some(book_ctx), || {
                 RuleEngine::new().unwrap().chapter_list(source, &body, &url, Some(&source_key))
             })
         }).await
     }
 
-    async fn parse_info_page(&self, user_ns: &str, source: &BookSource, res: &FetchResponse, book_url: &str) -> Result<Book, AppError> {
+    async fn parse_info_page(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        res: &FetchResponse,
+        book_url: &str,
+        browser: Option<crate::service::source_browser::BrowserHandler>,
+    ) -> Result<Book, AppError> {
         // 详情响应为空时给出可诊断的提示: 规则里的 `result` 会是空串,
         // 表现为书源脚本自己抛出的公式化异常(如"详情bookUrl为空:"),
         // 掩盖了真正原因(线路失效/站点返回空页/被限流)。
@@ -1240,7 +1295,7 @@ impl BookService {
         // 书架里已有的书名：详情规则取不到名字时用它兜底（见下方说明）。
         let shelf_name = book_ctx.book.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let (body, url, book_url) = (res.body.clone(), res.url.clone(), book_url.to_string());
-        self.run_source_task(user_ns, source, move |source| {
+        self.run_source_task_with_browser(user_ns, source, browser, move |source| {
             take_js_logs();
             let mut book = with_book_context(Some(book_ctx), || {
                 RuleEngine::new().unwrap().book_info(source, &body, &url, &book_url)
@@ -1292,30 +1347,224 @@ impl BookService {
         }).await?
     }
 
-    async fn check_source_response(&self, user_ns: &str, source: &BookSource, res: FetchResponse) -> Result<(FetchResponse, Vec<String>), AppError> {
-        if source.login_check_js.as_deref().unwrap_or("").trim().is_empty() { return Ok((res, Vec::new())); }
+    async fn check_source_response_with_browser(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        res: FetchResponse,
+        browser: Option<crate::service::source_browser::BrowserHandler>,
+        retry_spec: Option<crate::crawler::fetcher::RequestSpec>,
+    ) -> Result<(FetchResponse, Vec<String>), AppError> {
+        let has_login_check = !source
+            .login_check_js
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty();
+        if !has_login_check && !is_cloudflare_challenge(&res) {
+            return Ok((res, Vec::new()));
+        }
+
         let retry_url = res.url.clone();
-        let (checked, login_requested, messages) = self.run_source_task(user_ns, source, move |source| apply_login_check_js(source, res)).await??;
+        let res_without_login_check = res.clone();
+        let login_result = if has_login_check {
+            let browser_for_check = browser.clone();
+            Some(
+                self.run_source_task_with_browser(
+                    user_ns,
+                    source,
+                    browser_for_check,
+                    move |source| apply_login_check_js(source, res),
+                )
+                .await??,
+            )
+        } else {
+            None
+        };
+        let (
+            mut checked,
+            login_requested,
+            browser_cancelled,
+            browser_used,
+            browser_page,
+            mut messages,
+            cancel_reason,
+        ) =
+            login_result.unwrap_or((
+                res_without_login_check,
+                false,
+                false,
+                false,
+                None,
+                Vec::new(),
+                None,
+            ));
+
         // `source.login()`: 校验脚本已请求重新登录(典型: 响应 401/40101)。
         // 用已保存的登录信息重跑 loginUrl, 再用同一个 URL 重取一次。
-        if !login_requested { return Ok((checked, messages)); }
-        if let Err(err) = self.run_source_login(source, Some("login".into()), None).await {
-            tracing::warn!("source.login() 重新登录失败: {err:?}");
-            return Ok((checked, messages));
-        }
-        let spec = match crate::crawler::url_analyzer::analyze_url(&retry_url, "", 1, &retry_url, source) {
-            Ok(spec) => spec,
-            Err(err) => {
-                tracing::warn!("source.login() 重取请求构造失败: {err:?}");
+        if login_requested {
+            if let Err(err) = self.run_source_login(source, Some("login".into()), None).await {
+                tracing::warn!("source.login() 重新登录失败: {err:?}");
                 return Ok((checked, messages));
             }
-        };
-        match self.fetch_with_rate(user_ns, source, spec).await {
-            Ok(retried) => Ok((retried, messages)),
-            Err(err) => {
-                tracing::warn!("source.login() 重取响应失败: {err:?}");
-                Ok((checked, messages))
+            let spec = match retry_spec.clone() {
+                Some(spec) => spec,
+                None => match crate::crawler::url_analyzer::analyze_url(
+                    &retry_url,
+                    "",
+                    1,
+                    &retry_url,
+                    source,
+                ) {
+                    Ok(spec) => spec,
+                    Err(err) => {
+                        tracing::warn!("source.login() 重取请求构造失败: {err:?}");
+                        return Ok((checked, messages));
+                    }
+                },
+            };
+            return match self.fetch_with_rate(user_ns, source, spec).await {
+                Ok(retried) => Ok((retried, messages)),
+                Err(err) => {
+                    tracing::warn!("source.login() 重取响应失败: {err:?}");
+                    Ok((checked, messages))
+                }
+            };
+        }
+
+        if browser_cancelled {
+            return Err(AppError::BadRequest(cancel_reason.unwrap_or_else(|| {
+                "网页验证尚未完成，请等待站点正文加载后再关闭验证窗口".to_string()
+            })));
+        }
+
+        // 用户校验完成后，用当前会话重试原请求；仍失败时回退到窗口页面。
+        if browser_used {
+            if !checked.is_successful || is_cloudflare_challenge(&checked) {
+                let spec = match retry_spec.clone() {
+                    Some(spec) => spec,
+                    None => crate::crawler::url_analyzer::analyze_url(
+                        &retry_url,
+                        "",
+                        1,
+                        &retry_url,
+                        source,
+                    )?,
+                };
+                checked = self.fetch_with_rate(user_ns, source, spec).await?;
+                if !checked.is_successful || is_cloudflare_challenge(&checked) {
+                    if let Some(page) = browser_page.filter(|page| !page.body.trim().is_empty()) {
+                        checked = fetch_response_from_browser_page(page);
+                    } else {
+                        return Err(AppError::BadRequest(
+                            "网页验证已完成，但站点仍拒绝请求，请稍后重试".to_string(),
+                        ));
+                    }
+                }
             }
+            messages.push("站点验证已完成，已自动重试".to_string());
+        }
+
+        // 无校验脚本时，仅允许可见验证路径处理挑战页；后台任务只记录状态。
+        if is_cloudflare_challenge(&checked) {
+            if let Some(handler) = browser {
+                let auto_verify_allowed = handler.allows_visible_verification()
+                    && retry_spec.as_ref().is_some_and(|spec| {
+                        matches!(spec.method, crate::crawler::fetcher::HttpMethod::GET)
+                            && spec.proxy.is_none()
+                    });
+                if !auto_verify_allowed {
+                    tracing::info!(
+                        source = %source.book_source_name,
+                        url = %checked.url,
+                        "响应是 Cloudflare 挑战页，但当前请求不允许弹出验证窗口"
+                    );
+                } else {
+                    let target = if checked.url.trim().is_empty() {
+                        retry_url.clone()
+                    } else {
+                        checked.url.clone()
+                    };
+                    let page = self
+                        .open_source_verification_window(
+                            source,
+                            handler,
+                            target.clone(),
+                            "请完成站点验证".to_string(),
+                        )
+                        .await?;
+                    let spec = match retry_spec {
+                        Some(spec) => spec,
+                        None => crate::crawler::url_analyzer::analyze_url(
+                            &target,
+                            "",
+                            1,
+                            &target,
+                            source,
+                        )?,
+                    };
+                    let retried = self.fetch_with_rate(user_ns, source, spec).await?;
+                    if !retried.is_successful || is_cloudflare_challenge(&retried) {
+                        if !page.body.trim().is_empty() {
+                            checked = fetch_response_from_browser_page(page);
+                        } else {
+                            return Err(AppError::BadRequest(
+                                "网页验证完成后站点仍拒绝请求，请重新打开验证窗口".to_string(),
+                            ));
+                        }
+                    } else {
+                        checked = retried;
+                    }
+                    messages.push("站点验证已完成，已自动重试".to_string());
+                }
+            } else {
+                tracing::info!(
+                    source = %source.book_source_name,
+                    url = %checked.url,
+                    "响应是 Cloudflare 挑战页，但当前请求不允许弹出验证窗口"
+                );
+            }
+        }
+
+        Ok((checked, messages))
+    }
+
+    async fn open_source_verification_window(
+        &self,
+        source: &BookSource,
+        handler: crate::service::source_browser::BrowserHandler,
+        url: String,
+        title: String,
+    ) -> Result<crate::service::source_browser::BrowserPage, AppError> {
+        let source = source.clone();
+        let request = ShowBrowserRequest {
+            url: url.clone(),
+            title: Some(title),
+            html: None,
+            preload_js: None,
+            options: None,
+            await_result: true,
+            panel_id: None,
+            external_window: true,
+            book_source_url: Some(source.book_source_url.clone()),
+            await_panel_id: None,
+            headless: false,
+            delay_ms: 0,
+            headers: Vec::new(),
+        };
+        let opened = tokio::task::spawn_blocking(move || {
+            crate::service::source_browser::with_browser_handler(
+                &source,
+                Some(handler),
+                || crate::service::source_browser::await_external_window(request),
+            )
+        })
+        .await
+        .map_err(|error| AppError::Internal(anyhow::anyhow!("等待网页验证失败: {error}")))?;
+        match opened {
+            Ok(Ok(page)) => Ok(page),
+            Ok(Err(error)) => Err(AppError::BadRequest(error)),
+            Err(error) => Err(AppError::BadRequest(error.to_string())),
         }
     }
 
@@ -1363,31 +1612,7 @@ impl BookService {
         Ok(())
     }
 
-    /// 登录页(`/__login/<s>/`)写入单条 cookie 到该书源的 jar。
-    ///
-    /// 与 `set_panel_cookie` 同源：登录页 iframe 跑在 reader origin 下，
-    /// `document.cookie` 与上游站点完全隔离，页面自己写的 token 只留在浏览器里，
-    /// 后续转发请求带不上、页面自己读也读不到。这里把单条 `名字=值` 落到 jar。
-    ///
-    /// 与手动 `set_source_cookie` 的区别：那个用 `replace`（整批覆盖），这个是
-    /// 逐条 `set`，因为登录页会分多次写不同 cookie（token、deviceId…）。
-    /// 把**独立登录窗口**里读到的 Cookie 批量写进书源 jar。
-    ///
-    /// 与 `set_source_login_cookie` 的区别：
-    ///   1. 一次写多条（窗口里登录后通常有好几个 Cookie）；
-    ///   2. 域取自 Cookie 自身（`domain`），而不是书源地址 —— 独立窗口打开的是
-    ///      上游真实站点，Cookie 的域可能与之不同（`www` vs 裸域、auth 子域）；
-    ///   3. 书源地址本身可能**不是 URL**（一类聚合源用 jsLib 在运行时拼线路，
-    ///      `bookSourceUrl` 只是一句标识而非网址），那种情况下 `url::Url::parse`
-    ///      会失败，只能完全依赖 Cookie 的域。
-    /// 保存独立窗口里读到的源码页 `localStorage`（按**上游 origin** 隔离）。
-    ///
-    /// 用途见 `webview_cookies::read_local_storage`：一类书源的段评页是 SPA，
-    /// 鉴权除了 Cookie 里的 token，还要 `localStorage` 里的设备 id。面板挂在
-    /// `reader.localhost` 下与上游 origin 隔离，不注入就只能现生成假 id。
-    ///
-    /// 键形如 `__source_storage__<origin>`，值是一行一个 `key\tvalue`——
-    /// 用制表符而不是 JSON：值里可能有任意引号/换行，JSON 需要来回转义两次。
+    /// 保存独立窗口收走的页面 localStorage（按上游 origin 隔离），供源码面板注入。
     pub async fn set_source_window_storage(&self, source_url: &str, entries: &[(String, String)]) {
         let Ok(url) = url::Url::parse(source_url.trim()) else {
             return;
@@ -1402,24 +1627,7 @@ impl BookService {
             .insert(origin, entries.to_vec());
     }
 
-/// 读出某个上游 origin 的源码页 `localStorage`（`set_source_window_storage` 的逆向）。
-///
-/// 面板渲染（`protocol::render_source_panel_page`）没有 `BookService` 实例，
-/// 因此这份数据单独放在进程级表里，按 origin 存取。
-
-/// 独立窗口收走的 localStorage，按**上游 origin** 存。
-///
-/// 为什么不用 `BookService` 的会话：面板渲染是 `protocol` 层的纯函数调用，
-/// 拿不到 service；而这份数据的生命周期正好是「窗口关闭 → 面板渲染」，
-/// 进程级表足够，也不需要落盘（值本身来自浏览器，重启后窗口会重新写）。
-
-    /// 读出某个书源 jar 里的**全部** Cookie（供注入验证窗口）。
-    ///
-    /// 与 [`Self::set_source_window_cookies`] 方向相反：那个是「窗口 → jar」，
-    /// 这个是「jar → 窗口」。对应 legado `AppCookieManager.applyToWebView(url)`。
-    ///
-    /// 按书源地址本身取即可：`cookie_store` 的 `iter_any` 不做域名过滤，
-    /// 拿到的就是这个源自己的会话（每个源一个独立 jar，不会串台）。
+    /// 读出书源 jar 中的全部 Cookie（供注入验证窗口）。
     pub async fn source_session_cookies(
         &self,
         source_url: &str,
@@ -1429,6 +1637,34 @@ impl BookService {
             .source_context("default", source_url, None)
             .map_err(|e| e.to_string())?;
         Ok(context.session.cookies.snapshot())
+    }
+
+    pub async fn trust_source_window_host(&self, source_url: &str, page_url: &str) {
+        if let Ok(context) = self.http.source_context("default", source_url, None) {
+            context.session.trust_host_root(page_url);
+        }
+    }
+
+    pub async fn source_window_allows_url(&self, source_url: &str, page_url: &str) -> bool {
+        let Ok(page) = url::Url::parse(page_url.trim()) else { return false; };
+        if !matches!(page.scheme(), "http" | "https") {
+            return false;
+        }
+        let Some(page_host) = page.host_str() else { return false; };
+        let Ok(source) = url::Url::parse(source_url.trim()) else { return true; };
+        let Some(source_host) = source.host_str() else { return false; };
+        let source_root = cookie_site_root(source_host);
+        let page_root = cookie_site_root(page_host);
+        if source_root.is_empty() || page_root.is_empty() {
+            return false;
+        }
+        if source_root == page_root {
+            return true;
+        }
+        self.http
+            .source_context("default", source_url, None)
+            .map(|context| context.session.is_host_trusted(page_host))
+            .unwrap_or(false)
     }
 
     pub async fn set_source_window_cookies(
@@ -1468,11 +1704,23 @@ impl BookService {
         } else {
             String::new()
         };
-        // 外站窗口不写回书源 jar。
+        let trusted_roots = context.session.trusted_host_roots();
+        let host_allowed = |host: &str| {
+            let root = cookie_site_root(host);
+            root.is_empty()
+                || source_root.is_empty()
+                || root == source_root
+                || trusted_roots.iter().any(|item| item.eq_ignore_ascii_case(&root))
+        };
+        // 外站窗口不写回书源 jar；书源自身跳转过的域名（如 301 换域）允许回收。
         if source_is_url {
             if let Some(page) = page_url.and_then(|u| url::Url::parse(u.trim()).ok()) {
                 let page_root = page.host_str().map(cookie_site_root).unwrap_or_default();
-                if !page_root.is_empty() && !source_root.is_empty() && page_root != source_root {
+                if !page_root.is_empty()
+                    && !source_root.is_empty()
+                    && page_root != source_root
+                    && !host_allowed(page.host_str().unwrap_or(""))
+                {
                     return Ok(0);
                 }
             }
@@ -1503,10 +1751,13 @@ impl BookService {
             if host.is_empty() {
                 continue;
             }
-            // 只回收书源同站 Cookie。
+            // 只回收书源同站或书源实际跳转过的域名下的 Cookie。
             if !source_root.is_empty() {
                 let cookie_root = cookie_site_root(&host);
-                if !cookie_root.is_empty() && cookie_root != source_root {
+                if !cookie_root.is_empty()
+                    && cookie_root != source_root
+                    && !trusted_roots.iter().any(|item| item.eq_ignore_ascii_case(&cookie_root))
+                {
                     continue;
                 }
             }
@@ -1719,7 +1970,10 @@ impl BookService {
         }
         if source.login_check_js.as_deref().unwrap_or("").trim().is_empty() { return Ok(false); }
         let source_copy = source.clone();
-        tokio::task::spawn_blocking(move || crate::parser::js::with_http_context(context, || apply_login_check_js(&source_copy, res)))
+        tokio::task::spawn_blocking(move || {
+            crate::parser::js::with_http_context(context, || apply_login_check_js(&source_copy, res))
+                .map(|(checked, login, _, _, _, _, _)| (checked, login))
+        })
             .await.map_err(|err| AppError::Internal(err.into()))??;
         Ok(true)
     }
@@ -1732,9 +1986,170 @@ impl BookService {
         base_url: &str,
         key: &str,
     ) -> Result<FetchResponse, AppError> {
+        self.fetch_source_url_with_browser(
+            user_ns,
+            source,
+            url_rule,
+            base_url,
+            key,
+            None,
+        )
+        .await
+    }
+
+    async fn fetch_source_url_with_browser(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        url_rule: &str,
+        base_url: &str,
+        key: &str,
+        browser: Option<crate::service::source_browser::BrowserHandler>,
+    ) -> Result<FetchResponse, AppError> {
         let spec = self.analyze_request(user_ns, source, url_rule, key, 1, base_url).await?;
-        let res = self.fetch_with_rate(user_ns, source, spec).await?;
-        self.check_source_response(user_ns, source, res).await.map(|(res, _)| res)
+        let background_request = spec.web_view
+            && browser.is_some()
+            && (spec.url.starts_with("http://") || spec.url.starts_with("https://"));
+        let res = self
+            .fetch_analyzed_request_with_browser(
+                user_ns,
+                source,
+                spec.clone(),
+                None,
+                browser.clone(),
+            )
+            .await?;
+        // `webView:true` 由后台隐藏窗口处理，不走可见验证流程。
+        let verification_browser = if background_request { None } else { browser };
+        self.check_source_response_with_browser(
+            user_ns,
+            source,
+            res,
+            verification_browser,
+            Some(spec),
+        )
+        .await
+        .map(|(res, _)| res)
+    }
+
+    async fn fetch_analyzed_request_with_browser(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        spec: RequestSpec,
+        cancel: Option<&CancelSignal>,
+        browser: Option<crate::service::source_browser::BrowserHandler>,
+    ) -> Result<FetchResponse, AppError> {
+        let background_requestable = spec.web_view
+            && browser.is_some()
+            && (spec.url.starts_with("http://") || spec.url.starts_with("https://"));
+        if background_requestable
+            && matches!(spec.method, crate::crawler::fetcher::HttpMethod::GET)
+        {
+            if is_cancelled(cancel) {
+                return Err(AppError::BadRequest(CANCELLED_ERR.to_string()));
+            }
+            let holds_slot = self.wait_for_rate(source).await;
+            let opened = self
+                .open_background_webview(
+                    source,
+                    browser.expect("background browser handler checked above"),
+                    &spec,
+                    spec.url.clone(),
+                    None,
+                )
+                .await;
+            if holds_slot {
+                self.finish_rate(source).await;
+            }
+            let page = opened?;
+            if page.body.trim().is_empty() {
+                return Err(AppError::BadRequest(
+                    "后台网页未返回可用内容，请稍后重试".to_string(),
+                ));
+            }
+            let response = fetch_response_from_browser_page(page);
+            if is_cloudflare_challenge(&response) {
+                return Err(AppError::BadRequest(
+                    "后台网页仍停留在站点验证页，请检查代理或稍后重试".to_string(),
+                ));
+            }
+            return Ok(response);
+        }
+
+        if background_requestable
+            && matches!(spec.method, crate::crawler::fetcher::HttpMethod::POST)
+        {
+            // POST 先走 HTTP，再由隐藏 WebView 执行返回文档中的脚本。
+            let response = self
+                .fetch_with_rate_cancellable(user_ns, source, spec.clone(), cancel)
+                .await?;
+            let page = self
+                .open_background_webview(
+                    source,
+                    browser.expect("background browser handler checked above"),
+                    &spec,
+                    response.url.clone(),
+                    Some(response.body),
+                )
+                .await?;
+            if page.body.trim().is_empty() {
+                return Err(AppError::BadRequest(
+                    "后台网页未返回可用内容，请稍后重试".to_string(),
+                ));
+            }
+            let response = fetch_response_from_browser_page(page);
+            if is_cloudflare_challenge(&response) {
+                return Err(AppError::BadRequest(
+                    "后台网页仍停留在站点验证页，请检查代理或稍后重试".to_string(),
+                ));
+            }
+            return Ok(response);
+        }
+
+        self.fetch_with_rate_cancellable(user_ns, source, spec, cancel)
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn open_background_webview(
+        &self,
+        source: &BookSource,
+        handler: crate::service::source_browser::BrowserHandler,
+        spec: &RequestSpec,
+        url: String,
+        html: Option<String>,
+    ) -> Result<crate::service::source_browser::BrowserPage, AppError> {
+        let source = source.clone();
+        let request = ShowBrowserRequest {
+            url,
+            html,
+            preload_js: spec.web_js.clone(),
+            options: None,
+            title: None,
+            await_result: true,
+            panel_id: None,
+            external_window: false,
+            book_source_url: Some(source.book_source_url.clone()),
+            await_panel_id: None,
+            headless: true,
+            delay_ms: spec.web_view_delay_time,
+            headers: spec.headers.clone(),
+        };
+        let opened = tokio::task::spawn_blocking(move || {
+            crate::service::source_browser::with_browser_handler(
+                &source,
+                Some(handler),
+                || crate::service::source_browser::await_background_webview(request),
+            )
+        })
+        .await
+        .map_err(|error| AppError::Internal(anyhow::anyhow!("后台网页加载失败: {error}")))?;
+        match opened {
+            Ok(Ok(page)) => Ok(page),
+            Ok(Err(error)) => Err(AppError::BadRequest(error)),
+            Err(error) => Err(AppError::BadRequest(error.to_string())),
+        }
     }
 
     async fn fetch_with_rate(
@@ -1838,6 +2253,9 @@ impl BookService {
             Ok(response) => Ok(self.retry_direct_when_proxy_blocked(user_ns, source, used_proxy, spec.clone(), response, cancel).await),
             Err(err) => Err(err),
         };
+        if let Ok(response) = &result {
+            request_context.session.trust_host_root(&response.url);
+        }
         result
     }
 
@@ -1866,6 +2284,7 @@ impl BookService {
         };
         match context.session.request(&context.client, spec, source.concurrent_rate.as_deref()).await {
             Ok(direct) => {
+                context.session.trust_host_root(&direct.url);
                 tracing::info!(
                     url = %direct.url,
                     status = direct.status,
@@ -1989,6 +2408,25 @@ impl BookService {
             .await
     }
 
+    pub async fn search_book_with_browser(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        key: &str,
+        page: i32,
+        browser: Option<crate::service::source_browser::BrowserHandler>,
+    ) -> Result<Vec<SearchBook>, AppError> {
+        self.search_book_cancellable_with_browser(
+            user_ns,
+            source,
+            key,
+            page,
+            None,
+            browser,
+        )
+        .await
+    }
+
     /// 可取消的搜索。解析段放到阻塞线程池, 避免 `js:` 规则里的同步 HTTP 独占
     /// tokio worker(那会让取消命令自己排不上队, 表现为"点了没反应")。
     pub async fn search_book_cancellable(
@@ -1998,6 +2436,19 @@ impl BookService {
         key: &str,
         page: i32,
         cancel: Option<&CancelSignal>,
+    ) -> Result<Vec<SearchBook>, AppError> {
+        self.search_book_cancellable_with_browser(user_ns, source, key, page, cancel, None)
+            .await
+    }
+
+    pub async fn search_book_cancellable_with_browser(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        key: &str,
+        page: i32,
+        cancel: Option<&CancelSignal>,
+        browser: Option<crate::service::source_browser::BrowserHandler>,
     ) -> Result<Vec<SearchBook>, AppError> {
         if is_cancelled(cancel) {
             return Err(AppError::BadRequest(CANCELLED_ERR.to_string()));
@@ -2021,18 +2472,41 @@ impl BookService {
 
 
         tracing::debug!("search request prepared");
+        let background_request = spec.web_view
+            && browser.is_some()
+            && (spec.url.starts_with("http://") || spec.url.starts_with("https://"));
         let res = self
-            .fetch_with_rate_cancellable(user_ns, source, spec, cancel)
+            .fetch_analyzed_request_with_browser(
+                user_ns,
+                source,
+                spec.clone(),
+                cancel,
+                browser.clone(),
+            )
             .await
             .map_err(|e| {
                 tracing::error!("fetch failed: {:?}", e);
                 e
             })?;
-        let (res, _messages) = self.check_source_response(user_ns, source, res).await?;
+        let verification_browser = if background_request { None } else { browser };
+        let (res, _messages) = self
+            .check_source_response_with_browser(
+                user_ns,
+                source,
+                res,
+                verification_browser,
+                Some(spec),
+            )
+            .await?;
         tracing::debug!("fetch success, body length: {}", res.body.len());
         let books = self
             .parse_search_books_blocking(user_ns, source, &res.body, &res.url, key, page)
             .await?;
+        if books.is_empty() && is_cloudflare_challenge(&res) {
+            return Err(AppError::BadRequest(
+                "书源站点需要完成 Cloudflare 验证，请完成验证后重试".to_string(),
+            ));
+        }
         if books.is_empty() && !res.is_successful {
             return Err(AppError::BadRequest(format!(
                 "书源搜索请求失败（HTTP {}），请检查站点访问状态或网络设置", res.status
@@ -2128,6 +2602,45 @@ impl BookService {
         page: i32,
         cancel: Option<&CancelSignal>,
     ) -> Result<ExploreBookResult, AppError> {
+        self.explore_book_result_cancellable_with_browser(
+            user_ns,
+            source,
+            rule_find_url,
+            page,
+            cancel,
+            None,
+        )
+        .await
+    }
+
+    pub async fn explore_book_result_with_browser(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        rule_find_url: &str,
+        page: i32,
+        browser: Option<crate::service::source_browser::BrowserHandler>,
+    ) -> Result<ExploreBookResult, AppError> {
+        self.explore_book_result_cancellable_with_browser(
+            user_ns,
+            source,
+            rule_find_url,
+            page,
+            None,
+            browser,
+        )
+        .await
+    }
+
+    pub async fn explore_book_result_cancellable_with_browser(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        rule_find_url: &str,
+        page: i32,
+        cancel: Option<&CancelSignal>,
+        browser: Option<crate::service::source_browser::BrowserHandler>,
+    ) -> Result<ExploreBookResult, AppError> {
         if is_cancelled(cancel) {
             return Err(AppError::BadRequest(CANCELLED_ERR.to_string()));
         }
@@ -2135,10 +2648,28 @@ impl BookService {
             return Err(AppError::BadRequest("ruleFindUrl required".to_string()));
         }
         let spec = self.analyze_request(user_ns, source, rule_find_url, "", page, &source.book_source_url).await?;
-
-
-        let res = self.fetch_with_rate_cancellable(user_ns, source, spec, cancel).await?;
-        let (res, mut messages) = self.check_source_response(user_ns, source, res).await?;
+        let background_request = spec.web_view
+            && browser.is_some()
+            && (spec.url.starts_with("http://") || spec.url.starts_with("https://"));
+        let res = self
+            .fetch_analyzed_request_with_browser(
+                user_ns,
+                source,
+                spec.clone(),
+                cancel,
+                browser.clone(),
+            )
+            .await?;
+        let verification_browser = if background_request { None } else { browser };
+        let (res, mut messages) = self
+            .check_source_response_with_browser(
+                user_ns,
+                source,
+                res,
+                verification_browser,
+                Some(spec),
+            )
+            .await?;
         match self.parse_explore_books_blocking(user_ns, source, &res.body, &res.url, page).await {
             Ok((books, browser, parse_messages)) => {
                 messages.extend(parse_messages);
@@ -2401,7 +2932,9 @@ impl BookService {
                 let res = self
                     .fetch_source_url(user_ns, source, &url, &source.book_source_url, "")
                     .await?;
-                let info = self.parse_info_page(user_ns, source, &res, &url).await?;
+                let info = self
+                    .parse_info_page(user_ns, source, &res, &url, None)
+                    .await?;
                 Ok(debug_trace_from(
                     &res,
                     serde_json::to_value(info).unwrap_or_default(),
@@ -2416,7 +2949,7 @@ impl BookService {
                     .fetch_source_url(user_ns, source, toc_url, &source.book_source_url, "")
                     .await?;
                 let (chapters, _next_urls) =
-                    self.parse_toc_page(user_ns, source, &res, toc_url).await?;
+                    self.parse_toc_page(user_ns, source, &res, toc_url, None).await?;
                 let mut index = 0i32;
                 let chapters: Vec<BookChapter> = chapters
                     .into_iter()
@@ -2440,7 +2973,8 @@ impl BookService {
                     .fetch_source_url(user_ns, source, url, &source.book_source_url, "")
                     .await?;
                 let (content, js_logs) =
-                    self.parse_content_blocking(user_ns, source, &res, url, url, None).await?;
+                    self.parse_content_blocking(user_ns, source, &res, url, url, None, None)
+                        .await?;
                 let next = self.source_scope(user_ns, source, || self.parser.next_content_url(source, &res.body, &res.url))?;
                 Ok(debug_trace_from(
                     &res,
@@ -2477,10 +3011,29 @@ impl BookService {
         source: &BookSource,
         book_url: &str,
     ) -> Result<Book, AppError> {
+        self.get_book_info_with_browser(user_ns, source, book_url, None)
+            .await
+    }
+
+    pub async fn get_book_info_with_browser(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        book_url: &str,
+        browser: Option<crate::service::source_browser::BrowserHandler>,
+    ) -> Result<Book, AppError> {
         let res = self
-            .fetch_source_url(user_ns, source, book_url, &source.book_source_url, "")
+            .fetch_source_url_with_browser(
+                user_ns,
+                source,
+                book_url,
+                &source.book_source_url,
+                "",
+                browser.clone(),
+            )
             .await?;
-        self.parse_info_page(user_ns, source, &res, book_url).await
+        self.parse_info_page(user_ns, source, &res, book_url, browser)
+            .await
     }
 
     pub async fn get_chapter_list(
@@ -2500,6 +3053,24 @@ impl BookService {
         toc_url: &str,
         force_refresh: bool,
     ) -> Result<Vec<BookChapter>, AppError> {
+        self.get_chapter_list_with_cache_and_browser(
+            user_ns,
+            source,
+            toc_url,
+            force_refresh,
+            None,
+        )
+        .await
+    }
+
+    pub async fn get_chapter_list_with_cache_and_browser(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        toc_url: &str,
+        force_refresh: bool,
+        browser: Option<crate::service::source_browser::BrowserHandler>,
+    ) -> Result<Vec<BookChapter>, AppError> {
         // Check cache first (unless force refresh)
         if !force_refresh {
             if let Ok(Some(cached)) = self.load_chapter_list_cache(user_ns, toc_url).await {
@@ -2509,7 +3080,7 @@ impl BookService {
             }
         }
         let (chapters, _) = self
-            .get_chapter_list_with_pagination(user_ns, source, toc_url)
+            .get_chapter_list_with_pagination(user_ns, source, toc_url, browser)
             .await?;
         // Save to cache
         let _ = self
@@ -2525,11 +3096,30 @@ impl BookService {
         source: &BookSource,
         toc_url: &str,
     ) -> Result<(Vec<BookChapter>, ChapterPagination), AppError> {
+        self.get_chapter_list_first_page_with_browser(user_ns, source, toc_url, None)
+            .await
+    }
+
+    pub async fn get_chapter_list_first_page_with_browser(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        toc_url: &str,
+        browser: Option<crate::service::source_browser::BrowserHandler>,
+    ) -> Result<(Vec<BookChapter>, ChapterPagination), AppError> {
         let res = self
-            .fetch_source_url(user_ns, source, toc_url, &source.book_source_url, "")
+            .fetch_source_url_with_browser(
+                user_ns,
+                source,
+                toc_url,
+                &source.book_source_url,
+                "",
+                browser.clone(),
+            )
             .await?;
         let (chapters, next_urls) =
-            self.parse_toc_page(user_ns, source, &res, toc_url).await?;
+            self.parse_toc_page(user_ns, source, &res, toc_url, browser)
+                .await?;
         tracing::info!(
             "get_chapter_list_first_page: toc_url={} final_url={} body_len={} chapters={} next_urls={}",
             toc_url,
@@ -2594,6 +3184,15 @@ impl BookService {
         &self,
         pagination: ChapterPagination,
     ) -> Result<Vec<BookChapter>, AppError> {
+        self.fetch_remaining_chapters_with_browser(pagination, None)
+            .await
+    }
+
+    pub async fn fetch_remaining_chapters_with_browser(
+        &self,
+        pagination: ChapterPagination,
+        browser: Option<crate::service::source_browser::BrowserHandler>,
+    ) -> Result<Vec<BookChapter>, AppError> {
         let mut all_chapters = Vec::new();
         let mut visited_page_urls: std::collections::HashSet<String> =
             pagination.visited_urls.iter().cloned().collect();
@@ -2616,15 +3215,24 @@ impl BookService {
                 visited_page_urls.insert(url.clone());
 
                 let res = self
-                    .fetch_source_url(
+                    .fetch_source_url_with_browser(
                         &pagination.user_ns,
                         &pagination.source,
                         &url,
                         &pagination.source.book_source_url,
                         "",
+                        browser.clone(),
                     )
                     .await?;
-                let (chapters, _) = self.parse_toc_page(&pagination.user_ns, &pagination.source, &res, &pagination.toc_url).await?;
+                let (chapters, _) = self
+                    .parse_toc_page(
+                        &pagination.user_ns,
+                        &pagination.source,
+                        &res,
+                        &pagination.toc_url,
+                        browser.clone(),
+                    )
+                    .await?;
 
                 // Check if this page is a duplicate (all chapters already seen)
                 // This handles cases where the first page URL differs from toc_url (e.g., different domain)
@@ -2661,15 +3269,24 @@ impl BookService {
                 visited_page_urls.insert(current_url.clone());
 
                 let res = self
-                    .fetch_source_url(
+                    .fetch_source_url_with_browser(
                         &pagination.user_ns,
                         &pagination.source,
                         &current_url,
                         &pagination.source.book_source_url,
                         "",
+                        browser.clone(),
                     )
                     .await?;
-                let (chapters, next_urls) = self.parse_toc_page(&pagination.user_ns, &pagination.source, &res, &pagination.toc_url).await?;
+                let (chapters, next_urls) = self
+                    .parse_toc_page(
+                        &pagination.user_ns,
+                        &pagination.source,
+                        &res,
+                        &pagination.toc_url,
+                        browser.clone(),
+                    )
+                    .await?;
 
                 // Check if this page is a duplicate
                 let all_seen = chapters
@@ -2714,6 +3331,7 @@ impl BookService {
         user_ns: &str,
         source: &BookSource,
         toc_url: &str,
+        browser: Option<crate::service::source_browser::BrowserHandler>,
     ) -> Result<(Vec<BookChapter>, Vec<String>), AppError> {
         let mut all_chapters = Vec::new();
         let mut visited_page_urls = std::collections::HashSet::new();
@@ -2722,10 +3340,18 @@ impl BookService {
 
         // Fetch first page
         let res = self
-            .fetch_source_url(user_ns, source, toc_url, &source.book_source_url, "")
+            .fetch_source_url_with_browser(
+                user_ns,
+                source,
+                toc_url,
+                &source.book_source_url,
+                "",
+                browser.clone(),
+            )
             .await?;
         let (chapters, next_urls) =
-            self.parse_toc_page(user_ns, source, &res, toc_url).await?;
+            self.parse_toc_page(user_ns, source, &res, toc_url, browser)
+                .await?;
 
         visited_page_urls.insert(toc_url.to_string());
 
@@ -2762,7 +3388,8 @@ impl BookService {
                 let res = self
                     .fetch_source_url(user_ns, source, &url, &source.book_source_url, "")
                     .await?;
-                let (chapters, _) = self.parse_toc_page(user_ns, source, &res, toc_url).await?;
+                let (chapters, _) =
+                    self.parse_toc_page(user_ns, source, &res, toc_url, None).await?;
 
                 for ch in chapters {
                     if seen_chapter_urls.contains(&ch.url) {
@@ -2790,7 +3417,8 @@ impl BookService {
                 let res = self
                     .fetch_source_url(user_ns, source, &current_url, &source.book_source_url, "")
                     .await?;
-                let (chapters, next_urls) = self.parse_toc_page(user_ns, source, &res, toc_url).await?;
+                let (chapters, next_urls) =
+                    self.parse_toc_page(user_ns, source, &res, toc_url, None).await?;
 
                 for ch in chapters {
                     if seen_chapter_urls.contains(&ch.url) {
@@ -2933,6 +3561,7 @@ impl BookService {
         base_url: &str,
         source_key: &str,
         book_ctx: Option<JsBookContext>,
+        browser: Option<crate::service::source_browser::BrowserHandler>,
     ) -> Result<(String, Vec<String>), AppError> {
         let context = self.http.source_context(user_ns, &source.book_source_url, None).map_err(AppError::Internal)?;
         let parser = self.parser.clone();
@@ -2946,9 +3575,22 @@ impl BookService {
         let source_key = source_key.to_string();
         tokio::task::spawn_blocking(move || {
             take_js_logs();
-            let content = crate::parser::js::with_http_context(context, || with_book_context(book_ctx, || {
-                parser.content(&source, &body, &url, Some(&source_key))
-            }));
+            let parse = || {
+                crate::parser::js::with_http_context(context, || {
+                    with_book_context(book_ctx, || {
+                        parser.content(&source, &body, &url, Some(&source_key))
+                    })
+                })
+            };
+            let content = match browser {
+                Some(handler) => crate::service::source_browser::with_browser_handler(
+                    &source,
+                    Some(handler),
+                    parse,
+                )
+                .map_err(|error| AppError::Internal(error))?,
+                None => parse(),
+            };
             let logs = take_js_logs();
             if content.is_empty() {
                 // 优先展示书源脚本自己的提示(如"本书源为VIP专属内容，开通VIP后可阅读"),
@@ -3002,6 +3644,30 @@ impl BookService {
             chapter_title,
             false,
             on_stage,
+            None,
+        )
+        .await
+    }
+
+    pub async fn get_content_with_stage_and_browser(
+        &self,
+        user_ns: &str,
+        book_url: &str,
+        source: &BookSource,
+        chapter_url: &str,
+        chapter_title: Option<&str>,
+        on_stage: Option<&(dyn Fn(ContentLoadStage) + Send + Sync)>,
+        browser: Option<crate::service::source_browser::BrowserHandler>,
+    ) -> Result<String, AppError> {
+        self.get_content_inner(
+            user_ns,
+            book_url,
+            source,
+            chapter_url,
+            chapter_title,
+            false,
+            on_stage,
+            browser,
         )
         .await
     }
@@ -3016,6 +3682,7 @@ impl BookService {
         chapter_title: Option<&str>,
         ignore_cache: bool,
         on_stage: Option<&(dyn Fn(ContentLoadStage) + Send + Sync)>,
+        browser: Option<crate::service::source_browser::BrowserHandler>,
     ) -> Result<String, AppError> {
         let notify = |stage: ContentLoadStage| {
             if let Some(callback) = on_stage {
@@ -3067,7 +3734,14 @@ impl BookService {
             notify(ContentLoadStage::Fetching);
             tracing::debug!("get_content fetching: {}", current_url);
             let res = match self
-                .fetch_source_url(user_ns, source, &current_url, &source.book_source_url, "")
+                .fetch_source_url_with_browser(
+                    user_ns,
+                    source,
+                    &current_url,
+                    &source.book_source_url,
+                    "",
+                    browser.clone(),
+                )
                 .await
             {
                 Ok(res) => res,
@@ -3086,6 +3760,7 @@ impl BookService {
                     &current_url,
                     book_url,
                     book_ctx.clone(),
+                    browser.clone(),
                 )
                 .await?;
             crate::api::protocol::remember_chapter_image_hosts(
@@ -4497,7 +5172,7 @@ impl BookService {
         chapter_url: &str,
     ) -> Result<(), AppError> {
         let content = self
-            .get_content_inner(user_ns, book_url, source, chapter_url, None, true, None)
+            .get_content_inner(user_ns, book_url, source, chapter_url, None, true, None, None)
             .await?;
         if content.trim().is_empty()
             || !self.is_chapter_cached(user_ns, book_url, chapter_url).await
@@ -5496,10 +6171,56 @@ fn first_js_message(logs: &[String]) -> Option<String> {
     }
 }
 
-/// 执行 `loginCheckJs`。语义与 legado 一致: 脚本的返回值即"处理后的响应"
-/// (返回 `result` 表示放行, 返回新响应对象表示替换)。脚本里的
-/// `source.login()` 会被记录, 由调用方用已存登录信息重跑登录。
-/// 返回 `(响应, 是否请求了重新登录)`。
+fn is_cloudflare_challenge(res: &FetchResponse) -> bool {
+    let header_challenge = res.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("cf-mitigated")
+            && value.to_ascii_lowercase().contains("challenge")
+    });
+    if header_challenge {
+        return true;
+    }
+    let body = res.body.to_ascii_lowercase();
+    let challenge_title = [
+        "<title>just a moment",
+        "<title>请稍候",
+        "<title>请稍等",
+        "<title>attention required",
+        "<title>checking your browser",
+        "<title>security verification",
+    ]
+    .iter()
+    .any(|marker| body.contains(marker));
+    if challenge_title {
+        return true;
+    }
+    if !res.is_successful || matches!(res.status, 403 | 429 | 503) {
+        return [
+            "window._cf_chl_opt",
+            "/cdn-cgi/challenge-platform/",
+            "cf-browser-verification",
+            "verifying you are human",
+            "checking if the site connection is secure",
+        ]
+        .iter()
+        .any(|marker| body.contains(marker));
+    }
+    false
+}
+
+fn fetch_response_from_browser_page(
+    page: crate::service::source_browser::BrowserPage,
+) -> FetchResponse {
+    FetchResponse {
+        url: page.url,
+        status: 200,
+        body: page.body,
+        raw_body: Vec::new(),
+        content_type: Some("text/html".to_string()),
+        headers: Vec::new(),
+        is_successful: true,
+    }
+}
+
 fn toast_messages(logs: &[String]) -> Vec<String> {
     logs.iter()
         .filter_map(|line| line.strip_prefix("[toast] "))
@@ -5507,18 +6228,23 @@ fn toast_messages(logs: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn apply_login_check_js(source: &BookSource, res: FetchResponse) -> Result<(FetchResponse, bool, Vec<String>), AppError> {
+/// 执行 `loginCheckJs`，返回处理后的响应及窗口状态。
+fn apply_login_check_js(
+    source: &BookSource,
+    res: FetchResponse,
+) -> Result<(FetchResponse, bool, bool, bool, Option<crate::service::source_browser::BrowserPage>, Vec<String>, Option<String>), AppError> {
     let Some(script) = source
         .login_check_js
         .as_deref()
         .filter(|script| !script.trim().is_empty())
     else {
-        return Ok((res, false, Vec::new()));
+        return Ok((res, false, false, false, None, Vec::new(), None));
     };
 
     with_source(source, || {
         crate::parser::js::take_login_effects();
         crate::parser::js::take_js_logs();
+        crate::service::source_browser::reset_browser_state();
         let str_response = StrResponse::from(res.clone());
         let response_json = serde_json::to_value(&str_response).unwrap_or_else(|_| json!({}));
         // 为当前响应建立独立槽位，避免脚本内部请求覆盖它。
@@ -5567,8 +6293,35 @@ fn apply_login_check_js(source: &BookSource, res: FetchResponse) -> Result<(Fetc
             }
         };
         let logs = crate::parser::js::take_js_logs();
-        let messages = toast_messages(&logs);
-        outcome.map(|(checked, login)| (checked, login, messages))
+        let mut messages = toast_messages(&logs);
+        // 将 `java.log` 输出并入调试消息。
+        for line in &logs {
+            if line.starts_with("[toast] ") {
+                continue;
+            }
+            tracing::debug!(
+                target: "reader::js",
+                source = %source.book_source_name,
+                "loginCheckJs: {line}"
+            );
+            messages.push(line.clone());
+        }
+        let cancelled = crate::service::source_browser::take_browser_cancelled();
+        let cancel_reason =
+            crate::service::source_browser::take_browser_cancel_reason();
+        let browser_used = crate::service::source_browser::take_browser_used();
+        let browser_page = crate::service::source_browser::take_browser_page();
+        outcome.map(|(checked, login)| {
+            (
+                checked,
+                login,
+                cancelled,
+                browser_used,
+                browser_page,
+                messages,
+                cancel_reason,
+            )
+        })
     })
 }
 
@@ -5607,25 +6360,47 @@ fn parse_explore_kinds(
         return Ok(Vec::new());
     };
 
-    let text = if let Some(script) = raw.strip_prefix("@js:") {
-        crate::parser::js::eval_explore_kinds(script, &source.book_source_url, info_map)
-            .map_err(|err| AppError::BadRequest(format!("发现规则执行失败: {err}")))?
-    } else if let Some(script) = raw
-        .strip_prefix("<js>")
-        .and_then(|value| value.strip_suffix("</js>"))
-    {
+    let script = raw
+        .strip_prefix("@js:")
+        .or_else(|| raw.strip_prefix("<js>").and_then(|value| value.strip_suffix("</js>")));
+    let cache_key = script.map(|_| {
+        let mut entries: Vec<(&String, &String)> = info_map.iter().collect();
+        entries.sort_by(|left, right| left.0.cmp(right.0));
+        let info = serde_json::to_string(&entries).unwrap_or_default();
+        crate::util::hash::md5_hex(&format!("{}\n{}\n{}", source.book_source_url, raw, info))
+    });
+    let parse_kinds = |text: &str| -> Vec<ExploreKind> {
+        serde_json::from_str::<Vec<ExploreKind>>(text)
+            .map(|kinds| kinds.into_iter().filter(|kind| !kind.title.trim().is_empty()).collect())
+            .unwrap_or_default()
+    };
+    if let Some(key) = cache_key.as_deref() {
+        if let Some(cached) = crate::parser::js::explore_kinds_cache_get(key) {
+            let mut kinds = parse_kinds(&cached);
+            if !kinds.is_empty() {
+                resolve_explore_view_names(source, &mut kinds, info_map);
+                return Ok(kinds);
+            }
+        }
+    }
+
+    let text = if let Some(script) = script {
         crate::parser::js::eval_explore_kinds(script, &source.book_source_url, info_map)
             .map_err(|err| AppError::BadRequest(format!("发现规则执行失败: {err}")))?
     } else {
         raw.to_string()
     };
+    let cacheable = script.is_some()
+        && !crate::parser::js::last_response_is_cloudflare_challenge();
 
     for json_text in [&text, &normalize_relaxed_explore_json(&text)] {
-        if let Ok(kinds) = serde_json::from_str::<Vec<ExploreKind>>(json_text) {
-            let mut kinds: Vec<ExploreKind> = kinds
-                .into_iter()
-                .filter(|kind| !kind.title.trim().is_empty())
-                .collect();
+        if serde_json::from_str::<Vec<ExploreKind>>(json_text).is_ok() {
+            let mut kinds = parse_kinds(json_text);
+            if cacheable && !kinds.is_empty() {
+                if let Some(key) = cache_key.as_deref() {
+                    crate::parser::js::explore_kinds_cache_put(key, json_text.trim());
+                }
+            }
             resolve_explore_view_names(source, &mut kinds, info_map);
             return Ok(kinds);
         }
@@ -6316,6 +7091,45 @@ mod tests {
         assert_eq!(to_json(ContentLoadStage::Fetching), "\"fetching\"");
         assert_eq!(to_json(ContentLoadStage::Parsing), "\"parsing\"");
         assert_eq!(to_json(ContentLoadStage::Caching), "\"caching\"");
+    }
+
+    fn fetch_response(status: u16, body: &str) -> FetchResponse {
+        FetchResponse {
+            url: "https://example.test/search/test/1.html".to_string(),
+            status,
+            body: body.to_string(),
+            raw_body: Vec::new(),
+            content_type: Some("text/html".to_string()),
+            headers: Vec::new(),
+            is_successful: (200..300).contains(&status),
+        }
+    }
+
+    #[test]
+    fn normal_page_with_cloudflare_script_assets_is_not_a_challenge() {
+        let response = fetch_response(
+            200,
+            r#"<html><head><title>搜索关键词 - 示例站</title>
+               <script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>
+               </head><body><script>window._cf_chl_opt = {};</script>
+               <div id="article_list_content"><a href="/book/1.html">我的书</a></div></body></html>"#,
+        );
+
+        assert!(!is_cloudflare_challenge(&response));
+    }
+
+    #[test]
+    fn cloudflare_challenge_title_and_error_status_are_detected() {
+        assert!(is_cloudflare_challenge(&fetch_response(
+            200,
+            "<html><head><title>Just a moment...</title></head></html>",
+        )));
+
+        let response = fetch_response(
+            403,
+            r#"<html><body><script>window._cf_chl_opt = {};</script></body></html>"#,
+        );
+        assert!(is_cloudflare_challenge(&response));
     }
 
     /// 换源移除旧记录只动书架，不删旧缓存目录里的任何文件。
@@ -7711,9 +8525,8 @@ mod tests {
         assert_eq!(strip_leading_content_title(content, None), content);
     }
 
-    /// 番茄系模板把标题包成 `<header><div class="tt-title">…</div></header>`：
-    /// 外层容器没有标题类名，旧实现只认 `<p>`/`<hN>`，整块被留在正文里，
-    /// 阅读页上「大标题 + 正文开头再来一行标题」。
+    /// 标题包成 `<header><div class="tt-title">…</div></header>` 时，
+    /// 外层容器没有标题类名也应整块剥除。
     #[test]
     fn strips_header_title_block_from_source_content() {
         let content = "<header><div class=\"tt-title\">第60章 灵识，莲花丹炉</div></header>\

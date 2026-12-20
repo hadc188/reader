@@ -1,24 +1,12 @@
-//! 登录窗口回收 Cookie 时的**作用域**语义（yckceo 8045 / Cloudflare 站点）。
+//! 登录窗口回收 Cookie 时的作用域语义。
 //!
-//! 症状：书源 8045（霹雳书屋）在独立窗口里过完 Cloudflare 人机验证，关掉窗口
-//! 回到面板点「🍪 查看Cookie状态」，仍然 `❌ 未检测到 cf_clearance Cookie`。
+//! 症状：在独立窗口完成人机验证后，关窗回到面板仍检测不到 `cf_clearance`。
 //!
-//! 根因在 `set_source_window_cookies`：它把 `CookieRecord` 拼成
-//! `name=value; Path=/` 交给 `SourceCookieJar::set`，而 `CookieStore::parse`
-//! **不解析 `Domain` 属性** ——
+//! 根因在 `set_source_window_cookies`：拼成 `name=value; Path=/` 交给
+//! `SourceCookieJar::set` 时会丢失 Domain，Cookie 退化成 host-only；
+//! Cloudflare 的 `cf_clearance` 作用域是父域，子域书源地址因此取不到。
 //!
-//! ```text
-//! set("https://pili45.com/", "cf_clearance=abc; Domain=.pili45.com; Path=/")
-//!   => 存进去的值变成 "Path=/; Domain=.pili45.com; cf_clearance=abc"
-//! ```
-//!
-//! 也就是说作用域信息被当成值的一部分吞掉，cookie 退化成 **host-only**，
-//! 只在写入时用的那个 host 上生效。而 Cloudflare 的 `cf_clearance` 作用域是
-//! `.pili45.com`，书源地址却是 `https://www.pili45.com` —— 于是子域取不到，
-//! `java.getCookie()` 返回空串。
-//!
-//! 修法：`SourceCookieJar::set_detailed` 用 `cookie::Cookie` 显式带 Domain，
-//! 走 `CookieStore::insert_raw`，作用域被正确记录。
+//! 修法：`SourceCookieJar::set_detailed` 显式携带 Domain 写入 CookieStore。
 use reader_rust::{
     crawler::{http_client::HttpClient, source_session::SourceCookieJar},
     model::book_source::BookSource,
@@ -36,25 +24,23 @@ fn jar() -> SourceCookieJar {
 }
 
 fn anchor() -> Url {
-    Url::parse("https://www.pili45.com/").unwrap()
+    Url::parse("https://www.example.com/").unwrap()
 }
 
-/// Cloudflare 的 `cf_clearance` 带 `Domain=.pili45.com`，必须对子域可见。
-///
-/// 这条就是 8045 的直接回归：修复前 `www.pili45.com` 上读出来是空串。
+/// `cf_clearance` 带父域 Domain 时必须对子域可见。
 #[test]
 fn parent_domain_cookie_is_visible_to_subdomain() {
     let jar = jar();
-    jar.set_detailed("cf_clearance", "tok123", ".pili45.com", "/", true, true, &anchor())
+    jar.set_detailed("cf_clearance", "tok123", ".example.com", "/", true, true, &anchor())
         .expect("写入应成功");
 
     assert_eq!(
-        jar.get(&Url::parse("https://www.pili45.com").unwrap()),
+        jar.get(&Url::parse("https://www.example.com").unwrap()),
         "cf_clearance=tok123",
-        "带 Domain=.pili45.com 的 cookie 必须对 www 子域可见（修复前为空）"
+        "带 Domain=.example.com 的 cookie 必须对 www 子域可见（修复前为空）"
     );
     assert_eq!(
-        jar.get(&Url::parse("https://pili45.com").unwrap()),
+        jar.get(&Url::parse("https://example.com").unwrap()),
         "cf_clearance=tok123",
         "上级域自身也可见"
     );
@@ -62,24 +48,24 @@ fn parent_domain_cookie_is_visible_to_subdomain() {
     assert_eq!(jar.get(&Url::parse("https://other.com").unwrap()), "");
 }
 
-/// 站点精确指定 `www.pili45.com` 时，不能泄漏给裸域或其它子域。
+/// 站点精确指定 `www.example.com` 时，不能泄漏给裸域或其它子域。
 #[test]
 fn exact_host_cookie_stays_scoped() {
     let jar = jar();
-    jar.set_detailed("sid", "abc", "www.pili45.com", "/", true, false, &anchor())
+    jar.set_detailed("sid", "abc", "www.example.com", "/", true, false, &anchor())
         .expect("写入应成功");
 
     assert_eq!(
-        jar.get(&Url::parse("https://www.pili45.com").unwrap()),
+        jar.get(&Url::parse("https://www.example.com").unwrap()),
         "sid=abc"
     );
     assert_eq!(
-        jar.get(&Url::parse("https://pili45.com").unwrap()),
+        jar.get(&Url::parse("https://example.com").unwrap()),
         "",
         "精确 host 的 cookie 不应泄漏给裸域"
     );
     assert_eq!(
-        jar.get(&Url::parse("https://m.pili45.com").unwrap()),
+        jar.get(&Url::parse("https://m.example.com").unwrap()),
         "",
         "精确 host 的 cookie 不应泄漏给其它子域"
     );
@@ -93,11 +79,11 @@ fn host_only_cookie_uses_anchor_host() {
         .expect("写入应成功");
 
     assert_eq!(
-        jar.get(&Url::parse("https://www.pili45.com").unwrap()),
+        jar.get(&Url::parse("https://www.example.com").unwrap()),
         "hostonly=v"
     );
     assert_eq!(
-        jar.get(&Url::parse("https://pili45.com").unwrap()),
+        jar.get(&Url::parse("https://example.com").unwrap()),
         "",
         "host-only cookie 不应升级成域级"
     );
@@ -107,13 +93,13 @@ fn host_only_cookie_uses_anchor_host() {
 #[test]
 fn rewriting_same_cookie_replaces_value() {
     let jar = jar();
-    jar.set_detailed("cf_clearance", "old", ".pili45.com", "/", true, true, &anchor())
+    jar.set_detailed("cf_clearance", "old", ".example.com", "/", true, true, &anchor())
         .unwrap();
-    jar.set_detailed("cf_clearance", "new", ".pili45.com", "/", true, true, &anchor())
+    jar.set_detailed("cf_clearance", "new", ".example.com", "/", true, true, &anchor())
         .unwrap();
 
     // 用户在窗口里重新验证过一次，jar 里应是新值且只有一份。
-    let got = jar.get(&Url::parse("https://www.pili45.com").unwrap());
+    let got = jar.get(&Url::parse("https://www.example.com").unwrap());
     assert_eq!(got, "cf_clearance=new");
 }
 
@@ -121,12 +107,12 @@ fn rewriting_same_cookie_replaces_value() {
 #[test]
 fn multiple_cookies_are_joined() {
     let jar = jar();
-    jar.set_detailed("cf_clearance", "tok", ".pili45.com", "/", true, true, &anchor())
+    jar.set_detailed("cf_clearance", "tok", ".example.com", "/", true, true, &anchor())
         .unwrap();
-    jar.set_detailed("__cf_bm", "bm", ".pili45.com", "/", true, true, &anchor())
+    jar.set_detailed("__cf_bm", "bm", ".example.com", "/", true, true, &anchor())
         .unwrap();
 
-    let got = jar.get(&Url::parse("https://www.pili45.com").unwrap());
+    let got = jar.get(&Url::parse("https://www.example.com").unwrap());
     assert!(got.contains("cf_clearance=tok"), "实际: {got}");
     assert!(got.contains("__cf_bm=bm"), "实际: {got}");
 }
@@ -258,6 +244,69 @@ async fn empty_domain_window_cookie_uses_page_host() {
     assert!(!www.contains("terms=ok"), "空 domain 不应污染书源主域: {www}");
 }
 
+/// 书源 301 跳转后的新域名允许回收 Cookie，未跳转过的外站仍被拒绝。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redirected_site_cookie_is_recovered_after_trusted_window_host() {
+    let root = std::env::temp_dir().join(format!("reader-cookie-redirect-{}", uuid::Uuid::new_v4()));
+    let service = BookService::new(
+        HttpClient::new(5, None).unwrap(),
+        RuleEngine::new().unwrap(),
+        FileCache::new(root.join("cache")),
+        root.to_str().unwrap(),
+    );
+    let source = BookSource {
+        book_source_url: "https://source.test/".into(),
+        ..Default::default()
+    };
+    let before = service
+        .set_source_window_cookies(
+            &source.book_source_url,
+            Some("https://redirect.test/"),
+            &[record("cf_clearance", "token", ".redirect.test", "/", true)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(before, 0);
+    assert!(!service
+        .source_window_allows_url(&source.book_source_url, "https://redirect.test/")
+        .await);
+
+    service
+        .trust_source_window_host(&source.book_source_url, "https://redirect.test/")
+        .await;
+    assert!(service
+        .source_window_allows_url(&source.book_source_url, "https://redirect.test/")
+        .await);
+    let written = service
+        .set_source_window_cookies(
+            &source.book_source_url,
+            Some("https://redirect.test/"),
+            &[record("cf_clearance", "token", ".redirect.test", "/", true)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(written, 1);
+
+    let read = |code: &str| {
+        service
+            .source_scope("default", &source, || eval_js(code, "", ""))
+            .unwrap()
+            .unwrap()
+    };
+    let cookie = read("cookie.getCookie('https://redirect.test/')");
+    assert!(cookie.contains("cf_clearance=token"), "实际: {cookie}");
+}
+
+/// 窗口页面状态默认必须是 fail-closed：读不到状态时不能当作验证通过。
+#[test]
+fn default_window_page_state_is_fail_closed() {
+    let state = reader_rust::service::webview_cookies::WindowPageState::default();
+    assert!(!state.resolved);
+    assert!(!state.ready);
+    assert!(state.challenge);
+    assert!(state.html.is_empty());
+}
+
 /// 未变化的旧 Cookie 不回写覆盖新会话。
 #[test]
 fn unchanged_stale_window_cookie_is_not_written_back_over_newer_jar_cookie() {
@@ -284,4 +333,25 @@ fn unchanged_stale_window_cookie_is_not_written_back_over_newer_jar_cookie() {
     );
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].value, "brand-new");
+}
+
+#[test]
+fn changed_cookies_with_the_same_name_and_path_on_different_domains_are_all_kept() {
+    let kept = reader_rust::service::webview_cookies::filter_window_cookie_updates(
+        vec![
+            record("sid", "root", ".example.com", "/", true),
+            record("sid", "accounts", ".accounts.example.com", "/", true),
+        ],
+        &[
+            record("sid", "old-root", ".example.com", "/", true),
+            record("sid", "old-accounts", ".accounts.example.com", "/", true),
+        ],
+        &[],
+    );
+
+    assert_eq!(kept.len(), 2, "不同域的 Cookie 不能按同名同路径互相覆盖");
+    assert!(kept.iter().any(|cookie| cookie.domain == ".example.com"));
+    assert!(kept
+        .iter()
+        .any(|cookie| cookie.domain == ".accounts.example.com"));
 }

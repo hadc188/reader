@@ -692,6 +692,7 @@ pub fn eval_explore_kinds(
     source_key: &str,
     info_map: &HashMap<String, String>,
 ) -> anyhow::Result<String> {
+    LAST_RESPONSE.with(|cell| cell.replace(None));
     let mut bindings = HashMap::new();
     bindings.insert(
         "infoMap".to_string(),
@@ -1876,30 +1877,20 @@ const JS_PRELUDE: &str = r#"(function (g) {
     var target = stripUrlOption(u);
     var hasHtml = html !== undefined && html !== null && String(html) !== '';
     if (!hasHtml && /^https?:\/\//i.test(target)) {
-      // **必须真的等窗口关闭**再往下跑。
-      //
-      // legado 的 `startBrowserAwait` 是阻塞的：
-      // `SourceVerificationHelp.getVerificationResult` 在
-      // `while (getResult(...) == null) LockSupport.parkNanos(...)` 里一直等，
-      // 直到用户关掉 WebView 才继续。
-      //
-      // 书源就是按这个语义写的 —— 打开登录页 → 等用户登录 → 关窗 → 抓 Cookie。
-      // 早先这里只 `__open_external_window` 就立刻返回空 Resp，下一行立刻去抓
-      // Cookie，抓到的是未登录会话：番茄登录因此永远「保存失败」，诊断页也不
-      // 会出现（yckceo 8054）。
+      // 等待用户关闭窗口后再继续，与 legado 行为一致。
       try {
         var r = JSON.parse(g.__await_external_window(target, S(title)));
+        if (r.unavailable) throw { unavailable: true };
         if (!r.ok) throw new Error(r.error || '网页操作未完成');
         var pageUrl = r.url || target;
-        // `refetchAfterSuccess === false` 表示调用方只要「用户操作完」这个信号，
-        // 不需要重新抓页面正文。默认（true）才回读一次。
+        // `refetchAfterSuccess === false` 时直接返回关窗时采集的页面正文。
         if (refetchAfterSuccess === false) {
-          return Resp(JSON.stringify({ body: '', url: pageUrl, code: 200, headers: {} }));
+          return Resp(JSON.stringify({ body: r.body || '', url: pageUrl, code: 200, headers: {}, isSuccessful: true }));
         }
         return J.connect(pageUrl);
       } catch (_e) {
-        // 没有等待通道（未在登录上下文中）时退回「打开即返回」，
-        // 至少页面能给用户看到。
+        // 仅在没有等待通道时退回「打开即返回」，失败结果需交回脚本。
+        if (!(_e && _e.unavailable)) throw _e;
         try {
           g.__open_external_window(target, S(title));
           return Resp(JSON.stringify({ body: '', url: target, code: 200, headers: {} }));
@@ -1908,8 +1899,18 @@ const JS_PRELUDE: &str = r#"(function (g) {
     }
     var r = JSON.parse(g.__await_browser(target, S(title), hasHtml ? String(html) : ''));
     if (!r.ok) throw new Error(r.error);
+    // 内联 HTML 等待完成后直接返回当前文档，不再抓取同源 URL。
+    if (hasHtml) {
+      return Resp(JSON.stringify({
+        body: (r.page && r.page.body) || String(html),
+        url: (r.page && r.page.url) || target,
+        code: 200,
+        headers: {},
+        isSuccessful: true
+      }));
+    }
     if (refetchAfterSuccess !== false) return J.connect(r.page.url || target);
-    return Resp(JSON.stringify({ body: r.page.body, url: r.page.url || target, code: 200, headers: {} }));
+    return Resp(JSON.stringify({ body: r.page.body, url: r.page.url || target, code: 200, headers: {}, isSuccessful: true }));
   };
   // legado 浏览器族兼容别名: startBrowserDp(url, title[, w, h]) 与
   // showReadingBrowser(url, title)（段评页）签名与 startBrowser 兼容。
@@ -3652,6 +3653,9 @@ fn eval_js_inner_with_source(
                         external_window: false,
                         book_source_url,
                         await_panel_id: None,
+                        headless: false,
+                        delay_ms: 0,
+                        headers: Vec::new(),
                     },
                 );
             }),
@@ -3663,6 +3667,9 @@ fn eval_js_inner_with_source(
                 options: None, await_result: true, panel_id: None, external_window: false,
                 book_source_url: Some(active_source().url).filter(|u| !u.trim().is_empty()),
                 await_panel_id: None,
+                headless: false,
+                delay_ms: 0,
+                headers: Vec::new(),
             };
             match crate::service::source_browser::await_browser(request) {
                 Ok(page) => json!({"ok":true,"page":page}),
@@ -3674,6 +3681,9 @@ fn eval_js_inner_with_source(
         // 的语义）。书源的典型用法是「打开登录页 → 等用户登录 → 关窗 → 抓 Cookie」，
         // 日志/上传都必须发生在关窗之后。
         globals.set("__await_external_window", Func::new(|url: String, title: String| {
+            if !crate::service::source_browser::browser_handler_available() {
+                return json!({"ok":false,"unavailable":true}).to_string();
+            }
             let book_source_url = Some(active_source().url).filter(|u| !u.trim().is_empty());
             let request = crate::service::book_service::ShowBrowserRequest {
                 url, title: (!title.is_empty()).then_some(title),
@@ -3682,17 +3692,19 @@ fn eval_js_inner_with_source(
                 book_source_url,
                 // 由 `await_external_window` 内部生成并填回，前端据此在关窗时唤醒。
                 await_panel_id: None,
+                headless: false,
+                delay_ms: 0,
+                headers: Vec::new(),
             };
             match crate::service::source_browser::await_external_window(request) {
-                Ok(page) => json!({"ok":true,"url":page.url}).to_string(),
+                Ok(page) => json!({"ok":true,"url":page.url,"body":page.body}).to_string(),
                 Err(error) => json!({"ok":false,"error":error}).to_string(),
             }
         }))?;
         globals.set("__open_external_window", Func::new(|url: String, title: String| {
             // 书源地址**必须**带上：前端把它转给 `open_external_window`，
             // 窗口据此套用书源的 UA、按移动/桌面选尺寸、注入已有 Cookie。
-            // 缺了它就退化成「WebView2 默认桌面 UA + 900px 窗口」，移动端 H5
-            // 登录页（书源 8054 的 `fanqienovel.com`）会显示不全且滑不动。
+            // 缺了它，移动端 H5 登录页会退回桌面 UA 和桌面窗口尺寸，显示不全且滑不动。
             let book_source_url = Some(active_source().url).filter(|u| !u.trim().is_empty());
             let request = crate::service::book_service::ShowBrowserRequest {
                 url, title: (!title.is_empty()).then_some(title),
@@ -3700,6 +3712,9 @@ fn eval_js_inner_with_source(
                 await_result: false, panel_id: None, external_window: true,
                 book_source_url,
                 await_panel_id: None,
+                headless: false,
+                delay_ms: 0,
+                headers: Vec::new(),
             };
             match crate::service::source_browser::request_external_window(request.clone()) {
                 Ok(()) => json!({"ok":true}).to_string(),
@@ -6050,6 +6065,9 @@ fn js_request_with_bytes(
         } else {
             JS_HTTP_RUNTIME.block_on(http.session.request(&client, spec, concurrent_rate.as_deref()))?
         };
+        if !panel_request {
+            http.session.trust_host_root(&response.url);
+        }
         // `StrResponse.callTime()` 的耗时口径：legado 在 `getStrResponse` 里包的是
         // **整个请求**（建连 + 读完 body），见 `AnalyzeUrl.kt` 的
         // `connectionTime = System.currentTimeMillis() - startTime`。
@@ -6204,6 +6222,62 @@ pub fn put_panel_cache(source_url: &str, key: &str, value: &str) {
     store_write(|map| {
         map.insert(format!("sp:{source_url}:{key}"), value.to_string());
     });
+}
+
+pub fn explore_kinds_cache_get(key: &str) -> Option<String> {
+    store_get(&format!("explore-kinds:{key}"))
+}
+
+pub fn explore_kinds_cache_put(key: &str, value: &str) {
+    store_put_with_ttl(format!("explore-kinds:{key}"), value.to_string(), None);
+}
+
+pub fn last_response_is_cloudflare_challenge() -> bool {
+    let Some(raw) = LAST_RESPONSE.with(|cell| cell.borrow().clone()) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<JsonValue>(&raw) else {
+        return false;
+    };
+    let body = value.get("body").and_then(JsonValue::as_str).unwrap_or_default().to_ascii_lowercase();
+    let code = value.get("code").and_then(JsonValue::as_u64).unwrap_or(0);
+    let header_challenge = value
+        .get("headers")
+        .and_then(JsonValue::as_object)
+        .is_some_and(|headers| {
+            headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("cf-mitigated")
+                    && value.as_str().unwrap_or_default().to_ascii_lowercase().contains("challenge")
+            })
+        });
+    if header_challenge {
+        return true;
+    }
+    if [
+        "<title>just a moment",
+        "<title>请稍候",
+        "<title>请稍等",
+        "<title>attention required",
+        "<title>checking your browser",
+        "<title>security verification",
+    ]
+    .iter()
+    .any(|marker| body.contains(marker))
+    {
+        return true;
+    }
+    if matches!(code, 0 | 403 | 429 | 503) {
+        return [
+            "window._cf_chl_opt",
+            "/cdn-cgi/challenge-platform/",
+            "cf-browser-verification",
+            "verifying you are human",
+            "checking if the site connection is secure",
+        ]
+        .iter()
+        .any(|marker| body.contains(marker));
+    }
+    false
 }
 
 /// Remove persistent JS variables owned by a book or one of its chapters.
@@ -7938,6 +8012,36 @@ mod tests {
                 "code": 200
             }),
             "URL 附加配置必须被剥离: {out}"
+        );
+    }
+
+    #[test]
+    fn failed_awaited_window_does_not_open_a_second_window() {
+        let out = eval_js(
+            r#"
+            var opened = 0;
+            globalThis.__await_external_window = function () {
+              return JSON.stringify({ok: false, error: "验证尚未完成"});
+            };
+            globalThis.__open_external_window = function () {
+              opened++;
+              return JSON.stringify({ok: true});
+            };
+            var failure = "";
+            try {
+              java.startBrowserAwait("https://example.test/verify", "验证");
+            } catch (e) {
+              failure = String(e && e.message || e);
+            }
+            JSON.stringify({opened: opened, failure: failure});
+            "#,
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+            json!({"opened": 0, "failure": "验证尚未完成"})
         );
     }
 }

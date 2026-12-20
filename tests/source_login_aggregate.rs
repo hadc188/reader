@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::sync::Arc;
 
 fn load_source() -> Option<BookSource> {
-    let path = std::path::Path::new("tmp_probe/yck7249-login.json");
+    let path = std::path::Path::new("tmp_probe/login-source.json");
     if !path.exists() {
         eprintln!("跳过: 未找到 {}", path.display());
         return None;
@@ -92,7 +92,6 @@ async fn actual_settings_buttons_save_the_confirmed_page() {
         service::{book_service::{BookService, get_source_panel, remove_source_panel}, source_browser::{BrowserHandler, BrowserPage, complete_browser}},
         storage::cache::file_cache::FileCache,
     };
-    use std::sync::Arc;
     let Some(mut source) = load_source() else { return };
     source.book_source_url = format!("聚合源测试{}", uuid::Uuid::new_v4());
     let root = std::env::temp_dir().join(format!("reader-aggregate-panel-{}", uuid::Uuid::new_v4()));
@@ -105,7 +104,7 @@ async fn actual_settings_buttons_save_the_confirmed_page() {
     ];
     for (action, variable, span, selected) in fixtures {
         let document = format!("<span id=\"{span}\">{selected}</span>");
-        let handler: BrowserHandler = Arc::new(move |request| {
+        let handler: BrowserHandler = BrowserHandler::interactive(move |request| {
             if !request.await_result { return Err("设置页应等待用户确认".into()); }
             let id = request.panel_id.as_deref().ok_or("未登记面板")?;
             let panel = get_source_panel(id).ok_or("未找到面板")?;
@@ -236,7 +235,7 @@ async fn token_url_login_sources_carry_session_into_the_panel() {
         std::sync::Arc::default();
     let sink = captured.clone();
     let handler: reader_rust::service::source_browser::BrowserHandler =
-        std::sync::Arc::new(move |request| {
+        reader_rust::service::source_browser::BrowserHandler::interactive(move |request| {
             sink.lock().unwrap().push(request);
             Ok(())
         });

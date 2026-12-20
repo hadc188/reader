@@ -32,7 +32,7 @@ const MAX_AVAILABLE_RESULT_LIMIT: usize = 100;
 const DEFAULT_AVAILABLE_CONCURRENT_COUNT: usize = 16;
 const MAX_AVAILABLE_CONCURRENT_COUNT: usize = 20;
 const DELETE_LOCAL_FILE_CONCURRENCY: usize = 8;
-const SEARCH_SOURCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const SEARCH_SOURCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 /// 达到候选软上限后停止派发新的书源，已派发书源的结果完整返回。
 /// `lastIndex` 始终停在完整书源边界，客户端通过 `hasMore` 继续扫描。
 const AVAILABLE_SOURCE_SSE_SCAN_SOFT_LIMIT: usize = 60;
@@ -499,6 +499,7 @@ pub struct SetBookSourceRequest {
 #[tauri::command]
 pub async fn search_book(
     state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
     req: SearchBookRequest,
 ) -> Result<ApiResponse<serde_json::Value>, AppError> {
     let user_ns = "default";
@@ -508,9 +509,15 @@ pub async fn search_book(
     let page = req.page.unwrap_or(1);
     let source =
         resolve_book_source(&state, &user_ns, req.book_source_url, req.book_source, None).await?;
+    let browser = crate::api::commands::book_source::source_browser_handler(
+        app,
+        state.book_service.clone(),
+        state.book_source_service.clone(),
+        true,
+    );
     let books = state
         .book_service
-        .search_book(&user_ns, &source, &key, page)
+        .search_book_with_browser(&user_ns, &source, &key, page, Some(browser))
         .await
         .map_err(|e| {
             tracing::error!("search_book failed: {:?}", e);
@@ -524,6 +531,7 @@ pub async fn search_book(
 #[tauri::command]
 pub async fn search_book_multi(
     state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
     req: SearchBookMultiRequest,
 ) -> Result<ApiResponse<serde_json::Value>, AppError> {
     let user_ns = "default";
@@ -531,6 +539,12 @@ pub async fn search_book_multi(
         .key
         .ok_or_else(|| AppError::BadRequest("key required".to_string()))?;
     let page = req.page.unwrap_or(1);
+    let browser = crate::api::commands::book_source::source_browser_handler(
+        app,
+        state.book_service.clone(),
+        state.book_source_service.clone(),
+        true,
+    );
 
     let sources = if let Some(urls) = req.book_source_urls {
         let mut out = Vec::new();
@@ -555,8 +569,10 @@ pub async fn search_book_multi(
         let svc = state.book_service.clone();
         let k = key.clone();
         let user_ns = user_ns;
+        let browser = browser.clone();
         tasks.push(tokio::spawn(async move {
-            svc.search_book(&user_ns, &source, &k, page).await
+            svc.search_book_with_browser(&user_ns, &source, &k, page, Some(browser))
+                .await
         }));
     }
     // 用 FuturesUnordered 先完成先收集, 避免按提交顺序串行 await:
@@ -662,6 +678,7 @@ fn search_result_rank(
 #[tauri::command]
 pub async fn explore_book(
     state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
     req: ExploreBookRequest,
 ) -> Result<ApiResponse<serde_json::Value>, AppError> {
     let user_ns = "default";
@@ -677,9 +694,15 @@ pub async fn explore_book(
         Some(&rule_find_url),
     )
     .await?;
+    let browser = crate::api::commands::book_source::source_browser_handler(
+        app,
+        state.book_service.clone(),
+        state.book_source_service.clone(),
+        true,
+    );
     let result = state
         .book_service
-        .explore_book_result(&user_ns, &source, &rule_find_url, page)
+        .explore_book_result_with_browser(&user_ns, &source, &rule_find_url, page, Some(browser))
         .await?;
     Ok(ApiResponse::ok(
         serde_json::to_value(result).unwrap_or_default(),
@@ -945,6 +968,14 @@ pub async fn get_chapter_list_core(
     state: &AppState,
     req: ChapterListRequest,
 ) -> Result<ApiResponse<serde_json::Value>, AppError> {
+    get_chapter_list_core_with_browser(state, req, None).await
+}
+
+pub async fn get_chapter_list_core_with_browser(
+    state: &AppState,
+    req: ChapterListRequest,
+    browser: Option<crate::service::source_browser::BrowserHandler>,
+) -> Result<ApiResponse<serde_json::Value>, AppError> {
     let user_ns = "default";
 
     let do_refresh = req.refresh.unwrap_or(0) > 0;
@@ -1035,7 +1066,7 @@ pub async fn get_chapter_list_core(
     } else if let Some(book_url) = req_book_url {
         let book = state
             .book_service
-            .get_book_info(&user_ns, &source, &book_url)
+            .get_book_info_with_browser(&user_ns, &source, &book_url, browser.clone())
             .await?;
         repair_encoded_url(book.toc_url.as_deref().unwrap_or(&book_url))
     } else {
@@ -1064,7 +1095,12 @@ pub async fn get_chapter_list_core(
     // Get first page of chapters
     let (chapters, pagination) = state
         .book_service
-        .get_chapter_list_first_page(&user_ns, &source, &toc_url)
+        .get_chapter_list_first_page_with_browser(
+            &user_ns,
+            &source,
+            &toc_url,
+            browser.clone(),
+        )
         .await?;
     tracing::info!(
         "get_chapter_list first page: toc_url={} chapters={} pending_urls={}",
@@ -1084,12 +1120,16 @@ pub async fn get_chapter_list_core(
         let state_clone = state.clone();
         let user_ns_clone = user_ns;
         let toc_url_clone = toc_url.clone();
+        // 后台分页只允许隐藏后台网页，不能中途弹验证窗口。
+        let background_browser = browser
+            .as_ref()
+            .map(|handler| handler.background_only());
 
         tokio::spawn(async move {
             tracing::debug!("starting background chapter fetch");
             match state_clone
                 .book_service
-                .fetch_remaining_chapters(pagination)
+                .fetch_remaining_chapters_with_browser(pagination, background_browser)
                 .await
             {
                 Ok(remaining) => {
@@ -1131,9 +1171,16 @@ pub async fn get_chapter_list_core(
 #[tauri::command]
 pub async fn get_chapter_list(
     state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
     req: ChapterListRequest,
 ) -> Result<ApiResponse<serde_json::Value>, AppError> {
-    get_chapter_list_core(&state, req).await
+    let browser = crate::api::commands::book_source::source_browser_handler(
+        app,
+        state.book_service.clone(),
+        state.book_source_service.clone(),
+        true,
+    );
+    get_chapter_list_core_with_browser(&state, req, Some(browser)).await
 }
 
 /// 卷标题章的地址是否为目录解析拼出的**合成地址**（`finalize_chapter_url` 的「标题 + 序号」）。
@@ -1150,6 +1197,15 @@ pub async fn get_book_content_core(
     state: &AppState,
     req: BookContentRequest,
     on_stage: Option<&(dyn Fn(crate::service::book_service::ContentLoadStage) + Send + Sync)>,
+) -> Result<ApiResponse<serde_json::Value>, AppError> {
+    get_book_content_core_with_browser(state, req, on_stage, None).await
+}
+
+pub async fn get_book_content_core_with_browser(
+    state: &AppState,
+    req: BookContentRequest,
+    on_stage: Option<&(dyn Fn(crate::service::book_service::ContentLoadStage) + Send + Sync)>,
+    browser: Option<crate::service::source_browser::BrowserHandler>,
 ) -> Result<ApiResponse<serde_json::Value>, AppError> {
     let user_ns = "default";
 
@@ -1267,7 +1323,7 @@ pub async fn get_book_content_core(
             .await?;
             let book_info = state
                 .book_service
-                .get_book_info(&user_ns, &source, url)
+                .get_book_info_with_browser(&user_ns, &source, url, browser.clone())
                 .await?;
             // 详情规则没取到目录地址时必须回落到书籍地址本身（Legado
             // `BookInfo.kt:158` 同款兜底）。空串会让下面的抓取请求直接失败。
@@ -1289,7 +1345,13 @@ pub async fn get_book_content_core(
 
             let mut chapters = state
                 .book_service
-                .get_chapter_list_with_cache(&user_ns, &source, &toc_url, do_refresh)
+                    .get_chapter_list_with_cache_and_browser(
+                        &user_ns,
+                        &source,
+                        &toc_url,
+                        do_refresh,
+                        browser.clone(),
+                    )
                 .await?;
             let idx = req.index.unwrap() as usize;
 
@@ -1304,7 +1366,13 @@ pub async fn get_book_content_core(
                 );
                 chapters = state
                     .book_service
-                    .get_chapter_list_with_cache(&user_ns, &source, &toc_url, true)
+                    .get_chapter_list_with_cache_and_browser(
+                        &user_ns,
+                        &source,
+                        &toc_url,
+                        true,
+                        browser.clone(),
+                    )
                     .await?;
 
                 if idx >= chapters.len() {
@@ -1367,13 +1435,14 @@ pub async fn get_book_content_core(
     };
     let content = state
         .book_service
-        .get_content_with_stage(
+        .get_content_with_stage_and_browser(
             &user_ns,
             &book_url,
             &source,
             &chapter_url,
             req.chapter_title.as_deref(),
             Some(&notify_stage),
+            browser,
         )
         .await?;
     Ok(ApiResponse::ok(serde_json::Value::String(content)))
@@ -1383,6 +1452,7 @@ pub async fn get_book_content_core(
 #[tauri::command]
 pub async fn get_book_content(
     state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
     req: BookContentRequest,
     // 加载阶段通道: 前端总是传(Tauri 的 Channel 不支持 Option),
     // 不关心进度时忽略消息即可。
@@ -1391,7 +1461,13 @@ pub async fn get_book_content(
     let sink = |stage: crate::service::book_service::ContentLoadStage| {
         let _ = on_stage.send(serde_json::json!({ "stage": stage }));
     };
-    get_book_content_core(&state, req, Some(&sink)).await
+    let browser = crate::api::commands::book_source::source_browser_handler(
+        app,
+        state.book_service.clone(),
+        state.book_source_service.clone(),
+        true,
+    );
+    get_book_content_core_with_browser(&state, req, Some(&sink), Some(browser)).await
 }
 
 /// `delete_book_cache` 的共享实现 (Tauri command 与 Web HTTP handler 共用)。
@@ -3203,6 +3279,7 @@ pub async fn cancel_cache_book(
 #[tauri::command]
 pub async fn search_book_multi_sse(
     state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
     req: SearchBookMultiSseRequest,
     on_event: tauri::ipc::Channel<serde_json::Value>,
 ) -> Result<(), AppError> {
@@ -3221,6 +3298,12 @@ pub async fn search_book_multi_sse(
             .and_then(|g| if g.trim().is_empty() { None } else { Some(g) });
 
     let state_clone = state.inner().clone();
+    let browser = crate::api::commands::book_source::source_browser_handler(
+        app,
+        state.book_service.clone(),
+        state.book_source_service.clone(),
+        true,
+    );
     // 前端离开搜索界面时只能关掉 channel, 后端感知不到; 登记取消标志后,
     // cancel_book_search 才能让这个任务停下并掐断剩余书源。
     let cancel_guard = SearchCancellationGuard::register(req.task_id.as_deref());
@@ -3291,11 +3374,18 @@ pub async fn search_book_multi_sse(
                 let k = key.clone();
                 let cur_idx = idx;
                 let user_ns_value = user_ns;
+                let browser = browser.clone();
                 tasks.push(tokio::spawn(async move {
                     let res = search_source_timeout_result(
                         tokio::time::timeout(
                             SEARCH_SOURCE_TIMEOUT,
-                            svc.search_book(&user_ns_value, &source, &k, search_page),
+                            svc.search_book_with_browser(
+                                &user_ns_value,
+                                &source,
+                                &k,
+                                search_page,
+                                Some(browser),
+                            ),
                         )
                         .await,
                     );
@@ -3349,6 +3439,7 @@ pub async fn search_book_multi_sse(
 #[tauri::command]
 pub async fn search_book_source_sse(
     state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
     req: SearchBookSourceSseRequest,
     on_event: tauri::ipc::Channel<serde_json::Value>,
 ) -> Result<(), AppError> {
@@ -3364,6 +3455,12 @@ pub async fn search_book_source_sse(
             .and_then(|g| if g.trim().is_empty() { None } else { Some(g) });
 
     let state_clone = state.inner().clone();
+    let browser = crate::api::commands::book_source::source_browser_handler(
+        app,
+        state.book_service.clone(),
+        state.book_source_service.clone(),
+        true,
+    );
     let cancel_guard = SearchCancellationGuard::register(req.task_id.as_deref());
 
     tokio::spawn(async move {
@@ -3429,9 +3526,16 @@ pub async fn search_book_source_sse(
                 let target_author = book.author.clone();
                 let cur_idx = idx;
                 let user_ns_value = user_ns;
+                let browser = browser.clone();
                 tasks.push(tokio::spawn(async move {
                     let res = svc
-                        .search_book(&user_ns_value, &source, &target_name, 1)
+                        .search_book_with_browser(
+                            &user_ns_value,
+                            &source,
+                            &target_name,
+                            1,
+                            Some(browser),
+                        )
                         .await;
                     (cur_idx, res, target_name, target_author)
                 }));
@@ -3483,6 +3587,7 @@ pub async fn search_book_source_sse(
 #[tauri::command]
 pub async fn get_available_book_source(
     state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
     req: GetAvailableBookSourceRequest,
 ) -> Result<ApiResponse<Value>, AppError> {
     let user_ns = "default";
@@ -3495,6 +3600,12 @@ pub async fn get_available_book_source(
         usize::MAX
     };
     let concurrent_count = effective_available_concurrent_count(req.concurrent_count);
+    let browser = crate::api::commands::book_source::source_browser_handler(
+        app,
+        state.book_service.clone(),
+        state.book_source_service.clone(),
+        true,
+    );
 
     // Try to find book by URL first, then by name+author
     let book_url = req.url.clone();
@@ -3569,8 +3680,17 @@ pub async fn get_available_book_source(
             let name = book.name.clone();
             let author = book.author.clone();
             let user_ns_value = user_ns;
+            let browser = browser.clone();
             tasks.push(tokio::spawn(async move {
-                let res = svc.search_book(&user_ns_value, &source, &name, 1).await;
+                let res = svc
+                    .search_book_with_browser(
+                        &user_ns_value,
+                        &source,
+                        &name,
+                        1,
+                        Some(browser),
+                    )
+                    .await;
                 (source_index as i32, res, name, author)
             }));
         }
@@ -3661,6 +3781,7 @@ pub async fn get_available_book_source(
 #[tauri::command]
 pub async fn get_available_book_source_sse(
     state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
     req: GetAvailableBookSourceRequest,
     on_event: tauri::ipc::Channel<serde_json::Value>,
 ) -> Result<(), AppError> {
@@ -3673,6 +3794,12 @@ pub async fn get_available_book_source_sse(
     // 若登记晚于它, 该 taskId 永远不会进入取消表 —— 前端离开界面时发出的取消
     // 只能落进 pending 而无人消费(既泄漏记录, 也让这段缓存推送无法被取消)。
     let cancel_guard = SearchCancellationGuard::register(req.task_id.as_deref());
+    let browser = crate::api::commands::book_source::source_browser_handler(
+        app,
+        state.book_service.clone(),
+        state.book_source_service.clone(),
+        true,
+    );
     let mut sources = state.book_source_service.list_enabled(&user_ns).await?;
     let enabled_source_url_set = enabled_source_urls(&sources);
 
@@ -3788,9 +3915,16 @@ pub async fn get_available_book_source_sse(
                 let target_name = book.name.clone();
                 let target_author = book.author.clone();
                 let user_ns_value = user_ns;
+                let browser = browser.clone();
                 tasks.spawn(async move {
                     let res = svc
-                        .search_book(&user_ns_value, &source, &target_name, 1)
+                        .search_book_with_browser(
+                            &user_ns_value,
+                            &source,
+                            &target_name,
+                            1,
+                            Some(browser),
+                        )
                         .await;
                     (source_index as i32, res, target_name, target_author)
                 });
@@ -3902,6 +4036,7 @@ pub async fn get_available_book_source_sse(
 #[tauri::command]
 pub async fn book_source_debug_sse(
     state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
     req: BookSourceDebugRequest,
     on_event: tauri::ipc::Channel<serde_json::Value>,
 ) -> Result<(), AppError> {
@@ -3910,6 +4045,12 @@ pub async fn book_source_debug_sse(
     let keyword = req.keyword.unwrap_or_default();
 
     let state_clone = state.inner().clone();
+    let browser = crate::api::commands::book_source::source_browser_handler(
+        app,
+        state.book_service.clone(),
+        state.book_source_service.clone(),
+        true,
+    );
 
     tokio::spawn(async move {
         if book_source_url.trim().is_empty() {
@@ -3946,7 +4087,7 @@ pub async fn book_source_debug_sse(
         let _ = on_event.send(json_msg("start search"));
         match state_clone
             .book_service
-            .search_book(&user_ns, &source, &keyword, 1)
+            .search_book_with_browser(&user_ns, &source, &keyword, 1, Some(browser))
             .await
         {
             Ok(list) => {
@@ -4739,12 +4880,12 @@ mod tests {
     }
 
     /// 卷标题章的合成地址（`finalize_chapter_url` 拼出来的「标题 + 序号」）必须能被认出：
-    /// 认不出就会把它当章节页去抓、去跑正文脚本，番茄一类书源会抛「参数错误」。
+    /// 认不出就会把它当章节页去抓、去跑正文脚本。
     #[test]
     fn detects_volume_placeholder_chapter_urls() {
         assert!(is_volume_placeholder_url("第一卷：默认0", "第一卷：默认"));
         assert!(!is_volume_placeholder_url(
-            "https://fanqienovel.com/page/7665193065501445145#7670031790517518872",
+            "https://example.test/page/7665193065501445145#7670031790517518872",
             "第1章 雷火馆"
         ));
         // 标题为空时不能判成卷章（否则真实章节会被整章跳过）。

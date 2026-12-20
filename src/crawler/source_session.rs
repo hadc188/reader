@@ -55,17 +55,8 @@ impl SourceCookieJar {
             .join("; ")
     }
 
-    /// 当前 jar 里的全部 Cookie（供注入验证窗口，见
-    /// `book_service::source_session_cookies`）。
-    ///
-    /// `iter_any` 不做域名过滤 —— 这里要的就是「这个源自己的全部会话」，
-    /// 每个书源一个独立 jar，不会串台。
-    ///
-    /// **域级 / host-only 必须区分**：`CookieDomain::as_cow()` 对
-    /// `Suffix(".pili45.com")` 与 `HostOnly("www.pili45.com")` 都返回裸域名，
-    /// 直接拿去注入会把 host-only 的会话泄漏给整个域。这里给 `Suffix` 补回
-    /// 前导点（`CookieRecord.domain` 的约定就是「带点=域级、不带点=host-only」，
-    /// 与 `set_source_window_cookies` / `set_detailed` 一致）。
+    /// 当前 jar 里的全部 Cookie（供注入验证窗口）。
+    /// 保留域级与 host-only 的区别：`Suffix` 补回前导点，host-only 保持裸域名。
     pub fn snapshot(&self) -> Vec<crate::service::webview_cookies::CookieRecord> {
         self.store
             .lock()
@@ -94,21 +85,8 @@ impl SourceCookieJar {
         self.update(url, header, false)
     }
 
-    /// 按**完整作用域**写入一条 cookie（从浏览窗口回收登录态时用）。
-    ///
-    /// 为什么不能复用 [`Self::set`]：那个方法收的是 `Cookie` 头字符串，走
-    /// `CookieStore::parse`，而 `parse` **不解析 `Domain` 属性** ——
-    /// `"a=b; Domain=.example.com; Path=/"` 会把 `Domain=…` 当成值的一部分
-    /// 存进去（实测），cookie 于是被钉成 host-only，只在写入时用的那个 host 上
-    /// 生效。
-    ///
-    /// 这条差异直接表现为「登录窗口里过了 Cloudflare 验证、窗口关掉之后仍然
-    /// 提示未检测到 cf_clearance」：`cf_clearance` 的作用域是 `.pili45.com`，
-    /// 而书源地址是 `https://www.pili45.com` —— host-only 的 `pili45.com`
-    /// cookie **不会**发给 `www.` 子域。
-    ///
-    /// 这里自己构造 `cookie::Cookie` 并调用 `insert_raw`，`Domain` 因此被当作
-    /// 真实作用域处理，与浏览器行为一致。
+    /// 按完整作用域写入一条 Cookie（从浏览窗口回收会话时用）。
+    /// 需要解析 `Domain` 属性，因此不能复用 `set`（`CookieStore::parse` 不解析 Domain）。
     pub fn set_detailed(
         &self,
         name: &str,
@@ -121,16 +99,7 @@ impl SourceCookieJar {
     ) -> anyhow::Result<()> {
         let mut builder = cookie::Cookie::build((name.to_string(), value.to_string()))
             .path(path.to_string());
-        // **只有带前导点才算域级 cookie**（RFC 6265：`Domain=.example.com` 表示
-        // 整域，不带点表示 host-only）。
-        //
-        // `cookie` crate 的 `.domain("example.com")` 会被 `cookie_store` 存成
-        // `CookieDomain::Suffix("example.com")` —— 也就是**整域**生效。若不加
-        // 判断地把任何域名都塞进去，host-only 会话（只在 `www.` 上有效的登录态）
-        // 会被静默升级成整域，泄漏给所有子域。
-        //
-        // 不设 `.domain()` 时，`cookie_store` 按请求 URL 的主机名自动判为
-        // `HostOnly`，正是想要的效果。
+        // 只有带前导点才算域级 Cookie；不带点时由 cookie_store 按请求 URL 存为 host-only。
         let trimmed = domain.trim();
         if let Some(suffix) = trimmed.strip_prefix('.') {
             if !suffix.is_empty() {
@@ -290,6 +259,42 @@ impl SourceSession {
 
     pub fn get(&self, key: &str) -> Option<String> {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned()
+    }
+
+    const TRUSTED_HOST_ROOTS_KEY: &'static str = "trustedHostRoots";
+
+    pub fn trusted_host_roots(&self) -> Vec<String> {
+        self.get(Self::TRUSTED_HOST_ROOTS_KEY)
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn trust_host_root(&self, url: &str) {
+        let Ok(parsed) = Url::parse(url.trim()) else { return; };
+        let Some(host) = parsed.host_str() else { return; };
+        let root = crate::service::book_service::cookie_site_root(host);
+        if root.is_empty() { return; }
+        let mut roots = self.trusted_host_roots();
+        if roots.iter().any(|item| item.eq_ignore_ascii_case(&root)) {
+            return;
+        }
+        roots.push(root);
+        if let Ok(raw) = serde_json::to_string(&roots) {
+            let _ = self.put(Self::TRUSTED_HOST_ROOTS_KEY, Some(&raw));
+        }
+    }
+
+    pub fn is_host_trusted(&self, host: &str) -> bool {
+        let root = crate::service::book_service::cookie_site_root(host);
+        if root.is_empty() { return false; }
+        let source_root = Url::parse(self.source_url.trim()).ok()
+            .and_then(|url| url.host_str().map(crate::service::book_service::cookie_site_root));
+        if source_root.as_deref() == Some(root.as_str()) {
+            return true;
+        }
+        self.trusted_host_roots()
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(&root))
     }
 
     pub fn put(&self, key: &str, value: Option<&str>) -> anyhow::Result<()> {

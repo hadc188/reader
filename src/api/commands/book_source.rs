@@ -8,6 +8,7 @@ use crate::service::local_txt_book::is_local_txt_origin;use crate::service::book
     book_source_has_group, set_invalid_book_source_group, INVALID_BOOK_SOURCE_GROUP,
 };
 use crate::util::text::normalize_source_url;
+use base64::Engine as _;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -29,6 +30,7 @@ static SOURCE_TEST_CANCELLATIONS: Lazy<Mutex<HashMap<String, Arc<AtomicBool>>>> 
 /// 同一时刻只处理一次书源外链窗口替换，避免连续点击时并发创建同名窗口。
 static EXTERNAL_WINDOW_GATE: Lazy<tokio::sync::Mutex<()>> =
     Lazy::new(|| tokio::sync::Mutex::new(()));
+const BACKGROUND_WEBVIEW_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Deserialize)]
 pub struct BookSourceUrlParam {
@@ -308,27 +310,14 @@ pub async fn login_book_source(
         .await?
         .ok_or_else(|| AppError::NotFound("bookSource not found".to_string()))?;
 
-    // 执行登录脚本**之前**，先把登录窗口里现有的 Cookie 收进书源 jar。
-    //
-    // 用户的真实操作是：点「🌐 打开浏览器完成验证」→ 在独立窗口里过完
-    // Cloudflare 人机验证 → **不关窗口**直接切回来点「🍪 查看Cookie状态」。
-    // 而窗口 Cookie 原本只在 `CloseRequested` 时回收，那一刻 jar 还是空的，
-    // 于是必然报「❌ 未检测到 cf_clearance Cookie」。
-    //
-    // 手机端 legado 没这个问题：`WebViewActivity.onPageFinished` 每次加载完就
-    // `CookieStore.setCookie(...)`。桌面端**不能**照抄那个时机 ——
-    // `WebviewWindow::cookies()` 底层是 `wait_with_pump`（`GetMessageA` /
-    // `DispatchMessageA` 拉取当前线程消息队列），在 `NavigationCompleted`
-    // 回调栈里调用会重入消息泵，直接把窗口卡死（实测「一打开登录窗口就
-    // 未响应」）。
-    //
-    // 放在这里就安全：Tauri command 跑在 async 运行时，不在任何 WebView2
-    // 事件回调的栈上，泵消息是正常的。
+    // 登录脚本执行前先同步已打开的登录窗口 Cookie（对应手机端 onPageFinished 的 Cookie 回收）。
+    // 不能在 WebView2 事件回调里调用 cookies()，会重入消息泵导致窗口未响应。
     sync_login_window_cookies(&app, &state.book_service, &source.book_source_url).await;
 
-    let handler: crate::service::source_browser::BrowserHandler = Arc::new(move |request| {
-        on_browser.send(request).map_err(|err| err.to_string())
-    });
+    let handler: crate::service::source_browser::BrowserHandler =
+        crate::service::source_browser::BrowserHandler::interactive(move |request| {
+            on_browser.send(request).map_err(|err| err.to_string())
+        });
     let mut result = state.book_service.run_source_login_with_browser(&source, req.action, req.values, Some(handler)).await?;
     let login_session = state
         .book_service
@@ -343,32 +332,234 @@ pub async fn login_book_source(
     Ok(ApiResponse::ok(result))
 }
 
-/// 取书源声明的 `User-Agent`（`header` 里的那一项）。
-///
-/// 用于把独立验证窗口的 UA 设成与书源请求一致 —— Cloudflare 的 `cf_clearance`
-/// 按 UA 绑定，两边不一致时 token 失效。取不到就返回 `None`，窗口用默认 UA。
-///
-/// `header` 里的 UA 可能是脚本（`@js:`）算出来的，那种情况这里拿不到静态值，
-/// 直接跳过：设一个错的 UA 比不设更糟。
-async fn source_user_agent(
+#[derive(Clone, Default)]
+pub(crate) struct SourceWindowProfile {
+    user_agent: Option<String>,
+    headers: Vec<(String, String)>,
+}
+
+/// 求值书源 `header`（含 `@js:` / `<js>`），得到与普通请求一致的 UA 和导航请求头。
+/// Cloudflare 的 `cf_clearance` 绑定 UA，窗口与 HTTP 请求必须使用同一套请求头。
+fn source_window_profile_from_source(source: &crate::model::book_source::BookSource) -> SourceWindowProfile {
+    let spec = crate::parser::js::with_source(source, || {
+        crate::crawler::url_analyzer::source_header_spec(source)
+    });
+    let Ok(spec) = spec else {
+        return SourceWindowProfile::default();
+    };
+    let user_agent = spec
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+        .map(|(_, value)| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let headers = background_navigation_headers(&spec.headers);
+    SourceWindowProfile { user_agent, headers }
+}
+
+async fn source_window_profile(
     source_service: &Arc<crate::service::book_source_service::BookSourceService>,
     book_source_url: Option<&str>,
-) -> Option<String> {
-    let url = book_source_url?.trim();
-    if url.is_empty() {
-        return None;
+) -> SourceWindowProfile {
+    let Some(url) = book_source_url.map(str::trim).filter(|url| !url.is_empty()) else {
+        return SourceWindowProfile::default();
+    };
+    let Some(source) = source_service.get("default", url).await.ok().flatten() else {
+        return SourceWindowProfile::default();
+    };
+    source_window_profile_from_source(&source)
+}
+
+/// 创建交互命令使用的浏览器桥，统一处理验证弹窗与后台网页请求。
+pub(crate) fn source_browser_handler(
+    app: tauri::AppHandle,
+    service: Arc<crate::service::book_service::BookService>,
+    source_service: Arc<crate::service::book_source_service::BookSourceService>,
+    allow_visible_verification: bool,
+) -> crate::service::source_browser::BrowserHandler {
+    let handler = crate::service::source_browser::BrowserHandler::interactive(
+        move |request: crate::service::book_service::ShowBrowserRequest| {
+            let request = match normalize_awaited_browser_request(request) {
+                Ok(request) => request,
+                Err(error) => return Err(error),
+            };
+            if request.headless {
+                let panel_id = match request.await_panel_id.clone() {
+                    Some(panel_id) => panel_id,
+                    None => return Err("后台网页请求缺少等待标识".to_string()),
+                };
+                let app = app.clone();
+                let service = Arc::clone(&service);
+                let source_service = Arc::clone(&source_service);
+                tauri::async_runtime::spawn(async move {
+                    let profile = source_window_profile(
+                        &source_service,
+                        request.book_source_url.as_deref(),
+                    )
+                    .await;
+                    let window_ua = request
+                        .headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                        .map(|(_, value)| value.clone())
+                        .filter(|value| !value.trim().is_empty())
+                        .or(profile.user_agent);
+                    if let Err(error) =
+                        open_background_window_impl(app, service, request, window_ua).await
+                    {
+                        tracing::warn!(%error, "打开书源后台网页失败");
+                        crate::service::source_browser::cancel_browser(&panel_id);
+                    }
+                });
+                return Ok(());
+            }
+            let Some(await_panel_id) = request.await_panel_id.clone() else {
+                // `java.startBrowser` 不等待结果，直接打开书源窗口。
+                let app = app.clone();
+                let service = Arc::clone(&service);
+                let source_service = Arc::clone(&source_service);
+                let label = "source-link".to_string();
+                tauri::async_runtime::spawn(async move {
+                    let window_profile =
+                        source_window_profile(&source_service, request.book_source_url.as_deref())
+                            .await;
+                    let html = request.html.clone();
+                    let preload_js = request.preload_js.clone();
+                    if let Err(error) = open_external_window_impl(
+                        app,
+                        service,
+                        request.url,
+                        request.title,
+                        request.book_source_url,
+                        None,
+                        window_profile,
+                        label,
+                        None,
+                        html,
+                        preload_js,
+                    )
+                    .await
+                    {
+                        tracing::warn!(%error, "打开书源网页窗口失败");
+                    }
+                });
+                return Ok(());
+            };
+            let source_url = request
+                .book_source_url
+                .as_deref()
+                .unwrap_or(request.url.as_str());
+            let flight_key = verification_flight_key(source_url, &request.url);
+            match crate::service::source_browser::join_verification_flight(
+                &flight_key,
+                &await_panel_id,
+                &request.url,
+            ) {
+                crate::service::source_browser::VerificationFlightJoin::Wait => Ok(()),
+                crate::service::source_browser::VerificationFlightJoin::Ready => {
+                    crate::service::source_browser::complete_external_window_page(
+                        &await_panel_id,
+                        &request.url,
+                        "",
+                    );
+                    Ok(())
+                }
+                crate::service::source_browser::VerificationFlightJoin::Failed(error) => {
+                    crate::service::source_browser::fail_browser(&await_panel_id, error);
+                    Ok(())
+                }
+                crate::service::source_browser::VerificationFlightJoin::Start(flight) => {
+                    let app = app.clone();
+                    let service = Arc::clone(&service);
+                    let source_service = Arc::clone(&source_service);
+                    let label = format!(
+                        "source-verify-{}",
+                        uuid::Uuid::new_v4().simple().to_string()
+                    );
+                    tauri::async_runtime::spawn(async move {
+                        let window_profile = source_window_profile(
+                            &source_service,
+                            request.book_source_url.as_deref(),
+                        )
+                        .await;
+                        let html = request.html.clone();
+                        let preload_js = request.preload_js.clone();
+                        if let Err(error) = open_external_window_impl(
+                            app,
+                            service,
+                            request.url,
+                            request.title,
+                            request.book_source_url,
+                            request.await_panel_id,
+                            window_profile,
+                            label,
+                            Some(flight.clone()),
+                            html,
+                            preload_js,
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, "打开书源验证窗口失败");
+                            crate::service::source_browser::finish_verification_flight(
+                                flight,
+                                Err(format!("打开书源验证窗口失败: {error}")),
+                            );
+                        }
+                    });
+                    Ok(())
+                }
+            }
+        },
+    );
+    if allow_visible_verification {
+        handler
+    } else {
+        handler.background_only()
     }
-    let source = source_service.get("default", url).await.ok().flatten()?;
-    let header = source.header.as_deref()?.trim();
-    // 脚本形态的头拿不到静态值（需要执行上下文），放弃。
-    if header.starts_with("@js:") || header.starts_with("<js>") {
-        return None;
+}
+
+/// 将没有面板宿主的 `await_browser` 请求转为独立窗口等待。
+fn normalize_awaited_browser_request(
+    mut request: crate::service::book_service::ShowBrowserRequest,
+) -> Result<crate::service::book_service::ShowBrowserRequest, String> {
+    if request.await_result && request.await_panel_id.is_none() {
+        let panel_id = request
+            .panel_id
+            .clone()
+            .ok_or_else(|| "等待网页结果时缺少面板标识".to_string())?;
+        // 取回已缓存的内联 HTML，按文档方式加载。
+        if request.html.is_none() {
+            if let Some(entry) =
+                crate::service::book_service::get_source_panel(&panel_id)
+            {
+                if !entry.html.is_empty() {
+                    request.html = Some(entry.html);
+                }
+                if request.preload_js.is_none() {
+                    request.preload_js = entry.preload_js;
+                }
+            }
+        }
+        request.await_panel_id = Some(panel_id);
+        request.external_window = true;
     }
-    crate::crawler::url_analyzer::parse_source_headers(header)
-        .into_iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
-        .map(|(_, value)| value)
-        .filter(|value| !value.trim().is_empty())
+    Ok(request)
+}
+
+fn verification_flight_key(source_url: &str, request_url: &str) -> String {
+    let source_key = crate::util::text::normalize_source_url(source_url.trim());
+    for raw in [source_url, request_url] {
+        if let Ok(parsed) = url::Url::parse(raw.trim()) {
+            if let Some(host) = parsed.host_str() {
+                return format!(
+                    "{}\u{1}{}",
+                    source_key,
+                    crate::service::book_service::cookie_site_root(host)
+                );
+            }
+        }
+    }
+    source_key
 }
 
 /// 把独立登录窗口当前的 Cookie 同步进书源 jar（若窗口存在）。
@@ -415,63 +606,20 @@ pub fn close_source_panel(panel_id: String) {
     crate::service::book_service::remove_source_panel(&panel_id);
 }
 
-/// 把书源面板里的「二级链接」（注册页、用户后台等）**交给独立窗口**打开。
-///
-/// 为什么不能用 iframe：上游站点常常带 `X-Frame-Options: SAMEORIGIN` 或
-/// CSP `frame-ancestors`，嵌在 iframe 里会被浏览器拒绝渲染；有的站点还会用
-/// 前端安全 SDK 主动检测「自己是否被 iframe 嵌入」，命中就整页替换成
-/// 「页面渲染安全策略拦截」。独立窗口里 `window.top === window`，这些检测
-/// 都不触发 —— 与手机端 legado 直接 `loadUrl` 的行为一致。
-///
-/// **Cookie 回传**：窗口里登录成功后，站点把会话写在它自己的域下，那份 Cookie
-/// 只存在于 WebView2 profile；书源后续请求走我们自己的 jar，两边不通。所以窗口
-/// 关闭时要把 Cookie 读出来写回 jar —— 这正是「窗口里登录成功、回面板仍显示
-/// 未登录」的成因。
-///
-/// 窗口尺寸取主窗口的 92%，居中略偏上，视觉上像「从主窗口里弹出来的」。
-/// 移动端 UA 时独立窗口用的宽度（CSS px）。
-///
-/// 取 420：介于 iPhone（390/393/430）与主流安卓（360-412）之间，绝大多数
-/// 移动 H5 站在这个宽度下按单列布局渲染，与手机观感一致。
-///
-/// 为什么不能直接用桌面尺寸：`<meta name="viewport" content="width=device-width">`
-/// 的页面拿到 900px 宽会按 900px 布局 —— 表单横向铺满、固定高度的滚动容器
-/// 反而把内容切掉，表现是「显示不全 + 不能下滑」（书源 8054 的番茄登录页）。
+/// 移动端 UA 时独立窗口的宽度（CSS px）与最小高度。
 const MOBILE_WINDOW_WIDTH: f64 = 420.0;
-
-/// 移动窗口的最小高度。比桌面窗口高一些，尽量一屏放下登录表单。
 const MOBILE_WINDOW_HEIGHT: f64 = 760.0;
 
-/// 判断 User-Agent 是否属于移动端（决定独立窗口是否按手机尺寸与视口渲染）。
-///
-/// 抽成纯函数是为了能测：这段判断直接决定「H5 页面是否显示完整」，
-/// 判错的症状与「站点改版」极难区分。
+/// 判断 User-Agent 是否属于移动端，决定独立窗口是否按手机尺寸与视口渲染。
 fn is_mobile_user_agent(ua: &str) -> bool {
     let ua = ua.to_ascii_lowercase();
-    // `Mobile` 覆盖主流移动 Safari/Chrome；`Android`/`iPhone`/`iPad` 兜住
-    // 不写 `Mobile` 的写法（平板、部分定制浏览器）。
     ua.contains("mobile")
         || ua.contains("android")
         || ua.contains("iphone")
         || ua.contains("ipad")
 }
 
-/// 独立窗口的**移动端视口修正**脚本（作为 `initialization_script` 注入）。
-///
-/// 只对移动 UA 的窗口注入。解决两类「H5 页显示不全 / 滑不动」：
-///
-/// 1. **视口宽度**：有些 H5 站只用 JS 按 UA 判端，HTML 里仍留着桌面的
-///    `<meta name="viewport" content="width=1200">`；窗口只有 420px 宽时页面
-///    按 1200px 渲染，右侧整块被裁掉。这里把 viewport 强制改成
-///    `width=device-width`。
-///
-/// 2. **滚动被锁**：移动端 H5 惯用 `html,body{height:100%;overflow:hidden}`
-///    加一个内部滚动容器，桌面 WebView2 没有手机的惯性滚动与地址栏收起行为，
-///    内部容器高度算错就直接滑不动。这里在检测到「文档比视口高但滚不动」时
-///    给 `html,body` 放开 `overflow:auto` 并允许纵向滚动。
-///
-/// 刻意写得保守：只在**确实滑不动**时才动样式，且只用 `overflow-y:auto`
-/// （不改 `display`/`height`），避免把本来正常的固定布局页面弄乱。
+/// 移动端视口修正脚本：把固定宽度的 viewport 改为 device-width，并放开被锁死的纵向滚动。
 fn mobile_viewport_script() -> &'static str {
     r##"
 (function () {
@@ -536,18 +684,7 @@ fn mobile_viewport_script() -> &'static str {
 "##
 }
 
-/// 独立窗口的**加载进度条**（作为 `initialization_script` 注入）。
-///
-/// 上游站点常要几百毫秒到好几秒才出首屏，WebView2 在拿到 HTML 之前是一整片
-/// 空底色 —— 用户看到的就是「点了没反应、黑屏卡住」。
-///
-/// 这里只画**顶部 3px 细进度条 + 一行「正在加载…」**，不遮盖页面：
-/// 整层 `pointer-events: none`，页面一就绪就淡出移除。刻意不做全屏遮罩 ——
-/// 遮罩反而让「慢」变成「挡」。
-///
-/// 为什么挂在 `initialization_script` 而不是 `on_page_load(Started)` 里 `eval`：
-/// 前者在文档创建时同步执行，能保证**第一帧**就有东西画；后者要等 WebView2 建好
-/// 再走一次 IPC，慢站点上仍会先闪一下空白。
+/// 独立窗口顶部的加载进度条，避免慢站点首屏空白像卡死。
 fn external_window_progress_script() -> &'static str {
     r##"
 (function () {
@@ -609,6 +746,186 @@ pub async fn open_external_window(
     // 关闭时必须回传「已完成」，唤醒后端阻塞中的书源脚本。
     await_panel_id: Option<String>,
 ) -> Result<ApiResponse<()>, AppError> {
+    let window_profile =
+        source_window_profile(&state.book_source_service, book_source_url.as_deref()).await;
+    open_external_window_impl(
+        app,
+        Arc::clone(&state.book_service),
+        url,
+        title,
+        book_source_url,
+        await_panel_id,
+        window_profile,
+        "source-link".to_string(),
+        None,
+        None,
+        None,
+    )
+    .await?;
+    Ok(ApiResponse::ok(()))
+}
+
+#[derive(Clone)]
+struct ExternalWindowCapture {
+    service: Arc<crate::service::book_service::BookService>,
+    source_url: String,
+    watched: tauri::WebviewWindow,
+    page_url_override: Option<String>,
+    wake_slot: Arc<std::sync::Mutex<Option<String>>>,
+    session_resolved: Arc<std::sync::atomic::AtomicBool>,
+    handled: Arc<std::sync::atomic::AtomicBool>,
+    window_cookie_baseline: Arc<Vec<crate::service::webview_cookies::CookieRecord>>,
+    jar_cookie_baseline: Arc<Vec<crate::service::webview_cookies::CookieRecord>>,
+    verification_flight: Option<crate::service::source_browser::VerificationFlight>,
+}
+
+impl ExternalWindowCapture {
+    /// 关窗时读取 Cookie 和页面状态，写回会话后唤醒等待方并销毁窗口。
+    fn begin(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.handled.swap(true, SeqCst) {
+            return;
+        }
+
+        // 关闭前读取页面 URL 和 Cookie。
+        let page_url_for_close = self.page_url_override.clone().unwrap_or_else(|| {
+            self.watched
+                .url()
+                .map(|u| u.to_string())
+                .unwrap_or_default()
+        });
+        let cookies = match crate::service::webview_cookies::read_for_url(
+            &self.watched,
+            &page_url_for_close,
+        )
+        .or_else(|_| crate::service::webview_cookies::read_all(&self.watched))
+        {
+            Ok(cookies) => std::sync::Arc::new(cookies),
+            Err(err) => {
+                tracing::warn!(%err, "读取登录窗口 Cookie 失败");
+                self.session_resolved.store(true, SeqCst);
+                let _ = self.watched.destroy();
+                if let Some(flight) = self.verification_flight.clone() {
+                    crate::service::source_browser::finish_verification_flight(
+                        flight,
+                        Err("读取验证窗口 Cookie 失败".to_string()),
+                    );
+                } else if let Some(panel_id) = self
+                    .wake_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    crate::service::source_browser::cancel_browser(&panel_id);
+                }
+                return;
+            }
+        };
+
+        let service_for_read = Arc::clone(&self.service);
+        let target_for_read = self.source_url.clone();
+        let closing = self.watched.clone();
+        let cookies_for_read = std::sync::Arc::clone(&cookies);
+        let wake_for_read = std::sync::Arc::clone(&self.wake_slot);
+        let window_before_for_read = std::sync::Arc::clone(&self.window_cookie_baseline);
+        let jar_before_for_read = std::sync::Arc::clone(&self.jar_cookie_baseline);
+        let page_url_for_async = page_url_for_close.clone();
+        let flight_for_read = self.verification_flight.clone();
+        let resolved_for_read = std::sync::Arc::clone(&self.session_resolved);
+        let spawned = crate::service::webview_cookies::read_window_state_async(
+            &self.watched,
+            move |page_state| {
+                if resolved_for_read.swap(true, SeqCst) {
+                    return;
+                }
+                // 使用 destroy 避免再次触发 CloseRequested。
+                let _ = closing.destroy();
+                let cookies = std::sync::Arc::try_unwrap(cookies_for_read)
+                    .unwrap_or_else(|shared| shared.as_ref().clone());
+                let page_url = page_url_for_async.clone();
+                let wake = wake_for_read
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .map(|panel_id| (panel_id, page_url.clone()));
+                persist_window_session(
+                    service_for_read,
+                    target_for_read,
+                    page_url,
+                    cookies,
+                    window_before_for_read.as_ref().clone(),
+                    jar_before_for_read.as_ref().clone(),
+                    page_state,
+                    wake,
+                    flight_for_read,
+                );
+            },
+        );
+        if let Err(err) = spawned {
+            tracing::warn!(%err, "读取登录窗口页面状态失败");
+            self.session_resolved.store(true, SeqCst);
+            let _ = self.watched.destroy();
+            let page_url = page_url_for_close;
+            let fallback = std::sync::Arc::try_unwrap(cookies)
+                .unwrap_or_else(|shared| shared.as_ref().clone());
+            let wake = self
+                .wake_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .map(|panel_id| (panel_id, page_url.clone()));
+            persist_window_session(
+                Arc::clone(&self.service),
+                self.source_url.clone(),
+                page_url,
+                fallback,
+                self.window_cookie_baseline.as_ref().clone(),
+                self.jar_cookie_baseline.as_ref().clone(),
+                crate::service::webview_cookies::WindowPageState::default(),
+                wake,
+                self.verification_flight.clone(),
+            );
+        } else {
+            let timeout_resolved = std::sync::Arc::clone(&self.session_resolved);
+            let timeout_window = self.watched.clone();
+            let timeout_flight = self.verification_flight.clone();
+            let timeout_wake_slot = std::sync::Arc::clone(&self.wake_slot);
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                if timeout_resolved.swap(true, SeqCst) {
+                    return;
+                }
+                let _ = timeout_window.destroy();
+                if let Some(flight) = timeout_flight {
+                    crate::service::source_browser::finish_verification_flight(
+                        flight,
+                        Err("关闭验证窗口时读取页面状态超时，请重新打开验证".to_string()),
+                    );
+                } else if let Some(panel_id) = timeout_wake_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    crate::service::source_browser::cancel_browser(&panel_id);
+                }
+            });
+        }
+    }
+}
+
+pub(crate) async fn open_external_window_impl(
+    app: tauri::AppHandle,
+    service: Arc<crate::service::book_service::BookService>,
+    url: String,
+    title: Option<String>,
+    book_source_url: Option<String>,
+    await_panel_id: Option<String>,
+    window_profile: SourceWindowProfile,
+    window_label: String,
+    verification_flight: Option<crate::service::source_browser::VerificationFlight>,
+    html: Option<String>,
+    preload_js: Option<String>,
+) -> Result<(), AppError> {
     use tauri::Manager;
 
     let _window_gate = EXTERNAL_WINDOW_GATE.lock().await;
@@ -620,41 +937,43 @@ pub async fn open_external_window(
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(AppError::BadRequest("只能打开网页地址".into()));
     }
+    if let Some(source_url) = book_source_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        service.trust_source_window_host(source_url, &url).await;
+    }
+    let html_document = html.as_deref().is_some();
+    let navigation_url = match html.as_deref() {
+        Some(markup) => background_html_data_url(markup, &url)?,
+        None => parsed.clone(),
+    };
 
     // 复用同一个窗口标签：连续点多个链接时只保留最新的那个，不堆窗口。
-    const LABEL: &str = "source-link";
-    if let Some(existing) = app.get_webview_window(LABEL) {
+    let label = window_label.as_str();
+    if let Some(existing) = app.get_webview_window(label) {
         // 等待旧 WebView2 销毁后再创建新窗口，避免两套渲染进程和会话回收
         // 同时进行。超时则让本次调用失败，绝不再叠一个同名窗口。
         let _ = existing.close();
         for _ in 0..20 {
-            if app.get_webview_window(LABEL).is_none() {
+            if app.get_webview_window(label).is_none() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        if app.get_webview_window(LABEL).is_some() {
+        if app.get_webview_window(label).is_some() {
             return Err(AppError::BadRequest(
                 "上一个书源网页窗口尚未关闭，请稍后重试".to_string(),
             ));
         }
     }
 
-    // 让验证窗口用**书源自己的 User-Agent**，而不是 WebView2 的默认桌面 UA。
-    //
-    // 这是 Cloudflare 站点「验证能过、搜索仍然 403」的根因：`cf_clearance`
-    // 由 Cloudflare 按 UA（连同 IP、TLS 会话）绑定，验证窗口与后续书源请求
-    // 必须是**同一个 UA**，否则 token 被视为不匹配而失效。
-    //
-    // 书源 8045 把 UA 写成 `Mozilla/5.0 (Linux; Android 13; Pixel 7) … Mobile`，
-    // 而 WebView2 默认是桌面 Chrome —— 用户在窗口里过完验证拿到 cf_clearance，
-    // 书源请求换成移动 UA 后立刻被拦。
-    //
-    // legado 手机端正是这么做的：`WebViewActivity` 里
-    // `headerMap[AppConst.UA_NAME]?.let { userAgentString = it }`。
-    //
-    // **必须在算窗口尺寸之前取到**：移动 UA 要把窗口收窄成手机宽度，见下。
-    let window_ua = source_user_agent(&state.book_source_service, book_source_url.as_deref()).await;
+    // 窗口需使用书源自己的 UA，确保 Cloudflare 按 UA 绑定的 Cookie 可用。
+    let SourceWindowProfile {
+        user_agent: window_ua,
+        headers: window_headers,
+    } = window_profile;
     let is_mobile_ua = window_ua.as_deref().is_some_and(is_mobile_user_agent);
 
     // 尺寸按主窗口算：比它小一点，用户能看出这是「子窗口」。
@@ -673,14 +992,7 @@ pub async fn open_external_window(
         }
     }
     if is_mobile_ua {
-        // 移动端 UA 要配移动窗口宽度：`fanqienovel.com` 这类 H5 站用
-        // `<meta name="viewport" content="width=device-width">`，宽 900 的桌面
-        // 窗口会让它按 900px 布局，正文/表单横向铺开、竖向又被固定高度的滚动
-        // 容器卡住 —— 表现就是「H5 页面显示不全、也没法下滑」（书源 8054 的
-        // 番茄登录页）。
-        //
-        // 手机端 legado 是整屏 WebView，天然是移动视口；桌面端要显式给窄窗口。
-        // 只对**移动 UA** 收窄，桌面书源不受影响。
+        // 移动 UA 使用手机宽度窗口，避免 H5 页面按桌面宽度排版后显示不全。
         width = width.min(MOBILE_WINDOW_WIDTH);
         height = height.max(MOBILE_WINDOW_HEIGHT);
     }
@@ -698,8 +1010,10 @@ pub async fn open_external_window(
         }
     }
 
+    // 先建 about:blank 窗口，注入 Cookie 后再导航，对应 legado 先 applyToWebView 再 loadUrl。
+    let blank_url = url::Url::parse("about:blank").expect("about:blank is a valid URL");
     let mut builder =
-        tauri::WebviewWindowBuilder::new(&app, LABEL, tauri::WebviewUrl::External(parsed.clone()))
+        tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(blank_url))
             .title(title.unwrap_or_else(|| "书源网页".to_string()))
             .inner_size(width, height)
             .min_inner_size(420.0, 320.0)
@@ -710,24 +1024,22 @@ pub async fn open_external_window(
 
     // 应用前面取到的书源 UA（移动 UA 同时注入视口修正脚本）。
     if let Some(ua) = window_ua {
-        builder = builder
-            .user_agent(&ua)
-            .initialization_script(mobile_viewport_script());
+        builder = builder.user_agent(&ua);
+        if is_mobile_ua {
+            builder = builder.initialization_script(mobile_viewport_script());
+        }
+    }
+    if let Some(script) = preload_js.filter(|value| !value.trim().is_empty()) {
+        builder = builder.initialization_script(script);
     }
 
-    // 站点里的二级链接（目录、详情、翻页、下载页）常带 `target="_blank"`。
-    // 不接管这个回调时 Tauri 走默认实现，在 Windows 上把它们丢给系统浏览器 ——
-    // 表现就是「窗口里点链接没反应，浏览器却弹出一个新标签」。
-    //
-    // 这里把二级链接**导航回本窗口**：这个窗口本来就只承载一个网页，
-    // 首页 → 二级页 → 详情页在同一窗口里前进后退更像浏览器。
-    // 返回 `Deny` 而不是 `Allow`：`Allow` 会新建 WebView2，而新窗口与主窗口
-    // 各建一个 Environment（见 `0x8007139F` 的说明），很可能建不出来。
+    // target="_blank" 链接在当前窗口内导航，避免被交给系统浏览器。
     {
         let app_for_links = app.clone();
+        let label_for_links = label.to_string();
         builder = builder.on_new_window(move |target, _features| {
             if matches!(target.scheme(), "http" | "https") {
-                if let Some(window) = app_for_links.get_webview_window(LABEL) {
+                if let Some(window) = app_for_links.get_webview_window(&label_for_links) {
                     let _ = window.navigate(target);
                 }
             }
@@ -744,6 +1056,29 @@ pub async fn open_external_window(
             "http" | "https" | "about" | "data" | "blob" | "javascript"
         )
     });
+    if let Some(source_url) = book_source_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+    {
+        let service_for_page = Arc::clone(&service);
+        builder = builder.on_page_load(move |_window, payload| {
+            if payload.event() != tauri::webview::PageLoadEvent::Finished {
+                return;
+            }
+            let page_url = payload.url().to_string();
+            if !matches!(payload.url().scheme(), "http" | "https") {
+                return;
+            }
+            let service = Arc::clone(&service_for_page);
+            let source_url = source_url.clone();
+            tauri::async_runtime::spawn(async move {
+                // 页面可能经过 301 换域，记录实际加载到的站点供关窗时回收 Cookie。
+                service.trust_source_window_host(&source_url, &page_url).await;
+            });
+        });
+    }
     if let (Some(x), Some(y)) = (x, y) {
         builder = builder.position(x, y);
     }
@@ -751,27 +1086,14 @@ pub async fn open_external_window(
         .build()
         .map_err(|err| AppError::BadRequest(format!("打开窗口失败: {err}")))?;
 
-    // 把书源 jar 里已有的 Cookie 注入窗口 —— 对应 legado `WebViewActivity` 里的
-    // `AppCookieManager.applyToWebView(url)`。
-    //
-    // 用户第二次点「打开浏览器完成验证」时，窗口直接带上上次的 `cf_clearance`，
-    // 不用再过一遍人机验证；站点按 Cookie 判定的已登录界面（会员中心/书架）
-    // 也能正确显示。
-    //
-    // 必须在 UA 设好之后（见上面的 `builder.user_agent`）：Cloudflare 把
-    // token 绑在 UA 上，UA 不对时带过去反而会让站点认定会话异常。
-    //
-    // 注意这里的写入发生在 `build()` 之后、页面开始请求**之前**——
-    // `set_cookie` 是同步的 WebView2 `AddOrUpdateCookie`，不涉及消息泵，
-    // 所以不会像 `cookies()` 那样在导航回调里死锁。
-    // 打开窗口时的 Cookie 基线，用于关闭时只回写发生变化的项。
+    // 把书源 jar 里已有的 Cookie 注入窗口（对应 legado 的 applyToWebView）。
+    // 必须在设置好 UA 之后、页面开始请求之前写入；同时记录基线供关窗时增量回写。
     let mut window_cookie_baseline: Vec<crate::service::webview_cookies::CookieRecord> = Vec::new();
     let mut jar_cookie_baseline: Vec<crate::service::webview_cookies::CookieRecord> = Vec::new();
     if let Some(source_url) = book_source_url.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
-        // 外站链接不注入书源会话。
-        if urls_share_site(source_url, &url) {
-            let existing = state
-                .book_service
+        // 外站链接不注入书源会话；书源实际跳转过的域名允许注入。
+        if service.source_window_allows_url(source_url, &url).await {
+            let existing = service
                 .source_session_cookies(source_url)
                 .await
                 .unwrap_or_default();
@@ -789,23 +1111,31 @@ pub async fn open_external_window(
     let window_cookie_baseline = Arc::new(window_cookie_baseline);
     let jar_cookie_baseline = Arc::new(jar_cookie_baseline);
 
-    // ── 等待方唤醒 ─────────────────────────────────────────────────────
-    //
-    // `startBrowserAwait` 打开的这个窗口，脚本正阻塞在
-    // `await_external_window` 的 `recv_timeout` 上。用户关窗必须把它唤醒，
-    // 否则书源脚本会挂满 30 分钟超时，后面「抓 Cookie / 上传凭证」全都不执行
-    // （番茄登录的「保存失败」+ 诊断页不出现就是这么来的）。
-    //
-    // **顺序很关键**：必须等窗口 Cookie 写回 jar **之后**再唤醒。
-    //
-    // 书源拿到唤醒信号后第一件事就是 `java.getCookie(url)` 去读 jar
-    // （番茄登录的 `_dpFqGrabCookie` 就是这样）。写回是异步的
-    // （`set_source_window_cookies(...).await`），若在 `Destroyed` 里就同步唤醒，
-    // 脚本会抢在写回之前读 jar —— 拿到空的 26 个域名，诊断页显示
-    // 「非空域名数: 0 / 26」，登录白做。
-    //
-    // 所以唤醒句柄先存起来，由 Cookie 回收分支在写回完成后再触发；没有书源
-    // 地址时（纯「看一眼就走」的窗口）退化为关窗即唤醒。
+    // Cookie 注入完成后再发起真正的导航；外部网页同时带上与书源请求一致的请求头。
+    let navigation_target = navigation_url.to_string();
+    let navigation_result = if !html_document && !window_headers.is_empty() {
+        #[cfg(windows)]
+        {
+            navigate_window_with_headers(&window, navigation_target, window_headers).await
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = window_headers;
+            window
+                .navigate(navigation_url)
+                .map_err(|error| format!("导航书源网页失败: {error}"))
+        }
+    } else {
+        window
+            .navigate(navigation_url)
+            .map_err(|error| format!("导航书源网页失败: {error}"))
+    };
+    if let Err(error) = navigation_result {
+        let _ = window.destroy();
+        return Err(AppError::BadRequest(error));
+    }
+
+    // `startBrowserAwait` 打开的窗口需在 Cookie 写回后再唤醒，避免脚本读到旧 Cookie。
     let wake_on_close = await_panel_id
         .as_deref()
         .map(str::trim)
@@ -829,137 +1159,761 @@ pub async fn open_external_window(
         });
     }
 
-    // 关闭时把该窗口里的 Cookie 收进 jar。只在**书源侧**登录时做：
-    // 显式传了 `bookSourceUrl` 才写，避免把随便开的网页 Cookie 混进书源会话。
+    // 关闭时把窗口 Cookie 增量写回书源 jar，完成后再唤醒等待中的脚本。
     if let Some(source_url) = book_source_url.map(|value| value.trim().to_string()) {
         if !source_url.is_empty() {
-            let service = Arc::clone(&state.book_service);
-            let watched = window.clone();
-            // 关窗后要把「唤醒等待方」的信息带到 Cookie 写回完成之后。
-            // 用 Arc<Mutex<..>> 是因为 `on_window_event` 的闭包是 `Fn`（可能被
-            // 多次触发），而唤醒只能发生一次。
+            let service = Arc::clone(&service);
             let wake_slot = Arc::new(std::sync::Mutex::new(wake_on_close.clone()));
-            // 「已经处理过关闭」的标志。
-            //
-            // 有它兜底：即使某条路径仍然用 `close()`（会再触发一次
-            // `CloseRequested`），第二次进来也直接放行，不会再拦一遍。
-            let handled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            window.on_window_event(move |event| {
-                // 必须在关闭**之前**读：Destroyed 触发时 WebView 已经销毁，
-                // Cookie 与 localStorage 都读不出来。
-                //
-                // 这里要把关闭拦下来：localStorage 只能靠执行脚本读，而脚本
-                // 求值是异步的（回调在事件循环线程上跑）。若就地同步等待，
-                // 事件循环被自己堵住，回调永远不派发 —— 死锁。所以先
-                // `prevent_close()`，读完后由我们自己关窗。
-                let tauri::WindowEvent::CloseRequested { api, .. } = event else {
-                    return;
-                };
-                // 已经处理过一次了：放行，别再拦。
-                if handled.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    return;
-                }
-                api.prevent_close();
-
-                // destroy 前取页面 URL，用于按 URL 读 Cookie 和判断同站。
-                let page_url_for_close = watched.url().map(|u| u.to_string()).unwrap_or_default();
-                // 只读当前页面 URL 可见的 Cookie。
-                let cookies = match crate::service::webview_cookies::read_for_url(
-                    &watched,
-                    &page_url_for_close,
-                )
-                .or_else(|_| crate::service::webview_cookies::read_all(&watched))
-                {
-                    Ok(cookies) => std::sync::Arc::new(cookies),
-                    Err(err) => {
-                        tracing::warn!(%err, "读取登录窗口 Cookie 失败");
-                        let _ = watched.destroy();
+            let session_resolved =
+                Arc::new(std::sync::atomic::AtomicBool::new(false));
+            {
+                // 窗口被非关闭路径销毁时结束等待，避免调用方永久挂起。
+                let destroyed_resolved = Arc::clone(&session_resolved);
+                let destroyed_flight = verification_flight.clone();
+                let destroyed_wake_slot = Arc::clone(&wake_slot);
+                window.on_window_event(move |event| {
+                    if !matches!(event, tauri::WindowEvent::Destroyed) {
                         return;
                     }
-                };
-
-                // 顺带收走 localStorage：一类书源的段评页是 SPA，鉴权要
-                // `X-Device-ID`（存 localStorage），而面板挂在 reader origin 下
-                // 与上游隔离，取不到就现生成假的，服务端判定异常 → 面板空白。
-                // 窗口跑在真实域名下，这里的值才是对的。
-                //
-                // 注意 `on_window_event` 的闭包是 `Fn`（可能被多次触发），
-                // 因此这里每次都 clone 一份，不能把外层变量 move 进去。
-                let service_for_read = Arc::clone(&service);
-                let target_for_read = source_url.clone();
-                let closing = watched.clone();
-                let cookies_for_read = std::sync::Arc::clone(&cookies);
-                let wake_for_read = std::sync::Arc::clone(&wake_slot);
-                let window_before_for_read = std::sync::Arc::clone(&window_cookie_baseline);
-                let jar_before_for_read = std::sync::Arc::clone(&jar_cookie_baseline);
-                let page_url_for_async = page_url_for_close.clone();
-                let spawned = crate::service::webview_cookies::read_local_storage_async(
-                    &watched,
-                    move |storage| {
-                        // 用 `destroy()` 而不是 `close()`：后者会再触发一次
-                        // `CloseRequested`，把「拦截→读取→关窗」再走一遍，
-                        // 变成无限循环（窗口关不掉、日志刷屏）。
-                        // `destroy()` 强制关闭且不发事件，正好是这里要的语义。
-                        let _ = closing.destroy();
-                        let cookies = std::sync::Arc::try_unwrap(cookies_for_read)
-                            .unwrap_or_else(|shared| shared.as_ref().clone());
-                        let page_url = page_url_for_async.clone();
-                        let wake = wake_for_read
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .take()
-                            .map(|panel_id| (panel_id, page_url.clone()));
-                        persist_window_session(
-                            service_for_read,
-                            target_for_read,
-                            page_url,
-                            cookies,
-                            window_before_for_read.as_ref().clone(),
-                            jar_before_for_read.as_ref().clone(),
-                            storage,
-                            wake,
+                    if destroyed_resolved.swap(
+                        true,
+                        std::sync::atomic::Ordering::SeqCst,
+                    ) {
+                        return;
+                    }
+                    if let Some(flight) = destroyed_flight.clone() {
+                        crate::service::source_browser::finish_verification_flight(
+                            flight,
+                            Err("验证窗口已关闭，页面结果未保存".to_string()),
                         );
-                    },
-                );
-                if let Err(err) = spawned {
-                    tracing::warn!(%err, "读取登录窗口 localStorage 失败");
-                    let _ = watched.destroy();
-                    let page_url = page_url_for_close;
-                    let fallback = std::sync::Arc::try_unwrap(cookies)
-                        .unwrap_or_else(|shared| shared.as_ref().clone());
-                    let wake = wake_slot
+                    } else if let Some(panel_id) = destroyed_wake_slot
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .take()
-                        .map(|panel_id| (panel_id, page_url.clone()));
-                    persist_window_session(
-                        Arc::clone(&service),
-                        source_url.clone(),
-                        page_url,
-                        fallback,
-                        window_cookie_baseline.as_ref().clone(),
-                        jar_cookie_baseline.as_ref().clone(),
-                        Vec::new(),
-                        wake,
-                    );
-                }
-            });
+                    {
+                        crate::service::source_browser::cancel_browser(&panel_id);
+                    }
+                });
+            }
+            // 异步读取页面状态期间拦截关闭，读完后由回调销毁窗口。
+            let handled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let capture = ExternalWindowCapture {
+                service: Arc::clone(&service),
+                source_url: source_url.clone(),
+                watched: window.clone(),
+                page_url_override: html_document.then(|| url.clone()),
+                wake_slot: Arc::clone(&wake_slot),
+                session_resolved: Arc::clone(&session_resolved),
+                handled: Arc::clone(&handled),
+                window_cookie_baseline: Arc::clone(&window_cookie_baseline),
+                jar_cookie_baseline: Arc::clone(&jar_cookie_baseline),
+                verification_flight: verification_flight.clone(),
+            };
+            {
+                let capture_for_close = capture.clone();
+                let handled_for_close = Arc::clone(&handled);
+                window.on_window_event(move |event| {
+                    // 页面销毁前读取 Cookie 与 localStorage，异步读取期间先阻止关闭。
+                    let tauri::WindowEvent::CloseRequested { api, .. } = event else {
+                        return;
+                    };
+                    api.prevent_close();
+                    // 重复关闭继续拦截，但不重复启动读取。
+                    if handled_for_close.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    capture_for_close.begin();
+                });
+            }
         }
     }
 
-    Ok(ApiResponse::ok(()))
+    Ok(())
 }
 
-/// 两个 URL 是否属于同一站点；非 URL 书源标识保持原行为。
-fn urls_share_site(source_url: &str, page_url: &str) -> bool {
-    let root = |raw: &str| -> Option<String> {
-        let parsed = url::Url::parse(raw.trim()).ok()?;
-        let host = parsed.host_str()?.to_string();
-        Some(crate::service::book_service::cookie_site_root(&host))
+#[derive(Clone, Default)]
+struct BackgroundCookieBaselines {
+    window: Vec<crate::service::webview_cookies::CookieRecord>,
+    jar: Vec<crate::service::webview_cookies::CookieRecord>,
+}
+
+#[derive(Clone)]
+struct BackgroundCaptureConfig {
+    panel_id: String,
+    requested_url: String,
+    source_url: Option<String>,
+    service: Arc<crate::service::book_service::BookService>,
+    web_js: Option<String>,
+    delay_ms: u64,
+    html_document: bool,
+    baselines: Arc<Mutex<BackgroundCookieBaselines>>,
+    capture_started: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+struct BackgroundNavigationState {
+    target_url: url::Url,
+    navigation_url: url::Url,
+    headers: Vec<(String, String)>,
+    html_document: bool,
+    panel_id: String,
+    ready: Arc<AtomicBool>,
+    started: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+}
+
+/// 主窗口销毁时关闭残留的后台网页窗口，避免进程无法退出。
+pub fn shutdown_background_webviews(app: &tauri::AppHandle) {
+    use tauri::Manager as _;
+    for (label, window) in app.webview_windows() {
+        if label.starts_with("source-background-") {
+            let _ = window.destroy();
+        }
+    }
+}
+
+struct BackgroundDocument {
+    url: String,
+    html: String,
+    challenge: bool,
+    resolved: bool,
+}
+
+fn background_document_script() -> String {
+    format!(
+        "{}\n{}",
+        crate::service::webview_cookies::CHALLENGE_DETECTION_JS,
+        r#"(function () {
+  try {
+    var state = __readerChallengeState(true);
+    var html = document.documentElement
+      ? document.documentElement.outerHTML
+      : ((document.body || {}).outerHTML || '');
+    return JSON.stringify({
+      url: String(window.location.href || ''),
+      html: html,
+      challenge: !!(state.failed || state.challenge),
+      resolved: !state.failed
+    });
+  } catch (error) {
+    return JSON.stringify({ url: '', html: '', challenge: true, resolved: false });
+  }
+})()"#
+    )
+}
+
+/// 在隐藏 WebView 中执行一个 `webView:true` 请求。
+/// 对应 Legado 的 `BackstageWebView`，不弹窗、不参与验证单飞。
+async fn open_background_window_impl(
+    app: tauri::AppHandle,
+    service: Arc<crate::service::book_service::BookService>,
+    request: crate::service::book_service::ShowBrowserRequest,
+    window_ua: Option<String>,
+) -> Result<(), AppError> {
+    let panel_id = request
+        .await_panel_id
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| AppError::BadRequest("后台网页请求缺少等待标识".to_string()))?;
+    let requested_url = request.url.trim().to_string();
+    let parsed = url::Url::parse(&requested_url)
+        .map_err(|_| AppError::BadRequest(format!("无效的网址: {requested_url}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::BadRequest("后台网页只能加载 HTTP(S) 地址".to_string()));
+    }
+
+    let html_document = request.html.as_deref().is_some();
+    let navigation_url = match request.html.as_deref() {
+        Some(html) => background_html_data_url(html, &requested_url)?,
+        None => parsed.clone(),
     };
-    match (root(source_url), root(page_url)) {
-        (Some(left), Some(right)) if !left.is_empty() && !right.is_empty() => left == right,
-        _ => true,
+    let navigation_headers = background_navigation_headers(&request.headers);
+    let label = format!(
+        "source-background-{}",
+        uuid::Uuid::new_v4().simple().to_string()
+    );
+    let baselines = Arc::new(Mutex::new(BackgroundCookieBaselines::default()));
+    let capture_started = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(AtomicBool::new(false));
+    let capture = BackgroundCaptureConfig {
+        panel_id: panel_id.clone(),
+        requested_url: requested_url.clone(),
+        source_url: request.book_source_url.clone(),
+        service: Arc::clone(&service),
+        web_js: request.preload_js.clone(),
+        delay_ms: request.delay_ms,
+        html_document,
+        baselines: Arc::clone(&baselines),
+        capture_started: Arc::clone(&capture_started),
+        finished: Arc::clone(&finished),
+    };
+    let navigation = BackgroundNavigationState {
+        target_url: parsed.clone(),
+        navigation_url,
+        headers: navigation_headers,
+        html_document,
+        panel_id: panel_id.clone(),
+        ready: Arc::new(AtomicBool::new(false)),
+        started: Arc::new(AtomicBool::new(false)),
+        finished: Arc::clone(&finished),
+    };
+    let capture_on_load = capture.clone();
+    let navigation_on_load = navigation.clone();
+    let mut builder = tauri::WebviewWindowBuilder::new(
+        &app,
+        &label,
+        tauri::WebviewUrl::External(
+            url::Url::parse("about:blank").expect("about:blank is a valid URL"),
+        ),
+    )
+    .title("书源后台网页")
+    .inner_size(1280.0, 900.0)
+    .visible(false)
+    .focusable(false)
+    .skip_taskbar(true)
+    .background_color(tauri::webview::Color(21, 23, 25, 255));
+
+    if let Some(user_agent) = window_ua.filter(|value| !value.trim().is_empty()) {
+        builder = builder.user_agent(&user_agent);
+    }
+    builder = builder
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+        .on_navigation(|target| {
+            matches!(
+                target.scheme(),
+                "http" | "https" | "about" | "data" | "blob" | "javascript"
+            )
+        })
+        .on_page_load(move |window, payload| {
+            if payload.event() != tauri::webview::PageLoadEvent::Finished {
+                return;
+            }
+            if payload.url().scheme() == "about" {
+                try_start_background_navigation(window, navigation_on_load.clone());
+                return;
+            }
+            tracing::debug!(url = %payload.url(), "后台网页页面加载完成");
+            start_background_capture(window, capture_on_load.clone());
+        });
+    let window = builder
+        .build()
+        .map_err(|error| AppError::BadRequest(format!("创建后台网页失败: {error}")))?;
+    // 保持 WebView 控制器为可见，防止后台页面被节流。
+    #[cfg(windows)]
+    if let Err(error) = keep_background_webview_running(&window).await {
+        tracing::warn!(%error, "保持后台网页运行状态失败");
+    }
+    tracing::debug!(
+        %label,
+        %requested_url,
+        header_count = request.headers.len(),
+        "已创建书源后台网页"
+    );
+
+    let timeout_window = window.clone();
+    let timeout_config = capture;
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(BACKGROUND_WEBVIEW_TIMEOUT).await;
+        if timeout_config
+            .finished
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        tracing::warn!(
+            url = %timeout_config.requested_url,
+            "书源后台网页加载超时"
+        );
+        crate::service::source_browser::fail_browser(
+            &timeout_config.panel_id,
+            "后台网页加载超时（60 秒），请检查代理或稍后重试",
+        );
+        let _ = timeout_window.destroy();
+    });
+
+    // 首次导航前注入书源 Cookie，并记录基线用于后续只回写变更项。
+    if let Some(source_url) = request
+        .book_source_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        service.trust_source_window_host(source_url, &requested_url).await;
+        if service.source_window_allows_url(source_url, &requested_url).await {
+            let jar_cookies = service
+                .source_session_cookies(source_url)
+                .await
+                .unwrap_or_default();
+            if !jar_cookies.is_empty() {
+                if let Err(error) =
+                    crate::service::webview_cookies::write_into_window(&window, &jar_cookies)
+                {
+                    tracing::debug!(%error, "向后台网页注入 Cookie 失败");
+                }
+            }
+            let window_cookies =
+                crate::service::webview_cookies::read_all(&window).unwrap_or_default();
+            let mut stored = baselines.lock().unwrap_or_else(|error| error.into_inner());
+            stored.jar = jar_cookies;
+            stored.window = window_cookies;
+        }
+    }
+
+    navigation
+        .ready
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // about:blank 就绪后立即触发导航，重复触发由 started 拦截。
+    try_start_background_navigation(window.clone(), navigation);
+    Ok(())
+}
+
+fn try_start_background_navigation(
+    window: tauri::WebviewWindow,
+    state: BackgroundNavigationState,
+) {
+    if !state.ready.load(std::sync::atomic::Ordering::SeqCst)
+        || state
+            .started
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        tracing::debug!(
+            url = %state.target_url,
+            header_count = state.headers.len(),
+            html_document = state.html_document,
+            "后台网页开始导航"
+        );
+        let navigation = if !state.html_document && !state.headers.is_empty() {
+            #[cfg(windows)]
+            {
+                navigate_window_with_headers(
+                    &window,
+                    state.target_url.to_string(),
+                    state.headers.clone(),
+                )
+                .await
+            }
+            #[cfg(not(windows))]
+            {
+                window
+                    .navigate(state.navigation_url.clone())
+                    .map_err(|error| format!("导航后台网页失败: {error}"))
+            }
+        } else {
+            window
+                .navigate(state.navigation_url.clone())
+                .map_err(|error| format!("导航后台网页失败: {error}"))
+        };
+        if let Err(error) = navigation {
+            if !state
+                .finished
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                tracing::warn!(
+                    url = %state.target_url,
+                    %error,
+                    "书源后台网页导航失败"
+                );
+                crate::service::source_browser::fail_browser(&state.panel_id, error);
+                let _ = window.destroy();
+            }
+        }
+    });
+}
+
+fn background_navigation_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            let name = name.trim();
+            let value = value.trim();
+            if name.is_empty()
+                || value.is_empty()
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                || value.contains(['\r', '\n'])
+                || matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "user-agent"
+                        | "host"
+                        | "content-length"
+                        | "cookie"
+                        | "connection"
+                        | "accept-encoding"
+                )
+            {
+                return None;
+            }
+            Some((name.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+async fn keep_background_webview_running(
+    window: &tauri::WebviewWindow,
+) -> Result<(), String> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    window
+        .with_webview(move |platform| {
+            let result = unsafe { platform.controller().SetIsVisible(true) }
+                .map_err(|error| error.to_string());
+            let _ = sender.send(result);
+        })
+        .map_err(|error| format!("设置后台网页运行状态失败: {error}"))?;
+    tokio::time::timeout(Duration::from_secs(5), receiver)
+        .await
+        .map_err(|_| "设置后台网页运行状态超时".to_string())?
+        .map_err(|_| "后台网页已关闭".to_string())?
+}
+
+#[cfg(windows)]
+async fn navigate_window_with_headers(
+    window: &tauri::WebviewWindow,
+    url: String,
+    headers: Vec<(String, String)>,
+) -> Result<(), String> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Environment9, ICoreWebView2_10,
+    };
+    use windows::core::{Interface, HSTRING};
+
+    let mut header_block = String::new();
+    for (name, value) in headers {
+        header_block.push_str(&name);
+        header_block.push_str(": ");
+        header_block.push_str(&value);
+        header_block.push_str("\r\n");
+    }
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    window
+        .with_webview(move |platform| {
+            let result = (|| -> windows::core::Result<()> {
+                let environment = platform
+                    .environment()
+                    .cast::<ICoreWebView2Environment9>()?;
+                let controller = platform.controller();
+                let webview = unsafe { controller.CoreWebView2()? };
+                let url = HSTRING::from(url);
+                let method = HSTRING::from("GET");
+                let request_headers = HSTRING::from(header_block);
+                let request = unsafe {
+                    environment.CreateWebResourceRequest(
+                        &url,
+                        &method,
+                        None,
+                        &request_headers,
+                    )?
+                };
+                let webview: ICoreWebView2_10 = webview.cast()?;
+                unsafe {
+                    webview.NavigateWithWebResourceRequest(&request)?;
+                }
+                Ok(())
+            })();
+            let _ = sender.send(result.map_err(|error| error.to_string()));
+        })
+        .map_err(|error| format!("提交网页导航失败: {error}"))?;
+    tokio::time::timeout(Duration::from_secs(5), receiver)
+        .await
+        .map_err(|_| "提交网页导航超时".to_string())?
+        .map_err(|_| "网页已关闭".to_string())?
+        .map_err(|error| format!("网页携带请求头导航失败: {error}"))
+}
+
+fn background_html_data_url(html: &str, base_url: &str) -> Result<url::Url, AppError> {
+    let escaped_base = base_url
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let base_tag = format!(r#"<base href="{escaped_base}">"#);
+    let lower = html.to_ascii_lowercase();
+    let document = if let Some(head_at) = lower.find("<head") {
+        if let Some(close_rel) = lower[head_at..].find('>') {
+            let insert_at = head_at + close_rel + 1;
+            let mut document = String::with_capacity(html.len() + base_tag.len());
+            document.push_str(&html[..insert_at]);
+            document.push_str(&base_tag);
+            document.push_str(&html[insert_at..]);
+            document
+        } else {
+            format!("{base_tag}{html}")
+        }
+    } else {
+        format!("<head>{base_tag}</head>{html}")
+    };
+    url::Url::parse(&format!(
+        "data:text/html;charset=utf-8;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(document.as_bytes())
+    ))
+    .map_err(|error| AppError::BadRequest(format!("构造后台网页文档失败: {error}")))
+}
+
+fn start_background_capture(
+    window: tauri::WebviewWindow,
+    config: BackgroundCaptureConfig,
+) {
+    if config
+        .capture_started
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = capture_background_document(&window, &config).await {
+            if !config
+                .finished
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                tracing::warn!(
+                    url = %config.requested_url,
+                    %error,
+                    "读取书源后台网页失败"
+                );
+                crate::service::source_browser::fail_browser(&config.panel_id, error);
+                let _ = window.destroy();
+            }
+        }
+    });
+}
+
+async fn capture_background_document(
+    window: &tauri::WebviewWindow,
+    config: &BackgroundCaptureConfig,
+) -> Result<(), String> {
+    let retry_intervals = [200_u64, 400, 600, 800, 1000];
+    let mut retry = 0_usize;
+    let initial_delay = if config.web_js.as_deref().unwrap_or("").trim().is_empty()
+        && config.delay_ms == 0
+    {
+        900
+    } else {
+        100 + config.delay_ms
+    };
+    tokio::time::sleep(Duration::from_millis(initial_delay)).await;
+    let started = std::time::Instant::now();
+
+    loop {
+        if started.elapsed() >= BACKGROUND_WEBVIEW_TIMEOUT {
+            return Err("后台网页加载超时（60 秒），请检查代理或稍后重试".to_string());
+        }
+
+        // 页面跳转期间脚本可能临时失败，按退避间隔重试。
+        let document = match background_document_state(window).await {
+            Ok(document) => document,
+            Err(error) => {
+                if retry == 0 || retry % 5 == 0 {
+                    tracing::debug!(
+                        url = %config.requested_url,
+                        %error,
+                        retry,
+                        "读取后台网页当前文档失败，继续重试"
+                    );
+                }
+                let delay = retry_intervals
+                    .get(retry)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        *retry_intervals.last().expect("retry intervals not empty")
+                    });
+                retry += 1;
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                continue;
+            }
+        };
+        if retry == 0 || retry % 5 == 0 {
+            tracing::debug!(
+                url = %document.url,
+                challenge = document.challenge,
+                resolved = document.resolved,
+                html_len = document.html.len(),
+                retry,
+                "读取后台网页当前文档"
+            );
+        }
+        if document.resolved && !document.challenge && !document.html.trim().is_empty() {
+            let body = match config
+                .web_js
+                .as_deref()
+                .map(str::trim)
+                .filter(|script| !script.is_empty())
+            {
+                Some(script) => match eval_background_script(window, script.to_string()).await {
+                    Ok(body) => body.trim().to_string(),
+                    Err(error) => {
+                        if retry == 0 || retry % 5 == 0 {
+                            tracing::debug!(
+                                url = %config.requested_url,
+                                %error,
+                                retry,
+                                "后台网页执行 webJs 失败，继续重试"
+                            );
+                        }
+                        String::new()
+                    }
+                },
+                None => document.html.clone(),
+            };
+            if !body.is_empty() {
+                if config
+                    .finished
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Ok(());
+                }
+                let page_url = if config.html_document || document.url.trim().is_empty() {
+                    config.requested_url.clone()
+                } else {
+                    document.url.clone()
+                };
+                persist_background_cookies(window, config, &page_url).await;
+                tracing::debug!(
+                    url = %page_url,
+                    body_len = body.len(),
+                    "后台网页已取得可用文档"
+                );
+                crate::service::source_browser::complete_external_window_page(
+                    &config.panel_id,
+                    &page_url,
+                    &body,
+                );
+                let _ = window.destroy();
+                return Ok(());
+            }
+        }
+
+        let delay = retry_intervals
+            .get(retry)
+            .copied()
+            .unwrap_or_else(|| *retry_intervals.last().expect("retry intervals not empty"));
+        retry += 1;
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+}
+
+async fn background_document_state(
+    window: &tauri::WebviewWindow,
+) -> Result<BackgroundDocument, String> {
+    let script = background_document_script();
+    let value = eval_background_callback_value(window, &script).await?;
+    Ok(BackgroundDocument {
+        url: value
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        html: value
+            .get("html")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        challenge: value
+            .get("challenge")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true),
+        resolved: value
+            .get("resolved")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+async fn eval_background_script(
+    window: &tauri::WebviewWindow,
+    script: String,
+) -> Result<String, String> {
+    match eval_background_callback_value(window, &script).await? {
+        serde_json::Value::Null => Ok(String::new()),
+        serde_json::Value::String(text) => Ok(text),
+        value => Ok(value.to_string()),
+    }
+}
+
+async fn eval_background_callback_value(
+    window: &tauri::WebviewWindow,
+    script: &str,
+) -> Result<serde_json::Value, String> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let sender = Arc::new(Mutex::new(Some(sender)));
+    let callback_sender = Arc::clone(&sender);
+    window
+        .eval_with_callback(script.to_string(), move |raw| {
+            if let Some(sender) = callback_sender
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+            {
+                let _ = sender.send(raw);
+            }
+        })
+        .map_err(|error| format!("执行后台网页脚本失败: {error}"))?;
+    let raw = tokio::time::timeout(Duration::from_secs(5), receiver)
+        .await
+        .map_err(|_| "执行后台网页脚本超时".to_string())?
+        .map_err(|_| "后台网页已关闭".to_string())?;
+    let outer: serde_json::Value =
+        serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::Value::String(raw));
+    Ok(match outer {
+        serde_json::Value::String(serialized) => serde_json::from_str(&serialized)
+            .unwrap_or(serde_json::Value::String(serialized)),
+        value => value,
+    })
+}
+
+async fn persist_background_cookies(
+    window: &tauri::WebviewWindow,
+    config: &BackgroundCaptureConfig,
+    page_url: &str,
+) {
+    let Some(source_url) = config
+        .source_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return;
+    };
+    if !config
+        .service
+        .source_window_allows_url(source_url, page_url)
+        .await
+    {
+        return;
+    }
+    let cookies = crate::service::webview_cookies::read_for_url(window, page_url)
+        .or_else(|_| crate::service::webview_cookies::read_all(window));
+    let Ok(cookies) = cookies else {
+        tracing::debug!("读取后台网页 Cookie 失败");
+        return;
+    };
+    let (window_before, jar_before) = {
+        let baselines = config
+            .baselines
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (baselines.window.clone(), baselines.jar.clone())
+    };
+    let updates = crate::service::webview_cookies::filter_window_cookie_updates(
+        cookies,
+        &window_before,
+        &jar_before,
+    );
+    if updates.is_empty() {
+        return;
+    }
+    match config
+        .service
+        .set_source_window_cookies(source_url, Some(page_url), &updates)
+        .await
+    {
+        Ok(0) => {}
+        Ok(count) => tracing::debug!(count, "已把后台网页 Cookie 写回书源"),
+        Err(error) => tracing::warn!(%error, "写入后台网页 Cookie 失败"),
     }
 }
 
@@ -975,21 +1929,23 @@ fn persist_window_session(
     cookies: Vec<crate::service::webview_cookies::CookieRecord>,
     window_cookie_baseline: Vec<crate::service::webview_cookies::CookieRecord>,
     jar_cookie_baseline: Vec<crate::service::webview_cookies::CookieRecord>,
-    storage: Vec<(String, String)>,
+    page_state: crate::service::webview_cookies::WindowPageState,
     wake_await: Option<(String, String)>,
+    verification_flight: Option<crate::service::source_browser::VerificationFlight>,
 ) {
-    if cookies.is_empty() && storage.is_empty() {
-        // 没有可写的东西也要唤醒，否则脚本要空等 30 分钟。
-        if let Some((panel_id, url)) = wake_await {
-            crate::service::source_browser::complete_external_window(&panel_id, &url);
-        }
-        return;
-    }
     tauri::async_runtime::spawn(async move {
-        // 外站窗口不回写 Cookie / localStorage。
-        if urls_share_site(&source_url, &page_url) {
-            if !storage.is_empty() {
-                service.set_source_window_storage(&source_url, &storage).await;
+        let same_site = service.source_window_allows_url(&source_url, &page_url).await;
+        // 仅在页面加载稳定且已离开挑战页时回写会话，避免写入临时 Cookie。
+        let page_valid = page_state.resolved
+            && page_state.ready
+            && !page_state.challenge
+            && !page_state.html.trim().is_empty();
+        let write_session = page_valid && same_site;
+        if write_session {
+            if !page_state.storage.is_empty() {
+                service
+                    .set_source_window_storage(&source_url, &page_state.storage)
+                    .await;
             }
             let cookies = crate::service::webview_cookies::filter_window_cookie_updates(
                 cookies,
@@ -1004,12 +1960,46 @@ fn persist_window_session(
                 Ok(count) => tracing::info!(count, "已把登录窗口的 Cookie 写回书源"),
                 Err(err) => tracing::warn!(%err, "写入书源 Cookie 失败"),
             }
-        } else {
+        } else if page_valid && !same_site {
             tracing::debug!("窗口位于外站，跳过 Cookie/localStorage 回收");
+        } else if !page_state.resolved {
+            tracing::warn!("读取验证窗口页面状态失败，跳过 Cookie 回写");
+        } else if page_state.challenge {
+            tracing::info!("验证页尚未离开 Cloudflare 挑战，跳过 Cookie 回写");
+        } else {
+            tracing::info!("页面正文尚未加载完成，跳过 Cookie 回写");
         }
-        // **写回之后**才唤醒等待方，保证脚本读到的是刚写进去的会话。
-        if let Some((panel_id, page_url)) = wake_await {
-            crate::service::source_browser::complete_external_window(&panel_id, &page_url);
+
+        let outcome = if page_valid {
+            // 外站跳转视为用户完成操作，但不回写外站 Cookie。
+            Ok(crate::service::source_browser::BrowserPage {
+                url: page_url.clone(),
+                body: page_state.html,
+            })
+        } else {
+            Err(if !page_state.resolved {
+                "读取验证窗口页面状态失败，请重新关闭窗口或重试".to_string()
+            } else if page_state.challenge {
+                "网页验证尚未完成，请等待页面正文加载后再关闭".to_string()
+            } else if !page_state.ready || page_state.html.trim().is_empty() {
+                "页面正文尚未加载完成，请稍后重试".to_string()
+            } else {
+                "网页验证结果无效，请重新验证".to_string()
+            })
+        };
+
+        // Cookie 写回后再唤醒等待方。
+        if let Some(flight) = verification_flight {
+            crate::service::source_browser::finish_verification_flight(flight, outcome);
+        } else if let Some((panel_id, _)) = wake_await {
+            match outcome {
+                Ok(page) => crate::service::source_browser::complete_external_window_page(
+                    &panel_id,
+                    &page.url,
+                    &page.body,
+                ),
+                Err(_) => crate::service::source_browser::cancel_browser(&panel_id),
+            }
         }
     });
 }
@@ -1873,6 +2863,49 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn browser_request(await_result: bool, panel_id: Option<&str>) -> crate::service::book_service::ShowBrowserRequest {
+        crate::service::book_service::ShowBrowserRequest {
+            url: "https://example.test/challenge".to_string(),
+            html: None,
+            preload_js: None,
+            options: None,
+            title: Some("验证".to_string()),
+            await_result,
+            panel_id: panel_id.map(str::to_string),
+            external_window: false,
+            book_source_url: Some("https://example.test".to_string()),
+            await_panel_id: None,
+            headless: false,
+            delay_ms: 0,
+            headers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn awaited_panel_request_is_converted_to_a_waitable_external_window() {
+        let request = normalize_awaited_browser_request(
+            browser_request(true, Some("panel-1")),
+        )
+        .unwrap();
+
+        assert!(request.external_window);
+        assert_eq!(request.await_panel_id.as_deref(), Some("panel-1"));
+
+        let plain = normalize_awaited_browser_request(
+            browser_request(false, Some("panel-2")),
+        )
+        .unwrap();
+        assert!(!plain.external_window);
+        assert!(plain.await_panel_id.is_none());
+    }
+
+    #[test]
+    fn awaited_panel_request_without_an_id_fails_instead_of_waiting_forever() {
+        let error = normalize_awaited_browser_request(browser_request(true, None))
+            .unwrap_err();
+        assert!(error.contains("面板标识"));
+    }
+
     #[test]
     fn requested_source_urls_rejects_batches_above_limit() {
         let urls = (0..101)
@@ -1978,14 +3011,10 @@ mod tests {
         assert!(!source_became_available(Some(&enabled), &enabled));
     }
 
-    /// 移动 UA 要能被认出来 —— 它决定独立窗口是否按手机尺寸渲染。
-    ///
-    /// 书源 8054 的番茄登录页就是移动 H5：UA 判定失败时窗口按 900px 桌面宽度
-    /// 渲染，页面显示不全、也滑不动。
+    /// 移动 UA 应被识别，用于按手机尺寸渲染独立窗口。
     #[test]
     fn detects_mobile_user_agents() {
         for ua in [
-            // 8054 / 8045 用的就是这两种
             "Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
             "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
             "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
@@ -2024,4 +3053,29 @@ mod tests {
         // 幂等：重复注入不应叠加
         assert!(script.contains("__readerMobileViewport"));
     }
-}
+
+    #[test]
+    fn window_profile_evaluates_script_headers_for_user_agent_and_referer() {
+        let source = crate::model::book_source::book_source_from_value(json!({
+            "bookSourceName": "脚本头",
+            "bookSourceUrl": "https://www.example.test",
+            "header": "@js: JSON.stringify({\"User-Agent\": \"Mozilla/5.0 (Linux; Android 13; Pixel 7) Mobile Safari/537.36\", \"Referer\": baseUrl})"
+        }))
+        .unwrap();
+
+        let profile = source_window_profile_from_source(&source);
+        assert_eq!(
+            profile.user_agent.as_deref(),
+            Some("Mozilla/5.0 (Linux; Android 13; Pixel 7) Mobile Safari/537.36")
+        );
+        assert!(profile
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("referer") && value == "https://www.example.test"));
+        assert!(!profile
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("user-agent")));
+    }
+
+    }

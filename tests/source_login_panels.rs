@@ -40,7 +40,7 @@ fn read(service: &BookService, source: &BookSource, code: &str) -> String {
 
 fn browser_channel() -> (BrowserHandler, tokio::sync::mpsc::UnboundedReceiver<ShowBrowserRequest>) {
     let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-    (Arc::new(move |request| sender.send(request).map_err(|e| e.to_string())), receiver)
+    (BrowserHandler::interactive(move |request| sender.send(request).map_err(|e| e.to_string())), receiver)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -137,11 +137,7 @@ async fn login_controls_keep_defaults_and_apply_resets_and_button_labels() {
 }
 
 /// 带 `type: "label"` 的登录面板必须能打开。
-///
-/// legado 的 `rowUiBuilder` 对 `RowUi.Type` 是**没有 else 的 `when`**：不认识的
-/// 类型既不渲染也不报错，其余控件照常。而 yckceo id 8033「西瓜书屋 v3」把最后
-/// 一项写成 `{"name":"⚠️ 站点限频3秒/次…","type":"label"}`，早先后端对未知类型
-/// 直接 `Err`，整个登录面板只显示「不支持的登录控件: label」。
+/// legado 对未知控件类型会忽略并继续渲染其余控件。
 #[tokio::test]
 async fn label_controls_do_not_break_the_login_form() {
     let (service, _) = service();

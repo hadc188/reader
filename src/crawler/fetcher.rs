@@ -173,6 +173,57 @@ pub async fn fetch_raw_with_client(
     fetch_inner(request_client, req, true).await
 }
 
+/// 组装并发送一次书源请求；`inject_host` 控制是否把 URL 推导出的 `Host`
+/// 放在第一个首部（见 `fetch_inner` 中关于 Cloudflare 首部顺序的说明）。
+async fn send_source_request(
+    request_client: &reqwest::Client,
+    req: &RequestSpec,
+    inject_host: bool,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let mut builder = match &req.method {
+        HttpMethod::GET => request_client.get(&req.url),
+        HttpMethod::POST => request_client.post(&req.url),
+        HttpMethod::HEAD => request_client.head(&req.url),
+        HttpMethod::PUT => request_client.put(&req.url),
+        HttpMethod::PATCH => request_client.patch(&req.url),
+        HttpMethod::DELETE => request_client.delete(&req.url),
+    };
+    if let Some(timeout) = req.timeout {
+        builder = builder.timeout(timeout);
+    }
+
+    let mut has_content_type = false;
+    if inject_host {
+        if let Some(host) = host_header_value(&req.url) {
+            builder = builder.header(reqwest::header::HOST, host);
+        }
+    }
+    for (k, v) in &req.headers {
+        if k.to_lowercase() == "content-type" {
+            has_content_type = true;
+        }
+        builder = builder.header(k, v);
+    }
+
+    if let Some(bytes) = req.body_bytes.clone() {
+        builder = builder.body(bytes);
+    } else if let Some(body) = req.body.clone() {
+        if matches!(req.method, HttpMethod::POST) && !has_content_type {
+            builder = builder.header(
+                reqwest::header::CONTENT_TYPE,
+                if serde_json::from_str::<serde_json::Value>(&body).is_ok() {
+                    "application/json"
+                } else {
+                    "application/x-www-form-urlencoded"
+                },
+            );
+        }
+        builder = builder.body(body);
+    }
+
+    builder.send().await
+}
+
 async fn fetch_inner(
     request_client: &reqwest::Client,
     req: RequestSpec,
@@ -183,92 +234,41 @@ async fn fetch_inner(
     let max_retries = req.retry;
     for attempt in 0..=max_retries {
         let req = req.clone();
-        let mut builder = match req.method {
-            HttpMethod::GET => request_client.get(&req.url),
-            HttpMethod::POST => request_client.post(&req.url),
-            HttpMethod::HEAD => request_client.head(&req.url),
-            HttpMethod::PUT => request_client.put(&req.url),
-            HttpMethod::PATCH => request_client.patch(&req.url),
-            HttpMethod::DELETE => request_client.delete(&req.url),
-        };
         // 是否跟随 3xx 由调用方选用的 client 决定: `java.get/head/post` 走
         // 不跟随的 client, 以便脚本读到 302 的 `Location`
         // (见 `http_client::build_source_client_no_redirect`)。
-        if let Some(timeout) = req.timeout {
-            builder = builder.timeout(timeout);
-        }
-
-        let mut has_content_type = false;
-        // 显式把 `Host` 放在第一个首部。
-        //
-        // Cloudflare 的托管挑战会按首部写法识别客户端: 同一请求把 `Host` 放在
-        // 首位、其余首部用 Title-Case 就返回 200, 换成 hyper 默认的「Host 最后 +
-        // 全小写」就是 403 `cf-mitigated: challenge`(实测, 逐项二分确认)。
-        // hyper 在没有显式 `Host` 时会自己补一个并放在最后, 所以书源请求需显式给出;
-        // 地址里带的端口/用户信息由 `host_header_value` 处理。
-        if let Some(host) = host_header_value(&req.url) {
-            let already = req
-                .headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("host"));
-            if !already {
-                builder = builder.header(reqwest::header::HOST, host);
-            }
-        }
-        for (k, v) in &req.headers {
-            if k.to_lowercase() == "content-type" {
-                has_content_type = true;
-            }
-            builder = builder.header(k, v);
-        }
-
-        if let Some(bytes) = req.body_bytes.clone() {
-            builder = builder.body(bytes);
-        } else if let Some(body) = req.body.clone() {
-            if matches!(req.method, HttpMethod::POST) && !has_content_type {
-                builder = builder.header(
-                    reqwest::header::CONTENT_TYPE,
-                    if serde_json::from_str::<serde_json::Value>(&body).is_ok() {
-                        "application/json"
-                    } else { "application/x-www-form-urlencoded" },
-                );
-            }
-            builder = builder.body(body);
-        }
-
-        let sent = builder.send().await;
-        // 换域跳转会让「显式 `Host`」变成毒药：reqwest 跟随 3xx 时原样沿用我们注入
-        // 的 `Host`，目标是新域却仍宣称旧域，对端于是再回 301 指回新域，直到
-        // `too many redirects`（实测 `m.xxx.net` → `m.xxx.com` 必现）。
-        //
-        // 这类站点只能放弃「Host 首位」这一个 Cloudflare 优化：不注入 `Host`
-        // 重发一次，交给 hyper 按当前地址生成。能走到这里说明首跳已经成功了，
-        // 站点本来也没在用它挡我们，重发是安全的。
-        let sent = match sent {
-            Err(err) if req.follow_redirects && is_too_many_redirects(&err) => {
-                let mut retry = match req.method {
-                    HttpMethod::GET => request_client.get(&req.url),
-                    HttpMethod::POST => request_client.post(&req.url),
-                    HttpMethod::HEAD => request_client.head(&req.url),
-                    HttpMethod::PUT => request_client.put(&req.url),
-                    HttpMethod::PATCH => request_client.patch(&req.url),
-                    HttpMethod::DELETE => request_client.delete(&req.url),
-                };
-                for (k, v) in &req.headers {
-                    retry = retry.header(k, v);
+        // 显式将 Host 放在首部，兼容部分 Cloudflare 站点的首部顺序校验；
+        // 已有显式 Host 时不重复添加。
+        let injected_host = !req
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("host"))
+            && host_header_value(&req.url).is_some();
+        let mut sent = send_source_request(request_client, &req, injected_host).await;
+        // 跨域跳转时 reqwest 会沿用显式 Host，导致旧 Host 被带到新域名。
+        // 遇到重定向循环或非 2xx 响应时，去掉注入的 Host 重发一次。
+        if injected_host && req.follow_redirects {
+            let retry_without_host = match &sent {
+                Err(err) => is_too_many_redirects(err),
+                Ok(res) => {
+                    let cross_host = match (
+                        host_header_value(&req.url),
+                        host_header_value(res.url().as_str()),
+                    ) {
+                        (Some(initial), Some(current)) => {
+                            !initial.eq_ignore_ascii_case(&current)
+                        }
+                        _ => false,
+                    };
+                    cross_host && !res.status().is_success()
                 }
-                if let Some(timeout) = req.timeout {
-                    retry = retry.timeout(timeout);
+            };
+            if retry_without_host {
+                if let Ok(retry) = send_source_request(request_client, &req, false).await {
+                    sent = Ok(retry);
                 }
-                if let Some(bytes) = req.body_bytes.clone() {
-                    retry = retry.body(bytes);
-                } else if let Some(body) = req.body.clone() {
-                    retry = retry.body(body);
-                }
-                retry.send().await.or(Err(err))
             }
-            other => other,
-        };
+        }
         match sent {
             Ok(res) => {
                 let status = res.status().as_u16();
@@ -312,22 +312,8 @@ async fn fetch_inner(
                 {
                     body = format!("<?xml version=\"1.0\"?>{}", body);
                 }
-                // 非 2xx 一律重试，对齐 legado `OkHttpUtils.newCallResponse`：
-                //
-                //   for (i in 0..retry) {
-                //       response = newCall(...).await()
-                //       if (response.isSuccessful) return response
-                //   }
-                //
-                // 早先这里只对 `status >= 500` 重试，服务端 4xx 直接返回。这在
-                // 「一次性挑战 Cookie」的站点上是致命的：`xsbook.org`(Tengine)
-                // 对未授权的请求回 403 + `Set-Cookie: <随机名>=<值>`，带上这个
-                // Cookie 后同一请求就 200。书源脚本恰恰先用
-                // `cookie.removeCookie(base)` 清掉 Cookie（为了绕限频），于是
-                // **每个** 详情/目录/正文请求都要重新过一次挑战；只重试 5xx
-                // 时永远停在那条 403 上，界面症状就是「目录正文加载不出来」。
-                //
-                // 重试次数仍由书源的 `retry` 选项决定（默认 2），不额外放大。
+                // 非 2xx 按 legado 策略重试，以兼容依赖响应 Cookie 的站点。
+                // 重试次数由书源 `retry` 选项控制。
                 if !is_successful && attempt < max_retries {
                     last_err = Some(anyhow::anyhow!("request failed with status {}", status));
                 } else {

@@ -212,7 +212,7 @@ pub fn run(source: &BookSource, action: Option<&str>, supplied_values: Option<Ma
     take_js_logs();
     take_login_effects();
     take_show_browser_request();
-    take_browser_cancelled();
+    crate::service::source_browser::reset_browser_state();
     let context = source_http_context(&source.book_source_url)?;
     let session = context.session;
     let mut values = supplied_values.unwrap_or_else(|| session.get("loginForm").or_else(|| session.get("loginInfo"))

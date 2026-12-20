@@ -36,6 +36,7 @@ export const useAppStore = defineStore('app', () => {
   const NETWORK_PROXY_MODE_KEY = 'reader-network-proxy-mode'
   const NETWORK_PROXY_URL_KEY = 'reader-network-proxy-url'
   const SEARCH_CONCURRENCY_KEY = 'reader-search-concurrency'
+  const SHOW_BOOK_COVERS_KEY = 'reader-show-book-covers'
   // ─── Theme ───
   const savedTheme = localStorage.getItem('theme') as 'light' | 'dark' | null
   const legacyReaderNight = localStorage.getItem('reader-isNight') === 'true'
@@ -291,6 +292,16 @@ export const useAppStore = defineStore('app', () => {
   function setSearchConcurrency(value: number) {
     searchConcurrency.value = normalizeSearchConcurrency(value)
     localStorage.setItem(SEARCH_CONCURRENCY_KEY, String(searchConcurrency.value))
+  }
+
+  // ─── 书籍卡片封面 ───
+  // 关闭后 BookCard 不渲染封面位，改为紧凑文字卡片：既不请求 /cover，
+  // 也不留下原来的 86px 封面列。纯显示偏好，不改书籍数据里的封面地址。
+  const showBookCovers = ref(localStorage.getItem(SHOW_BOOK_COVERS_KEY) !== '0')
+
+  function setShowBookCovers(value: boolean) {
+    showBookCovers.value = value
+    localStorage.setItem(SHOW_BOOK_COVERS_KEY, value ? '1' : '0')
   }
 
   // ─── 隐藏功能（在设置里可隐藏统计、RSS 等导航入口）───
@@ -791,6 +802,7 @@ export const useAppStore = defineStore('app', () => {
     setHideTitlebar, setTitlebarShortcut, resetTitlebarShortcut, toggleTitlebar,
     networkProxyMode, networkProxyUrl, networkProxyStatus, applyNetworkProxy, setNetworkProxy,
     searchConcurrency, setSearchConcurrency,
+    showBookCovers, setShowBookCovers,
     versionUpdate, versionUpdateLoading, desktopUpdateLoading, desktopUpdateProgress, versionUpdateChecked, canCheckVersionUpdate, hasVersionUpdateReminder,
     autoCheckUpdate, setAutoCheckUpdate, runStartupVersionCheck,
     checkVersionUpdate, dismissVersionUpdateReminder, applyDesktopUpdate, cancelDesktopUpdate,

@@ -1,11 +1,38 @@
 <template>
   <div
     class="book-card"
-    :class="{ 'edit-mode': editMode, 'selected': selected, 'dragging': dragging }"
+    :class="{
+      'edit-mode': editMode,
+      'selected': selected,
+      'dragging': dragging,
+      'no-cover': !showCover,
+      'has-delete': !showCover && showDeleteAction && !editMode,
+    }"
     @click="handleCardClick"
   >
+    <!-- 紧凑文字卡片：封面位整个不渲染，删除/选择控件改挂在卡片本体上 -->
+    <template v-if="!showCover">
+      <button
+        v-if="showDeleteAction && !editMode"
+        class="card-delete-btn"
+        title="删除最近阅读"
+        @click.stop="$emit('delete', book)"
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M18 6 6 18M6 6l12 12" />
+        </svg>
+      </button>
+      <div v-if="editMode" class="selection-overlay">
+        <div class="checkbox" :class="{ checked: selected }">
+          <svg v-if="selected" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3">
+            <path d="M20 6 9 17l-5-5" />
+          </svg>
+        </div>
+      </div>
+    </template>
+
     <!-- Cover -->
-    <div class="card-cover" @click.stop="handleCoverClick">
+    <div v-if="showCover" class="card-cover" @click.stop="handleCoverClick">
       <button
         v-if="showDeleteAction && !editMode"
         class="card-delete-btn"
@@ -90,8 +117,11 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import BookCover from './BookCover.vue'
+import { useAppStore } from '../stores/app'
 import { isLocalBook } from '../utils/localBook'
 import type { Book, SearchBook } from '../types'
+
+const appStore = useAppStore()
 
 const props = defineProps<{
   book: Book | SearchBook
@@ -129,6 +159,9 @@ function handleCoverClick() {
 
 const asBook = computed(() => props.book as Book)
 const asSearchBook = computed(() => props.book as SearchBook)
+
+/** 关闭「显示书籍封面」时不渲染封面位，卡片退化为单列紧凑文字布局。 */
+const showCover = computed(() => appStore.showBookCovers)
 
 /** 传给 BookCover 的原始封面地址；自定义封面优先于书源自带封面。
  *  reader 协议转换与加载失败兜底都由 BookCover 统一处理。 */
@@ -236,6 +269,61 @@ const sourceCount = computed(() => {
   width: 13px;
   background: linear-gradient(90deg, rgba(0, 0, 0, 0.16), transparent);
   pointer-events: none;
+}
+
+/* ── 紧凑文字卡片（关闭「显示书籍封面」）── */
+.book-card.no-cover {
+  grid-template-columns: minmax(0, 1fr);
+  min-height: 0;
+  padding: 12px 14px;
+}
+
+.book-card.no-cover .card-info {
+  gap: 6px;
+  padding: 0;
+}
+
+.book-card.no-cover .book-name {
+  font-size: 15px;
+}
+
+.book-card.no-cover .book-meta {
+  min-height: 16px;
+  margin-top: 3px;
+}
+
+.book-card.no-cover .chapter-lines {
+  min-height: 0;
+  gap: 2px;
+}
+
+.book-card.no-cover .card-footer {
+  min-height: 23px;
+  gap: 8px;
+}
+
+.book-card.no-cover .unread-chip,
+.book-card.no-cover .cache-chip {
+  min-height: 22px;
+}
+
+/* 封面不再遮挡右上角：删除按钮与选择框改在卡片本体上，标题给它们让位 */
+.book-card.no-cover .card-delete-btn {
+  top: 10px;
+  right: 10px;
+  left: auto;
+}
+
+.book-card.no-cover.has-delete .title-block {
+  padding-right: 30px;
+}
+
+.book-card.no-cover .selection-overlay {
+  z-index: 2;
+}
+
+.book-card.no-cover.edit-mode .title-block {
+  padding-right: 28px;
 }
 
 .unread-chip {

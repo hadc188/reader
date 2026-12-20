@@ -1,5 +1,5 @@
 <template>
-  <div class="book-grid" :class="{ 'touch-sorting': touchDragState.started }">
+  <div class="book-grid" :class="{ 'touch-sorting': touchDragState.started, 'compact-cards': !appStore.showBookCovers }">
     <!--
       animate=false 时不用 TransitionGroup: 它会对每个子元素 clone 一个节点插入
       DOM 来探测过渡是否存在(见 Vue runtime-dom 的 hasCSSTransform), 上千条结果
@@ -84,8 +84,11 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, TransitionGroup } from 'vue'
 import BookCard from './BookCard.vue'
+import { useAppStore } from '../stores/app'
 import type { Book, SearchBook } from '../types'
 import { shelfMatchKey } from '../utils/searchRank'
+
+const appStore = useAppStore()
 
 type DisplayItem = (Book | SearchBook) | { __placeholder: true }
 const PLACEHOLDER_KEY = '__drag-placeholder__'
@@ -562,6 +565,18 @@ const ghostStyle = computed(() => {
   }
 }
 
+/* 紧凑文字卡片没有 86px 封面列，同屏可以多排一列；行高也交还给内容 */
+.book-grid.compact-cards .book-grid-list {
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+}
+
+@media (min-width: 1920px) {
+  .book-grid.compact-cards .book-grid-list {
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    grid-auto-rows: auto;
+  }
+}
+
 .book-grid-item {
   min-width: 0;
   width: 100%;
@@ -701,7 +716,8 @@ const ghostStyle = computed(() => {
 }
 
 @media (max-width: 640px) {
-  .book-grid-list {
+  .book-grid-list,
+  .book-grid.compact-cards .book-grid-list {
     grid-template-columns: 1fr;
   }
 

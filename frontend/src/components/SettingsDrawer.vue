@@ -454,6 +454,22 @@
                 &#26263;&#33394;
               </button>
             </div>
+            <div class="setting-switch-row">
+              <div class="setting-switch-copy">
+                <span>显示书籍封面</span>
+              </div>
+              <button
+                class="switch-control"
+                :class="{ on: appStore.showBookCovers }"
+                type="button"
+                role="switch"
+                :aria-checked="appStore.showBookCovers"
+                aria-label="显示书籍封面"
+                @click="appStore.setShowBookCovers(!appStore.showBookCovers)"
+              >
+                <span></span>
+              </button>
+            </div>
             <!--
               背景图相关整块在 Web 端隐藏: 选图后要 `upload_background_image`
               把文件落到应用目录, 那是 Tauri 的 octet-stream 上传命令, 浏览器里

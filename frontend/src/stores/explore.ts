@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, shallowRef, computed } from 'vue'
 import {
   exploreBook,
   exploreKindChars,
@@ -126,7 +126,7 @@ export const useExploreStore = defineStore('explore', () => {
     showLogin.value = false
   }
 
-  const books = ref<SearchBook[]>([])
+  const books = shallowRef<SearchBook[]>([])
   const loading = ref(false)
   const page = ref(1)
   const hasMore = ref(true)

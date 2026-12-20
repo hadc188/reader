@@ -320,7 +320,7 @@ const filteredGroups = computed(() => groups.value.filter((group) => group.items
 
 watch(() => props.modelValue, (visible) => {
   if (visible) void loadBookmarks()
-})
+}, { immediate: true })
 
 watch(searchQuery, () => {
   selectedKeys.value = new Set(

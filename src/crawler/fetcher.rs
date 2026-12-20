@@ -224,6 +224,28 @@ async fn send_source_request(
     builder.send().await
 }
 
+/// 单次书源 HTTP 响应体上限（24 MiB）。
+const MAX_FETCH_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
+
+async fn read_response_bytes_bounded(mut res: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+    if let Some(len) = res.content_length() {
+        if len as usize > MAX_FETCH_RESPONSE_BYTES {
+            anyhow::bail!("响应体过大（{} 字节），已中止读取", len);
+        }
+    }
+    let mut out = res
+        .content_length()
+        .map(|len| Vec::with_capacity((len as usize).min(256 * 1024)))
+        .unwrap_or_default();
+    while let Some(chunk) = res.chunk().await? {
+        if out.len().saturating_add(chunk.len()) > MAX_FETCH_RESPONSE_BYTES {
+            anyhow::bail!("响应体超过 {} 字节上限，已中止读取", MAX_FETCH_RESPONSE_BYTES);
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 async fn fetch_inner(
     request_client: &reqwest::Client,
     req: RequestSpec,
@@ -289,10 +311,9 @@ async fn fetch_inner(
                             .map(|value| (name.to_string(), value.to_string()))
                     })
                     .collect::<Vec<_>>();
-                let bytes = res.bytes().await?;
+                let bytes = read_response_bytes_bounded(res).await?;
                 // 只有字节级请求才需要保留原始字节; 文本路径直接解码,
                 // 避免每个响应都多一次整体拷贝。
-                let raw_body = if raw { bytes.to_vec() } else { Vec::new() };
                 let mut body = if req
                     .response_type
                     .as_deref()
@@ -300,13 +321,12 @@ async fn fetch_inner(
                     .unwrap_or(false)
                 {
                     hex::encode(&bytes)
+                } else if raw {
+                    String::new()
                 } else {
-                    if raw {
-                        String::new()
-                    } else {
-                        decode_body(&bytes, req.charset.as_deref(), content_type.as_deref())
-                    }
+                    decode_body(&bytes, req.charset.as_deref(), content_type.as_deref())
                 };
+                let raw_body = if raw { bytes } else { Vec::new() };
                 if is_xml_response(content_type.as_deref(), &body)
                     && !body.trim_start().starts_with("<?xml")
                 {
@@ -362,7 +382,7 @@ pub(crate) fn decode_body(bytes: &[u8], charset: Option<&str>, content_type: Opt
     } else {
         String::from_utf8_lossy(bytes).into_owned()
     };
-    strip_bom(&text).to_string()
+    strip_bom_owned(text)
 }
 
 /// 去掉响应体开头的 BOM。
@@ -375,8 +395,12 @@ pub(crate) fn decode_body(bytes: &[u8], charset: Option<&str>, content_type: Opt
 /// legado 的 HTTP 层在按 charset 解码时就会消费掉 BOM（`String(response.body)`
 /// 走 Gson 的 Reader），所以拿到的 JSON 里没有它。这里在解码处统一剥掉，
 /// 比让每条 JSON 规则各自容错更彻底。
-fn strip_bom(text: &str) -> &str {
-    text.strip_prefix('\u{feff}').unwrap_or(text)
+/// 绝大多数响应没有 BOM，直接移动返回避免每次整页解码再多拷贝一份 String。
+fn strip_bom_owned(mut text: String) -> String {
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
+    text
 }
 
 /// 从 URL 里取出 `Host` 首部的值(含非默认端口, 去掉 userinfo)。

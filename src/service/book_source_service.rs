@@ -24,6 +24,10 @@ impl BookSourceService {
         }
     }
 
+    pub async fn shrink_db_memory(&self) {
+        self.repo.shrink_memory().await;
+    }
+
     pub async fn save(&self, user_ns: &str, source: BookSource) -> Result<(), AppError> {
         let json =
             serde_json::to_string(&source).map_err(|e| AppError::BadRequest(e.to_string()))?;

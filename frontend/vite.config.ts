@@ -21,12 +21,16 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes('/src/utils/chinese.js')) {
+          if (id.includes('/src/utils/chinese.js') || id.includes('node_modules/opencc-js')) {
             return 'chinese-convert'
           }
-          // pdf.js 只被本地 PDF 用到: 单独分块, 普通书籍不加载
-          if (id.includes('node_modules/pdfjs-dist')) {
-            return 'pdfjs'
+          // echarts 与 pdfjs 交给 Vite 按动态导入自然拆块，避免进入首屏预加载。
+          if (
+            id.includes('node_modules/echarts')
+            || id.includes('node_modules/zrender')
+            || id.includes('node_modules/pdfjs-dist')
+          ) {
+            return undefined
           }
           if (id.includes('node_modules/vue') || id.includes('node_modules/pinia') || id.includes('node_modules/vue-router')) {
             return 'vendor-core'

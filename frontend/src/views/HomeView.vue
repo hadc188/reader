@@ -332,6 +332,7 @@
 
     <!-- Book Detail Modal -->
     <BookDetailModal
+      v-if="detailModalMounted"
       v-model="showDetail"
       :book="selectedBook"
       :start-in-edit="openDetailInEdit"
@@ -339,6 +340,7 @@
 
     <!-- Group Select Modal -->
     <GroupSelectModal
+      v-if="groupSelectMounted"
       v-model="showGroupSelect"
       :books="groupEditTargets"
       :book-count="groupEditTargets.length"
@@ -454,15 +456,24 @@
         </div>
       </div>
     </div>
-    <GroupManagerModal v-model="showGroupManager" />
+    <GroupManagerModal
+      v-if="groupManagerMounted"
+      v-model="showGroupManager"
+    />
 
-    <CacheLibraryModal v-model="showCacheManager" />
-    <ExportBookModal v-model="showExportModal" />
+    <CacheLibraryModal
+      v-if="cacheManagerMounted"
+      v-model="showCacheManager"
+    />
+    <ExportBookModal
+      v-if="exportModalMounted"
+      v-model="showExportModal"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, nextTick, onBeforeUnmount, onMounted, watch } from 'vue'
+import { ref, computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { useBookshelfStore } from '../stores/bookshelf'
@@ -477,18 +488,21 @@ import {
 } from '../api/bookshelf'
 import { isTauriRuntime } from '../api/transport'
 import BookGrid from '../components/BookGrid.vue'
-import BookDetailModal from '../components/BookDetailModal.vue'
-import GroupSelectModal from '../components/bookshelf/GroupSelectModal.vue'
-import GroupManagerModal from '../components/bookshelf/GroupManagerModal.vue'
-import SearchResults from '../components/SearchResults.vue'
-import CacheLibraryModal from '../components/CacheLibraryModal.vue'
-import ExportBookModal from '../components/ExportBookModal.vue'
 import { showContextMenu, type MenuItem } from '../composables/useContextMenu'
 import { BOOK_SORT_KEYS, BOOK_SORT_OPTIONS, bookSortLabel } from '../utils/bookshelfSort'
 import { filterShelfBooks } from '../utils/bookshelfFilter'
 import { groupMask as groupMaskFromIds } from '../utils/bookGroupBits'
 import { useGroupDragSort } from '../composables/useGroupDragSort'
+import { useDelayedMount } from '../utils/delayedMount'
 import type { Book, BookGroup, SearchBook } from '../types'
+
+// 交互弹窗与搜索视图按需懒加载。
+const BookDetailModal = defineAsyncComponent(() => import('../components/BookDetailModal.vue'))
+const GroupSelectModal = defineAsyncComponent(() => import('../components/bookshelf/GroupSelectModal.vue'))
+const GroupManagerModal = defineAsyncComponent(() => import('../components/bookshelf/GroupManagerModal.vue'))
+const SearchResults = defineAsyncComponent(() => import('../components/SearchResults.vue'))
+const CacheLibraryModal = defineAsyncComponent(() => import('../components/CacheLibraryModal.vue'))
+const ExportBookModal = defineAsyncComponent(() => import('../components/ExportBookModal.vue'))
 
 const router = useRouter()
 const shelfStore = useBookshelfStore()
@@ -585,6 +599,11 @@ const groupSaving = ref(false)
 const showGroupManager = ref(false)
 const showCacheManager = ref(false)
 const showExportModal = ref(false)
+const detailModalMounted = useDelayedMount(() => showDetail.value)
+const groupSelectMounted = useDelayedMount(() => showGroupSelect.value)
+const groupManagerMounted = useDelayedMount(() => showGroupManager.value)
+const cacheManagerMounted = useDelayedMount(() => showCacheManager.value)
+const exportModalMounted = useDelayedMount(() => showExportModal.value)
 const selectedBook = ref<Book | SearchBook | null>(null)
 /** 本次打开详情弹窗是否直接进入编辑态(书架右键「编辑信息」)。 */
 const openDetailInEdit = ref(false)

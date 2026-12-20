@@ -67,21 +67,27 @@ fn crypt_config_message(err: &anyhow::Error) -> Option<String> {
 /// 进程内存 KV: `cache.putMemory` / `java.putCache` / `kv_put` 等, 重启即失。
 static JS_KV: Lazy<Mutex<HashMap<String, String>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static JS_KV_ORDER: Lazy<Mutex<VecDeque<String>>> = Lazy::new(|| Mutex::new(VecDeque::new()));
-const JS_KV_CAP: usize = 2048;
+const JS_KV_CAP: usize = 512;
 const JS_KV_MAX_VALUE_BYTES: usize = 1024 * 1024;
+/// 进程内存 KV 总字节上限，防止书源把大量整页 HTML 塞进内存缓存后长期不释放。
+const JS_KV_MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 /// 持久 KV: `cache.put`、`source/book/chapter.putVariable` 等, 落盘到 `{storage}/js_store.json`。
 static JS_STORE: Lazy<Mutex<HashMap<String, String>>> = Lazy::new(|| Mutex::new(load_js_store()));
 static JS_STORAGE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static JS_DEFAULT_HTTP: OnceLock<HttpClient> = OnceLock::new();
 static JS_FALLBACK_HTTP: Lazy<HttpClient> = Lazy::new(|| HttpClient::new(30, None).expect("JS HTTP client"));
-static JS_HTTP_RUNTIME: Lazy<tokio::runtime::Runtime> = Lazy::new(|| tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("JS HTTP runtime"));
+static JS_HTTP_RUNTIME: Lazy<tokio::runtime::Runtime> = Lazy::new(|| tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().expect("JS HTTP runtime"));
 /// 组装好的 jsLib 源码, 按 jsLib 文本 md5 缓存; `Some(Instant)` 表示含下载失败项, 到期后重试。
 static JS_LIB_CACHE: Lazy<Mutex<HashMap<String, (String, Option<Instant>)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+static JS_LIB_CACHE_ORDER: Lazy<Mutex<VecDeque<String>>> = Lazy::new(|| Mutex::new(VecDeque::new()));
+const JS_LIB_CACHE_CAP: usize = 32;
 const JS_LIB_RETRY_AFTER: Duration = Duration::from_secs(60);
 // Signature helpers can nest JS and Rust crypto calls beyond QuickJS's 256 KiB
 // default. Keep the limit below the native worker thread's stack allocation.
 const JS_MAX_STACK_SIZE: usize = 1024 * 1024;
+/// QuickJS GC 触发阈值（2 MiB），避免缓存上下文在高频解析后堆持续膨胀。
+const JS_GC_THRESHOLD_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_JS_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 /// WebView UA，与请求 UA 保持区分。
 const WEBVIEW_JS_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0";
@@ -92,6 +98,8 @@ static JS_HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
         .gzip(true)
         .brotli(true)
         .deflate(true)
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(30))
         // 与书源 client（`crawler::http_client`）保持同一套 TLS 策略：
         // 不校验证书与主机名（legado `HttpHelper.kt` 的 unsafeTrustManager）。
         // jsLib 常托管在与源站同一批小站上，自签名/过期证书很常见。
@@ -530,9 +538,14 @@ fn memory_put(key: String, value: String) {
         }
     }
     order.push_back(key);
-    while order.len() > JS_KV_CAP {
+    let mut total_bytes: usize = map.iter().map(|(k, v)| k.len() + v.len()).sum();
+    while order.len() > JS_KV_CAP || (total_bytes > JS_KV_MAX_TOTAL_BYTES && order.len() > 1) {
         if let Some(oldest) = order.pop_front() {
-            map.remove(&oldest);
+            if let Some(removed) = map.remove(&oldest) {
+                total_bytes = total_bytes.saturating_sub(oldest.len() + removed.len());
+            }
+        } else {
+            break;
         }
     }
 }
@@ -3295,7 +3308,10 @@ const JS_PRELUDE: &str = r#"(function (g) {
 struct CachedJsContext {
     /// jsLib 源码的 md5, 用于判断是否需要重建上下文。
     lib_key: String,
+    /// `context` 必须在 `runtime` 之前声明以保证先于 runtime 释放。
     context: Context,
+    runtime: Runtime,
+    eval_count: usize,
 }
 
 thread_local! {
@@ -3303,6 +3319,15 @@ thread_local! {
     /// 当前线程的 eval 嵌套深度。rquickjs 的 `Context::with` 不可重入,
     /// 所以嵌套 eval(例如 `js:` 规则里再调 `java.getString`)必须换用独立上下文。
     static JS_EVAL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 释放当前线程缓存的 QuickJS 上下文（供多源搜索等一次性解析结束后调用）。
+pub fn clear_thread_js_context() {
+    if JS_EVAL_DEPTH.with(|depth| depth.get() == 0) {
+        JS_CONTEXT.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
 }
 
 /// 退出时把嵌套深度减回去。
@@ -3326,6 +3351,7 @@ impl Drop for EvalDepthGuard {
 fn with_reusable_context<T>(
     lib_key: &str,
     _shared_js: &str,
+    large_input: bool,
     f: impl FnOnce(rquickjs::Ctx<'_>, bool) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let nested = JS_EVAL_DEPTH.with(|depth| depth.get() > 0);
@@ -3337,6 +3363,7 @@ fn with_reusable_context<T>(
     if nested {
         let runtime = Runtime::new()?;
         runtime.set_max_stack_size(JS_MAX_STACK_SIZE);
+        runtime.set_gc_threshold(JS_GC_THRESHOLD_BYTES);
         let context = Context::full(&runtime)?;
         return context.with(|ctx| f(ctx, true));
     }
@@ -3352,13 +3379,20 @@ fn with_reusable_context<T>(
     let (context, initialize) = match cached {
         Some(context) => (context, false),
         None => {
+            // 先释放旧上下文，避免新旧两份 Runtime 同时占用峰值内存。
+            JS_CONTEXT.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
             let runtime = Runtime::new()?;
             runtime.set_max_stack_size(JS_MAX_STACK_SIZE);
+            runtime.set_gc_threshold(JS_GC_THRESHOLD_BYTES);
             let context = Context::full(&runtime)?;
             JS_CONTEXT.with(|cell| {
                 *cell.borrow_mut() = Some(CachedJsContext {
                     lib_key: lib_key.to_string(),
                     context: context.clone(),
+                    runtime,
+                    eval_count: 0,
                 });
             });
             (context, true)
@@ -3366,7 +3400,22 @@ fn with_reusable_context<T>(
     };
 
     let result = context.with(|ctx| f(ctx, initialize));
-    if result.is_err() { JS_CONTEXT.with(|cell| { *cell.borrow_mut() = None; }); }
+    if result.is_err() {
+        JS_CONTEXT.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    } else {
+        // 大输入（完整 HTML 页面）或累计多次求值后主动触发 QuickJS GC，
+        // 回收已清空全局引用的字符串/DOM 快照对象。
+        JS_CONTEXT.with(|cell| {
+            if let Some(entry) = cell.borrow_mut().as_mut() {
+                entry.eval_count = entry.eval_count.wrapping_add(1);
+                if large_input || entry.eval_count % 24 == 0 {
+                    entry.runtime.run_gc();
+                }
+            }
+        });
+    }
     result
 }
 
@@ -3418,7 +3467,10 @@ fn eval_js_inner_with_source(
     // 否则规则脚本声明的全局变量会互相可见。同一书源的连续章节仍能命中复用。
     let identity = source_info.http.as_ref().map(|http| http.session.identity.as_str()).unwrap_or(&source_info.url);
     let lib_key = format!("{}\u{1}{}", identity, md5_hex(&shared_js));
-    with_reusable_context(&lib_key, &shared_js, |ctx, initialize| {
+    let large_input = input.map_or(false, |s| s.len() >= 32 * 1024)
+        || binary_input.map_or(false, |b| b.len() >= 32 * 1024)
+        || web_page.map_or(false, |(html, _)| html.len() >= 32 * 1024);
+    with_reusable_context(&lib_key, &shared_js, large_input, |ctx, initialize| {
         let globals = ctx.globals();
         let input_value = input.unwrap_or("");
         let base_url_value = base_url.unwrap_or("");
@@ -3967,18 +4019,23 @@ fn eval_js_inner_with_source(
         java_obj.set("getWebViewUA", Func::new(|| -> String { WEBVIEW_JS_USER_AGENT.to_string() }))?;
         // deviceID is an iOS capability probe in shared book sources. Exposing
         // it here would select iOS-only paragraph-comment markup on desktop.
-        // Legado 书源常用 `java.getContent()` 取当前页面内容(等同全局 `input`)
-        let content_input = input_value.to_string();
-        java_obj.set(
-            "getContent",
-            Func::new(move || -> String { content_input.clone() }),
-        )?;
-        // Legado 书源常用 `result` 变量, 此处返回当前页面内容(与全局 result 一致)
-        let result_input = input_value.to_string();
-        java_obj.set(
-            "getResult",
-            Func::new(move || -> String { result_input.clone() }),
-        )?;
+        // Legado 书源常用 `java.getContent()` / `java.getResult()` 取当前页面内容(等同全局 `input`)。
+        // 两者共享同一份 `Rc<RefCell<String>>` 并在求值结束时清空释放，避免大 HTML 在缓存上下文中常驻。
+        let raw_input = Rc::new(RefCell::new(input_value.to_string()));
+        {
+            let raw_input = raw_input.clone();
+            java_obj.set(
+                "getContent",
+                Func::new(move || -> String { raw_input.borrow().clone() }),
+            )?;
+        }
+        {
+            let raw_input = raw_input.clone();
+            java_obj.set(
+                "getResult",
+                Func::new(move || -> String { raw_input.borrow().clone() }),
+            )?;
+        }
         // Legado 书源用 `java.ensureGlobalVariable(key, value)` 预置全局变量
         java_obj.set(
             "ensureGlobalVariable",
@@ -4406,6 +4463,41 @@ fn eval_js_inner_with_source(
                 _ => String::new(),
             }
         };
+        // 清理本次求值挂在全局的大对象，保留 prelude/compat 与 jsLib 定义供复用。
+        {
+            let mut buf = rule_input.borrow_mut();
+            buf.clear();
+            buf.shrink_to_fit();
+        }
+        {
+            let mut buf = raw_input.borrow_mut();
+            buf.clear();
+            buf.shrink_to_fit();
+        }
+        let undef = Value::new_undefined(ctx.clone());
+        for transient in [
+            "input",
+            "result",
+            "__inputSnapshot",
+            "__result",
+            "java",
+            "source",
+            "cookie",
+            "infoMap",
+            "rssArticle",
+            "__rule_get",
+            "__rule_set_content",
+            "__source_info",
+            "__book_ctx",
+            "__http",
+            "__http_bytes",
+            "__connect",
+            "__connect_all",
+            "document",
+            "chapters",
+        ] {
+            let _ = globals.set(transient, undef.clone());
+        }
         Ok(result)
     }).map_err(|err| { push_js_log(format!("[脚本] {err}")); err })
 }
@@ -5323,16 +5415,33 @@ fn active_js_lib_script() -> String {
         .cloned()
     {
         if retry_at.map_or(true, |at| Instant::now() < at) {
+            let mut order = JS_LIB_CACHE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = order.iter().position(|k| k == &cache_key) {
+                order.remove(pos);
+            }
+            order.push_back(cache_key);
             return cached;
         }
     }
 
     let (compiled, complete) = compile_js_lib(&js_lib);
     let retry_at = (!complete).then(|| Instant::now() + JS_LIB_RETRY_AFTER);
-    JS_LIB_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(cache_key, (compiled.clone(), retry_at));
+    {
+        let mut cache = JS_LIB_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut order = JS_LIB_CACHE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.insert(cache_key.clone(), (compiled.clone(), retry_at)).is_some() {
+            if let Some(pos) = order.iter().position(|k| k == &cache_key) {
+                order.remove(pos);
+            }
+        }
+        order.push_back(cache_key);
+        while cache.len() > JS_LIB_CACHE_CAP {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            cache.remove(&oldest);
+        }
+    }
     compiled
 }
 
@@ -6058,7 +6167,7 @@ fn js_request_with_bytes(
         } else if raw_response {
             crate::crawler::http_client::build_raw_source_client(http.timeout_secs, http.proxy.as_deref(), http.session.cookies.clone())?
         } else if !follow_redirects {
-            http.client_no_redirect.clone()
+            http.client_no_redirect()?
         } else { http.client };
         // 面板请求(浏览器 `fetch` 过桥的那些)只压单次超时, 不重建 client:
         // 面板首屏会并发几十个头像, 每次新建 reqwest::Client 就得重做一轮 TLS

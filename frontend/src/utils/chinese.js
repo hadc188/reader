@@ -31,9 +31,29 @@ import * as OpenCC from 'opencc-js/core'
 import legadoS2tDict from './legadoS2tDict.js'
 import legadoT2sDict from './legadoT2sDict.js'
 
-// ConverterFactory 参数是「词典组」: 传数组包一层才是 DictGroup。
-const toSimplified = OpenCC.ConverterFactory([legadoT2sDict])
-const toTraditional = OpenCC.ConverterFactory([legadoS2tDict])
+// 按需单向构建 OpenCC Trie，避免模块加载时同时常驻两棵词典树。
+let toSimplified = null
+let toTraditional = null
+
+function getToSimplified() {
+  if (!toSimplified) {
+    toSimplified = OpenCC.ConverterFactory([legadoT2sDict])
+  }
+  return toSimplified
+}
+
+function getToTraditional() {
+  if (!toTraditional) {
+    toTraditional = OpenCC.ConverterFactory([legadoS2tDict])
+  }
+  return toTraditional
+}
+
+/** 释放已构建的 OpenCC Trie 实例，将几十 MB 节点对象归还给 V8 GC。 */
+export function releaseChineseConverters() {
+  toSimplified = null
+  toTraditional = null
+}
 
 /* ─── HTML 感知的转换 ───
  *
@@ -71,11 +91,11 @@ function convertHtmlAware(text, convert) {
 /** 繁体 → 简体（legado 词表）。 */
 export const simplified = function (orgStr) {
   if (!orgStr) return orgStr
-  return convertHtmlAware(orgStr, toSimplified)
+  return convertHtmlAware(orgStr, getToSimplified())
 }
 
 /** 简体 → 繁体（legado 词表）。 */
 export const traditionalized = function (orgStr) {
   if (!orgStr) return orgStr
-  return convertHtmlAware(orgStr, toTraditional)
+  return convertHtmlAware(orgStr, getToTraditional())
 }

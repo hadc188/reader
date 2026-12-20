@@ -753,7 +753,7 @@ watch(() => props.modelValue, (visible) => {
   if (isDesktopApp && proxyModeDraft.value === 'system') {
     void appStore.applyNetworkProxy().catch(() => undefined)
   }
-})
+}, { immediate: true })
 
 // Single-user desktop: local WebDAV backup is always available.
 const webdavStatusTitle = computed(() => '\u6587\u4ef6\u5907\u4efd\u4e0e\u6062\u590d')

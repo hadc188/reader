@@ -317,7 +317,7 @@ function cancelExport() {
 
 watch(() => props.modelValue, (visible) => {
   if (visible) syncPreset()
-})
+}, { immediate: true })
 watch(chapterRanges, () => {
   rangeError.value = validRanges.value === null ? '章节范围格式不正确，请使用如 1-50,80' : ''
 }, { deep: true })

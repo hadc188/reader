@@ -13,6 +13,11 @@ impl BookSourceRepo {
         Self { pool }
     }
 
+    /// 通知 SQLite 收缩空闲页缓存。
+    pub async fn shrink_memory(&self) {
+        let _ = sqlx::query("PRAGMA shrink_memory").execute(&self.pool).await;
+    }
+
     pub async fn upsert(
         &self,
         user_ns: &str,

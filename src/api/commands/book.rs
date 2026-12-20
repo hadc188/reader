@@ -3431,6 +3431,8 @@ pub async fn search_book_multi_sse(
             "hasMore": (idx as usize) < sources.len() || !tasks.is_empty(),
             "hasMorePages": page_has_results
         }));
+        state_clone.book_service.trim_idle_caches().await;
+        crate::api::commands::window::trim_process_heap();
     });
 
     Ok(())
@@ -3579,6 +3581,8 @@ pub async fn search_book_source_sse(
             "event": "end", "lastIndex": last_idx,
             "hasMore": (idx as usize) < sources.len(), "hasErrors": search_failed
         }));
+        state_clone.book_service.trim_idle_caches().await;
+        crate::api::commands::window::trim_process_heap();
     });
 
     Ok(())

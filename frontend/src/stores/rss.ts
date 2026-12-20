@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { computed, ref } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 import { deleteRssSource, deleteRssSources, getRssArticles, getRssContent, getRssSources, saveRssSources } from '../api/rss'
 import type { RssArticle, RssSource } from '../types'
 import { saveRecentReadBook } from '../utils/recentBooks'
@@ -13,11 +13,11 @@ type ScopedArticle = RssArticle & {
 }
 
 export const useRssStore = defineStore('rss', () => {
-  const sources = ref<RssSource[]>([])
+  const sources = shallowRef<RssSource[]>([])
   const activeSourceUrl = ref('')
   const articleScope = ref<ArticleScope>('source')
   const activeGroupName = ref('')
-  const articles = ref<ScopedArticle[]>([])
+  const articles = shallowRef<ScopedArticle[]>([])
   const page = ref(1)
   const hasMore = ref(true)
   const loading = ref(false)

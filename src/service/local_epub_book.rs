@@ -208,6 +208,20 @@ impl LocalEpubBookService {
         self.archives.lock().await.remove(book_url);
     }
 
+    /// 释放闲置的 EPUB zip 句柄与目录索引内存缓存（下次翻章按需重读）。
+    pub async fn trim_caches(&self) {
+        {
+            let mut archives = self.archives.lock().await;
+            archives.clear();
+            archives.shrink_to_fit();
+        }
+        {
+            let mut indexes = self.indexes.lock().await;
+            indexes.clear();
+            indexes.shrink_to_fit();
+        }
+    }
+
     /// 从 `original.epub` 解压一章的 XHTML。正文不预先落盘, 因此这一步是导入之后
     /// 唯一的解压开销, 每次只解一章。
     async fn read_chapter_html(

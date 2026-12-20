@@ -1,5 +1,12 @@
 <template>
-  <div class="book-grid" :class="{ 'touch-sorting': touchDragState.started, 'compact-cards': !appStore.showBookCovers }">
+  <div
+    class="book-grid"
+    :class="{
+      'touch-sorting': touchDragState.started,
+      'compact-cards': !appStore.showBookCovers,
+      'virtual-cards': !sortable,
+    }"
+  >
     <!--
       animate=false 时不用 TransitionGroup: 它会对每个子元素 clone 一个节点插入
       DOM 来探测过渡是否存在(见 Vue runtime-dom 的 hasCSSTransform), 上千条结果
@@ -22,7 +29,6 @@
           'is-touch-gap': sortable && touchDragState.started && isPlaceholder(item),
           'is-touch-sibling': sortable && touchDragState.started && !isPlaceholder(item),
         }"
-        :style="getItemStyle()"
         :draggable="sortable"
         @dragstart="!isPlaceholder(item) && handleDragStart(item)"
         @dragenter.prevent="!isPlaceholder(item) && handleDragEnter(item)"
@@ -82,7 +88,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, ref, TransitionGroup } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, TransitionGroup } from 'vue'
 import BookCard from './BookCard.vue'
 import { useAppStore } from '../stores/app'
 import type { Book, SearchBook } from '../types'
@@ -147,7 +153,7 @@ function isBookInShelf(book: Book | SearchBook): boolean {
 const draggedUrl = ref('')
 const dropTargetUrl = ref('')
 const touchDropIndex = ref(-1)
-const itemRefs = ref<Record<string, HTMLElement>>({})
+const itemRefs = new Map<string, HTMLElement>()
 const touchDragState = ref({
   active: false,
   started: false,
@@ -168,10 +174,6 @@ const dragPointerOffset = ref({
 })
 let longPressTimer: number | null = null
 let autoScrollFrame: number | null = null
-const touchDragMetrics = ref({
-  itemHeight: 0,
-  gap: 16,
-})
 const flipAnimationDurationMs = 680
 const edgeScrollThresholdPx = 140
 const maxAutoScrollStepPx = 24
@@ -230,16 +232,16 @@ function handleDragEnd() {
 }
 
 function setItemRef(el: Element | { $el?: Element } | null, bookUrl: string) {
-  if (!bookUrl) return
+  if (!props.sortable || !bookUrl) return
   const resolved = el instanceof HTMLElement
     ? el
     : el && '$el' in el && el.$el instanceof HTMLElement
       ? el.$el
       : null
   if (resolved) {
-    itemRefs.value[bookUrl] = resolved
+    itemRefs.set(bookUrl, resolved)
   } else {
-    delete itemRefs.value[bookUrl]
+    itemRefs.delete(bookUrl)
   }
 }
 
@@ -248,7 +250,7 @@ function captureItemRects() {
   for (const item of displayItems.value) {
     const key = getDisplayKey(item)
     if (!key) continue
-    const rect = itemRefs.value[key]?.getBoundingClientRect()
+    const rect = itemRefs.get(key)?.getBoundingClientRect()
     if (rect) {
       rects.set(key, rect)
     }
@@ -258,7 +260,7 @@ function captureItemRects() {
 
 function playFlipAnimation(previousRects: Map<string, DOMRect>) {
   for (const [bookUrl, prevRect] of previousRects.entries()) {
-    const el = itemRefs.value[bookUrl]
+    const el = itemRefs.get(bookUrl)
     if (!el) continue
     const nextRect = el.getBoundingClientRect()
     const deltaX = prevRect.left - nextRect.left
@@ -305,7 +307,7 @@ function resolveTouchDropIndex(clientX: number, clientY: number) {
   const remainingBooks = getRemainingBooks()
   const entries = remainingBooks
     .map((book, index) => {
-      const rect = itemRefs.value[getBookUrl(book)]?.getBoundingClientRect()
+      const rect = itemRefs.get(getBookUrl(book))?.getBoundingClientRect()
       return rect ? { index, rect, bookUrl: getBookUrl(book) } : null
     })
     .filter((entry): entry is { index: number; rect: DOMRect; bookUrl: string } => Boolean(entry))
@@ -475,37 +477,22 @@ function stopAutoScroll() {
 }
 
 function measureTouchDragMetrics(bookUrl: string, clientX?: number, clientY?: number) {
-  const item = itemRefs.value[bookUrl]
-  const itemHeight = item?.getBoundingClientRect().height || 0
-  const rect = item?.getBoundingClientRect()
-  const grid = item?.parentElement
-  const style = grid ? window.getComputedStyle(grid) : null
-  const gap = style ? parseFloat(style.rowGap || style.gap || '16') : 16
-  if (rect) {
-    dragGhostRect.value = {
-      left: rect.left,
-      top: rect.top,
-      width: rect.width,
-      height: rect.height,
-    }
-    if (typeof clientX === 'number' && typeof clientY === 'number') {
-      dragPointerOffset.value = {
-        x: Math.min(Math.max(clientX - rect.left, rect.width * 0.22), rect.width * 0.78),
-        y: Math.min(Math.max(clientY - rect.top, rect.height * 0.18), rect.height * 0.82),
-      }
-      touchDragState.value.offsetX = clientX - touchDragState.value.startX
-      touchDragState.value.offsetY = clientY - touchDragState.value.startY
-    }
+  const rect = itemRefs.get(bookUrl)?.getBoundingClientRect()
+  if (!rect) return
+  dragGhostRect.value = {
+    left: rect.left,
+    top: rect.top,
+    width: rect.width,
+    height: rect.height,
   }
-  touchDragMetrics.value = {
-    itemHeight,
-    gap: Number.isFinite(gap) ? gap : 16,
+  if (typeof clientX === 'number' && typeof clientY === 'number') {
+    dragPointerOffset.value = {
+      x: Math.min(Math.max(clientX - rect.left, rect.width * 0.22), rect.width * 0.78),
+      y: Math.min(Math.max(clientY - rect.top, rect.height * 0.18), rect.height * 0.82),
+    }
+    touchDragState.value.offsetX = clientX - touchDragState.value.startX
+    touchDragState.value.offsetY = clientY - touchDragState.value.startY
   }
-}
-
-function getItemStyle() {
-  if (!(props.sortable && touchDragState.value.started)) return undefined
-  return undefined
 }
 
 const draggedBook = computed(() => {
@@ -540,6 +527,12 @@ const ghostStyle = computed(() => {
     width: `${dragGhostRect.value.width}px`,
     height: `${dragGhostRect.value.height}px`,
   }
+})
+
+onBeforeUnmount(() => {
+  clearLongPressTimer()
+  stopAutoScroll()
+  itemRefs.clear()
 })
 </script>
 
@@ -586,6 +579,16 @@ const ghostStyle = computed(() => {
     filter 700ms ease,
     opacity 700ms ease;
   transform-origin: center center;
+}
+
+/* 搜索/发现/最近阅读等非拖拽列表启用 content-visibility，让浏览器自动跳过并释放屏幕外卡片的绘制与图层缓存。 */
+.book-grid.virtual-cards .book-grid-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 168px;
+}
+
+.book-grid.virtual-cards.compact-cards .book-grid-item {
+  contain-intrinsic-size: auto 116px;
 }
 
 .book-grid-item.drop-target :deep(.book-card) {

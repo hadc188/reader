@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, shallowRef, computed } from 'vue'
+import { isTauriRuntime } from '../api/transport'
 import {
   getBookshelfWithCacheInfo,
   getBookGroups,
@@ -412,7 +413,7 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
   }
 
   // ─── Search ───
-  const searchResults = ref<SearchBook[]>([])
+  const searchResults = shallowRef<SearchBook[]>([])
   const isSearching = ref(false)
   const searchKey = ref('')
   const searchScope = ref<'all' | 'group' | 'source'>('all')
@@ -442,6 +443,7 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
    *  应当拿最新结果，而不是先看到一份过期列表。
    *  注意「进阅读页」不走这里 —— 那是临时离开，缓存要留着。 */
   function clearSearch() {
+    const hadSearch = Boolean(searchKey.value) || searchResults.value.length > 0
     searchResults.value = []
     searchKey.value = ''
     isSearching.value = false
@@ -449,6 +451,11 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
     searchGroup.value = ''
     searchSourceUrl.value = ''
     getSearchSessionCache().clear()
+    if (hadSearch && isTauriRuntime()) {
+      void import('@tauri-apps/api/core')
+        .then(({ invoke }) => invoke('trim_app_memory'))
+        .catch(() => undefined)
+    }
   }
 
   const isSearchMode = computed(() => searchKey.value.length > 0)

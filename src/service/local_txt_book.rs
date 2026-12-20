@@ -743,6 +743,13 @@ impl LocalTxtBookService {
             .await
             .remove(&format!("{user_ns}:{book_url}"));
     }
+
+    /// 释放闲置的 TXT 目录索引内存缓存（下次翻章按需重读）。
+    pub async fn trim_caches(&self) {
+        let mut indexes = self.indexes.lock().await;
+        indexes.clear();
+        indexes.shrink_to_fit();
+    }
 }
 
 fn fallback_range(book_url: &str, text: &str) -> Vec<TxtChapterRange> {

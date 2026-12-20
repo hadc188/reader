@@ -46,7 +46,9 @@ fn connect_options(database_url: &str) -> anyhow::Result<SqliteConnectOptions> {
         .synchronous(SqliteSynchronous::Normal)
         // Windows can retain file locks briefly after a writer completes. Wait
         // instead of immediately returning SQLITE_BUSY to the application.
-        .busy_timeout(Duration::from_secs(15)))
+        .busy_timeout(Duration::from_secs(15))
+        // 单用户桌面库体积小，将每条连接默认的 2 MiB 页缓存压到 512 KiB。
+        .pragma("cache_size", "-512"))
 }
 
 pub async fn init_pool(database_url: &str) -> anyhow::Result<SqlitePool> {
@@ -57,7 +59,7 @@ pub async fn init_pool(database_url: &str) -> anyhow::Result<SqlitePool> {
 
     let options = connect_options(database_url)?;
     let pool = SqlitePoolOptions::new()
-        .max_connections(if in_memory { 1 } else { 5 })
+        .max_connections(if in_memory { 1 } else { 3 })
         .connect_with(options)
         .await?;
     let migrator = stable_migrator();
@@ -78,7 +80,9 @@ pub async fn init_pool(database_url: &str) -> anyhow::Result<SqlitePool> {
     }
     let options = connect_options(database_url)?;
     let pool = SqlitePoolOptions::new()
-        .max_connections(5)
+        .min_connections(0)
+        .max_connections(3)
+        .idle_timeout(Duration::from_secs(30))
         .connect_with(options)
         .await?;
     Ok(pool)

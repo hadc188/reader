@@ -4417,6 +4417,7 @@ onMounted(async () => {
     appStore.showToast('已恢复最近阅读的离线章节', 'success')
   }
   appStore.startReadingSession(store.book?.bookUrl, store.book?.name, store.book?.author)
+  void store.ensureChineseConverterLoaded()
   void store.fetchCustomFonts().catch(() => undefined)
   // 「加入书架」入口要判断这本书在不在书架。直接开书进来时书架可能还没拉过，
   // 这里补一次；失败也无所谓 —— 判定会保持 `unknown`，入口不显示。
@@ -4427,6 +4428,10 @@ onMounted(async () => {
   }
   await waitForChapterListReady()
   if (readerViewUnmounted) return
+  if (!store.loading && store.chapters.length && !store.content) {
+    await store.loadChapter(store.currentIndex).catch(() => undefined)
+    if (readerViewUnmounted) return
+  }
   // 直接进入阅读器(含刷新恢复)时正文已经就位, 不会再触发 store.content 的
   // 变化监听 —— 本地 PDF 的页面渲染要在这里补一次。
   void renderPdfPagesIfNeeded()
@@ -4546,6 +4551,12 @@ onUnmounted(() => {
   disposeContinuousReading()
   disposeAutoPlayback()
   store.releaseTTSResources()
+  store.releaseTransientContent()
+  if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    void import('@tauri-apps/api/core')
+      .then(({ invoke }) => invoke('trim_app_memory'))
+      .catch(() => undefined)
+  }
   if (typeof window !== 'undefined' && window.speechSynthesis) {
     window.speechSynthesis.onvoiceschanged = null
   }

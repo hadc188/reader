@@ -32,12 +32,30 @@
       </main>
       <AppBottomNav v-if="showBottomNav" />
     </div>
-    <SettingsDrawer v-model="appStore.showSettingsDrawer" />
-    <SourceManager v-model="appStore.showSourceManager" />
-    <WebdavManager v-model="appStore.showWebdavManager" />
-    <BookmarkManager v-model="appStore.showBookmarkManager" />
-    <TxtTocRuleManager v-model="appStore.showTxtTocRuleManager" />
-    <SettingsReplaceRuleManager v-model="appStore.showReplaceRuleManager" />
+    <SettingsDrawer
+      v-if="settingsDrawerMounted"
+      v-model="appStore.showSettingsDrawer"
+    />
+    <SourceManager
+      v-if="sourceManagerMounted"
+      v-model="appStore.showSourceManager"
+    />
+    <WebdavManager
+      v-if="webdavManagerMounted"
+      v-model="appStore.showWebdavManager"
+    />
+    <BookmarkManager
+      v-if="bookmarkManagerMounted"
+      v-model="appStore.showBookmarkManager"
+    />
+    <TxtTocRuleManager
+      v-if="txtTocManagerMounted"
+      v-model="appStore.showTxtTocRuleManager"
+    />
+    <SettingsReplaceRuleManager
+      v-if="replaceRuleManagerMounted"
+      v-model="appStore.showReplaceRuleManager"
+    />
     <ConfirmDialog />
     <UpdateProgressDialog />
     <ContextMenu />
@@ -62,20 +80,16 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useAppStore } from './stores/app'
+import { useBookshelfStore } from './stores/bookshelf'
 import { useReaderStore } from './stores/reader'
+import { useSourceStore } from './stores/source'
 import AppTopBar from './components/AppTopBar.vue'
 import AppBottomNav from './components/AppBottomNav.vue'
-import SettingsDrawer from './components/SettingsDrawer.vue'
-import SourceManager from './components/SourceManager.vue'
-import WebdavManager from './components/WebdavManager.vue'
-import BookmarkManager from './components/BookmarkManager.vue'
-import TxtTocRuleManager from './components/TxtTocRuleManager.vue'
-import SettingsReplaceRuleManager from './components/SettingsReplaceRuleManager.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
 import UpdateProgressDialog from './components/UpdateProgressDialog.vue'
 import ContextMenu from './components/ContextMenu.vue'
@@ -86,10 +100,41 @@ import { hexColorToRgba } from './utils/readerBackground'
 import { resetFullscreenIntent, toggleAppFullscreen } from './composables/useAppFullscreen'
 import { resolveHotkeyAction, type HotkeyActionId } from './utils/readerHotkeys'
 import { matchesShortcut } from './utils/bossKey'
+import { useDelayedMount } from './utils/delayedMount'
+
+// 管理弹窗按需异步加载，关闭后延迟卸载释放实例。
+const SettingsDrawer = defineAsyncComponent(() => import('./components/SettingsDrawer.vue'))
+const SourceManager = defineAsyncComponent(() => import('./components/SourceManager.vue'))
+const WebdavManager = defineAsyncComponent(() => import('./components/WebdavManager.vue'))
+const BookmarkManager = defineAsyncComponent(() => import('./components/BookmarkManager.vue'))
+const TxtTocRuleManager = defineAsyncComponent(() => import('./components/TxtTocRuleManager.vue'))
+const SettingsReplaceRuleManager = defineAsyncComponent(() => import('./components/SettingsReplaceRuleManager.vue'))
 
 const route = useRoute()
 const appStore = useAppStore()
+const shelfStore = useBookshelfStore()
 const readerStore = useReaderStore()
+const sourceStore = useSourceStore()
+
+const settingsDrawerMounted = useDelayedMount(() => appStore.showSettingsDrawer)
+const sourceManagerMounted = useDelayedMount(() => appStore.showSourceManager)
+const webdavManagerMounted = useDelayedMount(() => appStore.showWebdavManager)
+const bookmarkManagerMounted = useDelayedMount(() => appStore.showBookmarkManager)
+const txtTocManagerMounted = useDelayedMount(() => appStore.showTxtTocRuleManager)
+const replaceRuleManagerMounted = useDelayedMount(() => appStore.showReplaceRuleManager)
+
+// 书源管理关闭且停留在纯书架态时释放书源列表内存。
+watch(sourceManagerMounted, (mounted) => {
+  if (mounted) return
+  if (route.name === 'home' && !shelfStore.isSearchMode) {
+    sourceStore.clearSources()
+    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+      void import('@tauri-apps/api/core')
+        .then(({ invoke }) => invoke('trim_app_memory'))
+        .catch(() => undefined)
+    }
+  }
+})
 
 const showHeader = computed(() => route.name !== 'reader' && !appStore.miniMode)
 const usesCustomChrome = computed(() => !appStore.isWebMode)

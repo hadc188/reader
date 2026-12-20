@@ -349,6 +349,7 @@ watch(
       selectedPaths.value = []
     }
   },
+  { immediate: true },
 )
 
 function close() {

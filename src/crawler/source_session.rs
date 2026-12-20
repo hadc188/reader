@@ -370,12 +370,39 @@ impl SourceSession {
 pub struct SourceHttpContext {
     pub session: Arc<SourceSession>,
     pub client: reqwest::Client,
-    /// 与 `client` 共享同一个 cookie jar, 但**不跟随 3xx**。
-    /// legado 的 `java.get/head/post` 是 `followRedirects(false)` 语义,
-    /// 书源靠读 302 的 `Location` 做两步搜索。见 `http_client::build_source_client_no_redirect`。
-    pub client_no_redirect: reqwest::Client,
+    /// 与 `client` 共享 cookie jar 但不跟随 3xx，按需懒构建。
+    client_no_redirect: Arc<std::sync::OnceLock<reqwest::Client>>,
     pub proxy: Option<String>,
     pub timeout_secs: u64,
+}
+
+impl SourceHttpContext {
+    pub(crate) fn new(
+        session: Arc<SourceSession>,
+        client: reqwest::Client,
+        proxy: Option<String>,
+        timeout_secs: u64,
+    ) -> Self {
+        Self {
+            session,
+            client,
+            client_no_redirect: Arc::new(std::sync::OnceLock::new()),
+            proxy,
+            timeout_secs,
+        }
+    }
+
+    pub fn client_no_redirect(&self) -> anyhow::Result<reqwest::Client> {
+        if let Some(existing) = self.client_no_redirect.get() {
+            return Ok(existing.clone());
+        }
+        let built = crate::crawler::http_client::build_source_client_no_redirect(
+            self.timeout_secs,
+            self.proxy.as_deref(),
+            self.session.cookies.clone(),
+        )?;
+        Ok(self.client_no_redirect.get_or_init(|| built).clone())
+    }
 }
 
 pub(crate) fn write_private_state(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {

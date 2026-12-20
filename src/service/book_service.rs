@@ -1188,6 +1188,24 @@ impl BookService {
         self.http.client()
     }
 
+    /// 裁剪空闲的书源 HTTP 客户端和过期限速记录，释放多源搜索后滞留的 TLS/连接池内存。
+    pub async fn trim_idle_caches(&self) {
+        self.http.trim_idle_caches();
+        let mut states = self.rate_states.write().await;
+        let now = Instant::now();
+        states.retain(|_, state| {
+            state.in_flight
+                || state
+                    .last_start
+                    .is_some_and(|last| now.duration_since(last) < Duration::from_secs(120))
+                || state
+                    .window_starts
+                    .iter()
+                    .any(|ts| now.duration_since(*ts) < Duration::from_secs(120))
+        });
+        states.shrink_to_fit();
+    }
+
     /// 当前生效的 HTTP 代理地址（形如 `http://host:port`）。
     ///
     /// 给不走 `reqwest` 的通道用：Edge 朗读是 WebSocket，连接由 tungstenite 自己建，
@@ -2498,18 +2516,21 @@ impl BookService {
                 Some(spec),
             )
             .await?;
+        let is_cf_challenge = is_cloudflare_challenge(&res);
+        let is_successful = res.is_successful;
+        let status = res.status;
         tracing::debug!("fetch success, body length: {}", res.body.len());
         let books = self
-            .parse_search_books_blocking(user_ns, source, &res.body, &res.url, key, page)
+            .parse_search_books_blocking(user_ns, source, res.body, res.url, key, page)
             .await?;
-        if books.is_empty() && is_cloudflare_challenge(&res) {
+        if books.is_empty() && is_cf_challenge {
             return Err(AppError::BadRequest(
                 "书源站点需要完成 Cloudflare 验证，请完成验证后重试".to_string(),
             ));
         }
-        if books.is_empty() && !res.is_successful {
+        if books.is_empty() && !is_successful {
             return Err(AppError::BadRequest(format!(
-                "书源搜索请求失败（HTTP {}），请检查站点访问状态或网络设置", res.status
+                "书源搜索请求失败（HTTP {}），请检查站点访问状态或网络设置", status
             )));
         }
         tracing::info!("found {} books", books.len());
@@ -2524,27 +2545,32 @@ impl BookService {
     /// 把一个完全正常的源标坏。原实现里 `parser.search_books` 是同步调用, panic 会
     /// 直接终止该检测任务(不产生 outcome、不写库), 这里用 `resume_unwind` 保持同一
     /// 行为 —— `spawn_blocking` 只是把 panic 包成了 `JoinError`, 并非真的"没有结果"。
-    async fn parse_search_books_blocking(&self, user_ns: &str, source: &BookSource, body: &str, url: &str, key: &str, page: i32) -> Result<Vec<SearchBook>, AppError> {
+    async fn parse_search_books_blocking(&self, user_ns: &str, source: &BookSource, body: String, url: String, key: &str, page: i32) -> Result<Vec<SearchBook>, AppError> {
         self.parse_book_list_blocking(user_ns, source, body, url, false, key.to_string(), page)
             .await
             .map(|(books, _browser, _messages)| books)
     }
 
     async fn parse_explore_books_blocking(&self, user_ns: &str, source: &BookSource, body: &str, url: &str, page: i32) -> Result<(Vec<SearchBook>, Option<ShowBrowserRequest>, Vec<String>), AppError> {
-        self.parse_book_list_blocking(user_ns, source, body, url, true, String::new(), page).await
+        self.parse_book_list_blocking(user_ns, source, body.to_string(), url.to_string(), true, String::new(), page).await
     }
 
-    async fn parse_book_list_blocking(&self, user_ns: &str, source: &BookSource, body: &str, url: &str, explore: bool, key: String, page: i32) -> Result<(Vec<SearchBook>, Option<ShowBrowserRequest>, Vec<String>), AppError> {
+    async fn parse_book_list_blocking(&self, user_ns: &str, source: &BookSource, body: String, url: String, explore: bool, key: String, page: i32) -> Result<(Vec<SearchBook>, Option<ShowBrowserRequest>, Vec<String>), AppError> {
         let context = self.http.source_context(user_ns, &source.book_source_url, None).map_err(AppError::Internal)?;
         let parser = self.parser.clone();
-        let (source, body, url) = (source.clone(), body.to_string(), url.to_string());
-        match tokio::task::spawn_blocking(move || crate::parser::js::with_http_context(context, || {
-            take_js_logs();
-            // 清空上次解析残留的浏览器请求。
-            clear_show_browser_request();
-            let books = crate::parser::js::with_search_context(&key, page, || if explore { parser.explore_books(&source, &body, &url) } else { parser.search_books(&source, &body, &url) });
-            (books, take_js_logs(), take_show_browser_request())
-        })).await {
+        let source = source.clone();
+        match tokio::task::spawn_blocking(move || {
+            let outcome = crate::parser::js::with_http_context(context, || {
+                take_js_logs();
+                // 清空上次解析残留的浏览器请求。
+                clear_show_browser_request();
+                let books = crate::parser::js::with_search_context(&key, page, || if explore { parser.explore_books(&source, &body, &url) } else { parser.search_books(&source, &body, &url) });
+                (books, take_js_logs(), take_show_browser_request())
+            });
+            // 搜索/发现列表解析完成后释放当前 blocking 线程的 QuickJS 堆。
+            crate::parser::js::clear_thread_js_context();
+            outcome
+        }).await {
             Ok((books, logs, browser)) => {
                 if books.is_empty() && browser.is_none() {
                     if let Some(error) = first_js_error(&logs) { return Err(AppError::BadRequest(format!("书源解析失败: {error}"))); }
@@ -2910,7 +2936,16 @@ impl BookService {
                 let res = self
                     .fetch_source_url(user_ns, source, &search_url, &source.book_source_url, &kw)
                     .await?;
-                let books = self.parse_search_books_blocking(user_ns, source, &res.body, &res.url, &kw, 1).await?;
+                let books = self
+                    .parse_search_books_blocking(
+                        user_ns,
+                        source,
+                        res.body.clone(),
+                        res.url.clone(),
+                        &kw,
+                        1,
+                    )
+                    .await?;
                 Ok(debug_trace_from(
                     &res,
                     serde_json::to_value(books).unwrap_or_default(),

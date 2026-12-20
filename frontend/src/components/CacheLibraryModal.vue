@@ -859,6 +859,7 @@ watch(
       else if (selectedUrl.value) void loadManifest(selectedUrl.value)
     })
   },
+  { immediate: true },
 )
 
 onUnmounted(() => {

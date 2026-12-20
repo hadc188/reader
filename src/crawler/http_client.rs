@@ -1,9 +1,89 @@
 use reqwest::{Client, NoProxy, Proxy};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use url::Url;
-use std::{collections::HashMap, path::PathBuf};
 use super::source_session::{SourceHttpContext, SourceSession};
+
+/// 书源客户端与会话缓存上限（淘汰后仍保留磁盘 Cookie/State，按需重载）。
+const SOURCE_CLIENT_CACHE_CAP: usize = 32;
+const SOURCE_SESSION_CACHE_CAP: usize = 128;
+const SOURCE_CLIENT_TRIM_KEEP: usize = 8;
+
+struct BoundedLruMap<V> {
+    map: HashMap<String, V>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+impl<V> BoundedLruMap<V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    fn get_cloned(&mut self, key: &str) -> Option<V>
+    where
+        V: Clone,
+    {
+        let value = self.map.get(key)?.clone();
+        self.touch(key);
+        Some(value)
+    }
+
+    fn insert(&mut self, key: String, value: V) {
+        if self.map.insert(key.clone(), value).is_some() {
+            self.touch(&key);
+        } else {
+            self.order.push_back(key);
+            self.evict_to(self.cap);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.map.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
+    }
+
+    fn trim_to(&mut self, keep: usize) {
+        self.evict_to(keep);
+        self.map.shrink_to_fit();
+        self.order.shrink_to_fit();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    fn touch(&mut self, key: &str) {
+        if let Some(pos) = self.order.iter().position(|existing| existing == key) {
+            if let Some(item) = self.order.remove(pos) {
+                self.order.push_back(item);
+            }
+        }
+    }
+
+    fn evict_to(&mut self, limit: usize) {
+        while self.map.len() > limit {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyMode {
@@ -23,8 +103,8 @@ pub struct HttpClient {
     proxy_mode: Arc<RwLock<ProxyMode>>,
     active_proxy: Arc<RwLock<Option<String>>>,
     timeout_secs: u64,
-    source_sessions: Arc<RwLock<HashMap<String, Arc<SourceSession>>>>,
-    source_clients: Arc<RwLock<HashMap<String, Client>>>,
+    source_sessions: Arc<RwLock<BoundedLruMap<Arc<SourceSession>>>>,
+    source_clients: Arc<RwLock<BoundedLruMap<Client>>>,
     source_storage_dir: Arc<RwLock<Option<PathBuf>>>,
 }
 
@@ -40,10 +120,18 @@ impl HttpClient {
             proxy_mode: Arc::new(RwLock::new(proxy_mode)),
             active_proxy: Arc::new(RwLock::new(configured_proxy)),
             timeout_secs,
-            source_sessions: Arc::default(),
-            source_clients: Arc::default(),
+            source_sessions: Arc::new(RwLock::new(BoundedLruMap::new(SOURCE_SESSION_CACHE_CAP))),
+            source_clients: Arc::new(RwLock::new(BoundedLruMap::new(SOURCE_CLIENT_CACHE_CAP))),
             source_storage_dir: Arc::default(),
         })
+    }
+
+    /// 裁剪闲置的书源客户端缓存（如多源搜索结束后调用），释放多余连接池与 TLS 内存。
+    pub fn trim_idle_caches(&self) {
+        self.source_clients
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .trim_to(SOURCE_CLIENT_TRIM_KEEP);
     }
 
     pub fn client(&self) -> Client {
@@ -91,41 +179,33 @@ impl HttpClient {
         let key = format!("{user_ns}::{source_url}");
         let session = {
             let mut sessions = self.source_sessions.write().unwrap_or_else(|e| e.into_inner());
-            sessions.entry(key.clone()).or_insert_with(|| {
+            if let Some(existing) = sessions.get_cloned(&key) {
+                existing
+            } else {
                 let root = self.source_storage_dir.read().unwrap_or_else(|e| e.into_inner());
-                Arc::new(SourceSession::new(user_ns, &source_url, root.as_deref()))
-            }).clone()
+                let created = Arc::new(SourceSession::new(user_ns, &source_url, root.as_deref()));
+                sessions.insert(key.clone(), created.clone());
+                created
+            }
         };
         let client_key = format!("{key}::proxy={}", proxy.as_deref().unwrap_or(""));
-        let mut clients = self.source_clients.write().unwrap_or_else(|e| e.into_inner());
-        let client = match clients.get(&client_key) {
-            Some(client) => client.clone(),
-            None => {
-                let client = build_source_client(self.timeout_secs, proxy.as_deref(), session.cookies.clone())?;
-                clients.insert(client_key.clone(), client.clone());
-                client
+        let client = {
+            let mut clients = self.source_clients.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = clients.get_cloned(&client_key) {
+                existing
+            } else {
+                let created =
+                    build_source_client(self.timeout_secs, proxy.as_deref(), session.cookies.clone())?;
+                clients.insert(client_key, created.clone());
+                created
             }
         };
-        // 不跟随重定向的孪生 client: legado 的 `java.get/head/post` 对应
-        // `Jsoup.connect(...).followRedirects(false)`, 书源靠读 302 的 `Location`
-        // 做两步搜索(先拿 searchid 再拼结果地址)。与上面的 client 共用同一个
-        // cookie jar, 登录态不受影响。按需构建, 只有真正用到才付这份开销。
-        let no_redirect_key = format!("{client_key}::no-redirect");
-        let client_no_redirect = match clients.get(&no_redirect_key) {
-            Some(client) => client.clone(),
-            None => {
-                let client = build_source_client_no_redirect(self.timeout_secs, proxy.as_deref(), session.cookies.clone())?;
-                clients.insert(no_redirect_key, client.clone());
-                client
-            }
-        };
-        Ok(SourceHttpContext {
+        Ok(SourceHttpContext::new(
             session,
             client,
-            client_no_redirect,
             proxy,
-            timeout_secs: self.timeout_secs,
-        })
+            self.timeout_secs,
+        ))
     }
 
     /// 当前是否有代理生效。
@@ -346,6 +426,9 @@ fn build_builder_base(timeout_secs: u64, proxy: Option<&str>) -> anyhow::Result<
         // Cookie，而那一层本来也是明文 HTTP 也照发。
         .danger_accept_invalid_certs(true)
         .danger_accept_invalid_hostnames(true)
+        // 收敛空闲连接池。
+        .pool_max_idle_per_host(4)
+        .pool_idle_timeout(Duration::from_secs(30))
         // 连接阶段：沿用可配置的 `request_timeout_secs`。
         .connect_timeout(Duration::from_secs(timeout_secs.max(1)))
         // 读取阶段：按 legado 的 60s。`timeout` 是 reqwest 的**总**超时，
@@ -581,6 +664,29 @@ mod tests {
 
         let direct = http.source_context("proxy-refresh", source, None).unwrap();
         assert_eq!(direct.proxy, None);
+    }
+
+    #[test]
+    fn source_clients_cache_is_bounded_and_trimmable() {
+        let http = HttpClient::new(5, None).unwrap();
+        for idx in 0..(SOURCE_CLIENT_CACHE_CAP + 10) {
+            let source = format!("https://source-{idx}.example.com");
+            let _ = http.source_context("bounded", &source, None).unwrap();
+        }
+        let len = http
+            .source_clients
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        assert!(len <= SOURCE_CLIENT_CACHE_CAP);
+
+        http.trim_idle_caches();
+        let trimmed = http
+            .source_clients
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        assert!(trimmed <= SOURCE_CLIENT_TRIM_KEEP);
     }
 
     #[cfg(target_os = "windows")]

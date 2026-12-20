@@ -1,10 +1,10 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { ref, shallowRef } from 'vue'
 import { getBookSources } from '../api/source'
 import type { BookSource } from '../types'
 
 export const useSourceStore = defineStore('source', () => {
-  const sources = ref<BookSource[]>([])
+  const sources = shallowRef<BookSource[]>([])
   const loading = ref(false)
   const availabilityVersion = ref(0)
   let loadingTask: Promise<void> | null = null
@@ -92,10 +92,16 @@ export const useSourceStore = defineStore('source', () => {
     return task
   }
 
+  /** 释放书源列表内存（仅在不需要书源的书架空闲态调用）；保留签名基线不影响变更检测。 */
+  function clearSources() {
+    sources.value = []
+  }
+
   return {
     sources,
     loading,
     availabilityVersion,
-    fetchSources
+    fetchSources,
+    clearSources,
   }
 })

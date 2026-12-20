@@ -624,9 +624,27 @@ fn single_url_cache_get(key: &str) -> Option<(String, bool)> {
     }
 }
 
+const SINGLE_URL_CACHE_CAP: usize = 64;
+
 fn single_url_cache_put(key: &str, value: (String, bool)) {
     let mut cache = SINGLE_URL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|_, (_, _, at)| at.elapsed() < SINGLE_URL_CACHE_TTL);
+    if !cache.contains_key(key) && cache.len() >= SINGLE_URL_CACHE_CAP {
+        if let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, (_, _, at))| *at)
+            .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest);
+        }
+    }
     cache.insert(key.to_string(), (value.0, value.1, std::time::Instant::now()));
+}
+
+pub(crate) fn trim_single_url_cache() {
+    let mut cache = SINGLE_URL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|_, (_, _, at)| at.elapsed() < SINGLE_URL_CACHE_TTL);
+    cache.shrink_to_fit();
 }
 
 /// 从源地址里取出待执行的 JS 片段。

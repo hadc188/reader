@@ -103,7 +103,7 @@ export function searchSessionKey(params: {
   return `${keyword}\u0000${scope}\u0000${target}`
 }
 
-export const DEFAULT_SEARCH_SESSION_LIMIT = 8
+export const DEFAULT_SEARCH_SESSION_LIMIT = 3
 /**
  * 搜索结果会话缓存的保质期。
  *

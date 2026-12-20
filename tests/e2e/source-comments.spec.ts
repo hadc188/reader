@@ -78,6 +78,19 @@ test('long paragraphs retain their final bubble, text and inline markup across m
   expect(calls[0].req).toMatchObject({ script: expected.scripts.paragraph, result: expected.rawSources.paragraph })
 })
 
+test('br-separated div chapter splits across pages despite an empty ad placeholder', async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 650 })
+  await page.goto(fixture + '?horizontal=1&ad=1')
+  await expect.poll(() => page.locator('.horizontal-page-content').count()).toBeGreaterThan(2)
+  const expected = await page.evaluate(() => (window as any).__commentsFixture.expectedText)
+  expect(await pageBodyText(page)).toBe(expected)
+  await expect(page.locator('.horizontal-page-content .txtad')).toHaveCount(1)
+  const overflowing = await page.locator('.horizontal-page-content').evaluateAll((pages) => pages
+    .map((page, index) => ({ index, excess: page.scrollHeight - page.clientHeight }))
+    .filter((page) => page.excess > 2))
+  expect(overflowing).toEqual([])
+})
+
 test('every DOM split boundary preserves media exactly once and keeps Unicode text intact', async ({ page }) => {
   await page.goto(fixture)
   await waitForReader(page)

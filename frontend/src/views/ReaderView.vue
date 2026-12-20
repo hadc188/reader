@@ -514,7 +514,8 @@ import {
   readerLandingPageIndexAfterPrevChapter,
   readerPageIndexFromProgress,
 } from '../utils/readerPageIndex'
-import { splitParagraphs, splitParagraphsAroundExisting, splitExistingParagraphsAtBreaks } from '../utils/readerParagraph'
+import { splitParagraphsAroundExisting, splitExistingParagraphsAtBreaks } from '../utils/readerParagraph'
+import { normalizeSourceParagraphBlocks } from '../utils/sourceParagraphBlocks'
 import { resolveReaderBackground } from '../utils/readerColor'
 import { canAddCurrentBookToShelf, resolveShelfMembership } from '../utils/readerShelf'
 import { resetFullscreenIntent, toggleAppFullscreen } from '../composables/useAppFullscreen'
@@ -829,7 +830,7 @@ function openSourceBrowserPanel(request: ShowBrowserRequest) {
   // 漏一处就是白屏，因此这类请求直接开窗口。
   if (request.externalWindow) {
     // 带上书源地址：独立窗口据此套用书源 UA、按移动/桌面选尺寸、注入 Cookie。
-    // 缺了它，移动端 H5 页面（如番茄登录页）会按桌面宽度渲染，显示不全且滑不动。
+    // 缺了它，移动端 H5 页面会按桌面宽度渲染，显示不全且滑不动。
     // `awaitPanelId` 非空时表示脚本正在等这个窗口关闭，关窗要唤醒它。
     void openExternalWindow(
       request.url,
@@ -1419,8 +1420,12 @@ function formatChapterHtml(rawText: string) {
       spacingEm: config.value.paragraphSpacing,
       firstLineIndent: config.value.firstLineIndent,
     })
-    // div/section 逐段排版的书源: 分段器不会动这类结构, 在这里补段距与缩进。
-    applyParagraphSpacingToLeafBlocks(wrapper)
+    // div/section 逐段排版的书源: 按块级边界切分行内流并重组成 <p>,
+    // 让滚动与横向分页使用同一份段落结构(空广告占位 div 不能阻断整章拆分)。
+    normalizeSourceParagraphBlocks(wrapper, {
+      spacingEm: config.value.paragraphSpacing,
+      firstLineIndent: config.value.firstLineIndent,
+    })
   } else {
     wrapper.innerHTML = text
       .split(/\n/)
@@ -2148,47 +2153,6 @@ const PARAGRAPH_BLOCK_DESCENDANT_SELECTOR = [
   'table', 'thead', 'tbody', 'tr', 'td', 'th',
   'ul', 'ol', 'li', 'pre', 'figure', 'figcaption', 'hr',
 ].join(', ')
-
-/** 给书源正文的「叶级块」补段落间距和首行缩进。
- *
- *  背景: 上面的 <p> 循环只认 `<p>`; splitParagraphsAroundExisting 遇到含
- *  div/table 的片段会返回 null, 调用方原样保留结构。readerParagraph 的注释写的
- *  「退回只补 margin、不动结构」原本由 applyParagraphSpacingToBlockChildren
- *  承担, 97954fc 换成分段器时把它删了 —— 于是 div 分段的书源调段距完全没反应。
- *  这里把兜底补回来。
- *
- *  只处理叶级块: 外层容器的高度已经由子块撑开, 再补 margin 会凭空多出一段。
- *  块内若还有 <br>, 优先按书源同样的规则拆成 <p>(拆不动再退回只补 margin),
- *  这样 `<div>甲<br>乙</div>` 这种源也能逐段生效。 */
-function applyParagraphSpacingToLeafBlocks(root: HTMLElement) {
-  const options = {
-    spacingEm: config.value.paragraphSpacing,
-    firstLineIndent: config.value.firstLineIndent,
-  }
-  root.querySelectorAll<HTMLElement>('div, section, article, blockquote, center').forEach((block) => {
-    if (!SOURCE_PARAGRAPH_BLOCK_TAGS.has(block.tagName)) return
-    if (!(block.textContent || '').trim()) return
-    if (block.querySelector(PARAGRAPH_BLOCK_DESCENDANT_SELECTOR)) return
-
-    // 块内 <br> 是显式分段信号: 拆成独立 <p>, 间距/缩进才能逐段生效。
-    // splitParagraphs 只认可安全的行内结构, 遇到表格之类会返回 null。
-    if (block.querySelector('br')) {
-      const split = splitParagraphs(block.innerHTML, options)
-      if (split !== null) {
-        block.innerHTML = split
-        return
-      }
-    }
-
-    block.style.marginTop = '0'
-    block.style.marginBottom = `${options.spacingEm}em`
-    // 块级段落不走分页器的 normalizeParagraphHtml(它只认 <p>), 分页测量容器又
-    // 在 .chapter-text 作用域外; 缩进必须写成内联, 实际页和测量端才一致。
-    // 关闭时不强行抹掉源里自带的行内缩进, 与 <p> 的行为保持一致。
-    if (options.firstLineIndent) block.style.textIndent = '2em'
-    block.classList.toggle(READER_INDENT_CLASS, options.firstLineIndent)
-  })
-}
 
 function normalizeSourceTypography(root: HTMLElement) {
   root.querySelectorAll('style, link[rel="stylesheet"]').forEach((element) => element.remove())
@@ -5511,8 +5475,8 @@ watch(
   background: transparent !important;
 }
 
-/* 书源正文的段首缩进。类只打在 <p> 和 div/section 叶级段落上(见
- * applyParagraphSpacingToLeafBlocks), 不限定标签, div 分段的书源才能同样缩进。 */
+/* 书源正文的段首缩进。类打在 <p> 上(见 normalizeSourceParagraphBlocks),
+ * 不限定标签, 保持与 p 段落一致的缩进行为。 */
 :deep(.chapter-text .reader-indent) {
   text-indent: 2em !important;
 }

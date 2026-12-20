@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import SOURCE from '../views/ReaderView.vue?raw'
 import PAGING_SOURCE from '../composables/useHorizontalPaging.ts?raw'
+import HELPER from './sourceParagraphBlocks.ts?raw'
 
 /**
  * 回归护栏: 段落间距(#61)。
@@ -16,8 +17,8 @@ import PAGING_SOURCE from '../composables/useHorizontalPaging.ts?raw'
  *   - EPUB 用 CSS 变量 `--p-spacing` 压过原书 p 规则(参考手机端
  *     EpubDirectDocumentBuilder 的 `:where(p){margin-top:0;margin-bottom:…}`);
  *     左右分页在 buildHorizontalBlocks 里给每个 p 写内联 margin。
- *   - 书源里的 div/section 叶级块由 applyParagraphSpacingToLeafBlocks 补 margin;
- *     块内 `<br>` 会先尝试重组成 <p>。
+ *   - 书源里的 div/section 容器由 normalizeSourceParagraphBlocks 递归处理:
+ *     块级元素之间(包括空广告占位 div)的行内文字按 `<br>` 重组成 <p>。
  *   - 测量容器不在 Vue scoped 作用域内, 分页端必须用内联 margin, 保证测量
  *     与实际渲染同一份几何。
  */
@@ -40,22 +41,23 @@ describe('段落间距', () => {
     )
   })
 
-  it('fills spacing for leaf div/section paragraphs from book sources', () => {
-    expect(SOURCE).toMatch(/function applyParagraphSpacingToLeafBlocks/)
-    expect(SOURCE).toMatch(/applyParagraphSpacingToLeafBlocks\(wrapper\)/)
-    expect(SOURCE).toMatch(/block\.querySelector\(PARAGRAPH_BLOCK_DESCENDANT_SELECTOR\)/)
+  it('normalizes div/section source blocks into spaced paragraphs', () => {
+    expect(SOURCE).toMatch(/import \{ normalizeSourceParagraphBlocks \}/)
+    expect(SOURCE).toMatch(/normalizeSourceParagraphBlocks\(wrapper, \{/)
   })
 
-  it('splits <br> lines inside a leaf block before falling back to a block margin', () => {
-    expect(SOURCE).toMatch(/if \(block\.querySelector\('br'\)\) \{[\s\S]*?splitParagraphs\(block\.innerHTML, options\)/)
+  it('splits <br> lines inside a block while ignoring nested empty ad placeholders', () => {
+    expect(HELPER).toMatch(/function replaceInlineRun/)
+    expect(HELPER).toMatch(/splitParagraphs\(source\.innerHTML, options\)/)
+    expect(HELPER).toMatch(/BLOCK_BOUNDARY_TAGS/)
   })
 
   it('lets div-based paragraphs share the source indent class', () => {
     expect(SOURCE).toMatch(/\.chapter-text \.reader-indent/)
     expect(SOURCE).not.toMatch(/\.chapter-text p\.reader-indent/)
-    // 分页器的 normalizeParagraphHtml 只认 <p>, 测量容器又在 .chapter-text 作用域外,
-    // 块级段落的缩进必须同时写内联, 实际页与测量端才能用同一份几何。
-    expect(SOURCE).toMatch(/if \(options\.firstLineIndent\) block\.style\.textIndent = '2em'/)
+    // 分段后都是 <p>, 分页器的 normalizeParagraphHtml 会把类转成内联缩进,
+    // 测量容器在 .chapter-text 作用域外也能用同一份几何。
+    expect(PAGING_SOURCE).toMatch(/styleObj\['text-indent'\] = '2em'/)
   })
 
   it('forces first-line indent on local EPUB prose, not just when paging', () => {

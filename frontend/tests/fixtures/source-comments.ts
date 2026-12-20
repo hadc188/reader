@@ -10,6 +10,7 @@ import '../../src/styles/global.css'
 
 const params = new URLSearchParams(location.search)
 const long = params.has('long')
+const adPlaceholder = params.has('ad')
 const sourceUrl = 'https://source.example.test'
 const bookUrl = sourceUrl + '/book/1'
 const chapterUrl = sourceUrl + '/chapter/1'
@@ -39,10 +40,19 @@ const rawSources = {
 const passage = long
   ? '<em>' + '这是跨页正文，标点和顺序都应保留。'.repeat(95) + '</em><strong>' + '后半段继续阅读。'.repeat(60) + '</strong>'
   : '第一段正文。'
-const rawHtml = '<p style="margin-top:0;margin-bottom:.2em">' + passage + '<img src="' + rawSources.paragraph + '"></p>'
-  + '<p><img src="' + rawSources.god + '"></p>'
-  + (params.has('remote') ? '<p>' + '继续查看这一章的讨论。'.repeat(10) + '</p>' : '')
-  + '\n<img src="' + rawSources.chapter + '">'
+const adParagraphs = Array.from({ length: 36 }, (_, index) =>
+  `第${index + 1}段正文用于验证左右分页，文字必须逐字保留并完整换页。`,
+)
+const rawHtml = adPlaceholder
+  ? '<div id="txtcontent">'
+    + adParagraphs.slice(0, 18).map((text) => `${text}<br><br>`).join('')
+    + '<div class="txtad"></div>'
+    + adParagraphs.slice(18).map((text) => `${text}<br><br>`).join('')
+    + '</div>'
+  : '<p style="margin-top:0;margin-bottom:.2em">' + passage + '<img src="' + rawSources.paragraph + '"></p>'
+    + '<p><img src="' + rawSources.god + '"></p>'
+    + (params.has('remote') ? '<p>' + '继续查看这一章的讨论。'.repeat(10) + '</p>' : '')
+    + '\n<img src="' + rawSources.chapter + '">'
 const expected = document.createElement('div')
 expected.innerHTML = repairSourceImageHtml(rawHtml)
 

@@ -260,14 +260,19 @@ describe('toSandboxRuleStep', () => {
     }
   })
 
-  it('字面量规则被转义成正则，保证后端与前端结果一致', () => {
+  it('字面量规则转成渲染文本正则，前后端结果一致', () => {
     const result = toSandboxRuleStep('a.b', false, '$100')
     expect(result.ok).toBe(true)
     if (result.ok) {
-      expect(result.step.pattern).toBe('a\\.b')
       expect(result.step.flags).toBe('g')
-      // 字面量的 $ 必须转义，否则会被当成替换占位符
       expect(result.step.replacement).toBe('$$100')
+      const re = new RegExp(result.step.pattern, result.step.flags)
+      expect('a.b X axb'.replace(re, result.step.replacement)).toBe('$100 X axb')
+      const compiled = compileReplaceRule('a.b', false, '$100')
+      expect(compiled.kind).toBe('literal')
+      if (compiled.kind === 'literal') {
+        expect(result.step.pattern).toBe(compiled.regex.source)
+      }
     }
   })
 

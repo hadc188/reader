@@ -21,6 +21,8 @@
  * 但永远匹配不到正文，用户只会看到「规则导入了却没效果」。宁可判成「无法执行」。
  */
 
+import { buildRenderedLiteralSource } from './replaceRuleMatch'
+
 /** Java 的水平空白，展开成字符类**内容**（不带外层方括号，由调用方按上下文补）。 */
 const HORIZONTAL_SPACE = ' \\t\\u00a0\\u1680\\u2000-\\u200a\\u202f\\u205f\\u3000'
 
@@ -142,7 +144,11 @@ function expandShorthandClasses(pattern: string): string {
 
 export type CompiledReplaceRule =
   | { kind: 'regex'; regex: RegExp; replacement: string }
-  | { kind: 'literal'; needle: string; replacement: string }
+  /**
+   * 字面量规则：`needle` 供标题净化按纯文本替换，`regex` 用于正文的渲染文本匹配
+   * （见 `replaceRuleMatch.ts`）。
+   */
+  | { kind: 'literal'; needle: string; regex: RegExp; replacement: string }
   /**
    * `@js:` 脚本替换：不能在前端执行（会拿到 DOM 与 IPC），要交给后端 rquickjs 沙盒。
    * 这里只做 Java→JS 正则转换，把可送后端的三元组准备好。
@@ -181,10 +187,22 @@ export function compileReplaceRule(
     // 要求原样插入，所以把 `$` 转义掉。
     // 注意必须用**函数形式**：`replaceAll('$', '$$')` 里的 `$$` 自身会被当成转义，
     // 等于什么都没做（实测结果仍是 `$100`）。
+    const literalReplacement = replacement.replaceAll('$', () => '$$')
+    // 字面量 pattern 是渲染文本，用渲染文本正则匹配原始正文。
+    let regex: RegExp
+    try {
+      regex = new RegExp(buildRenderedLiteralSource(pattern), 'g')
+    } catch (error) {
+      return {
+        kind: 'error',
+        error: (error as Error).message.replace(/^Invalid regular expression:\s*/, ''),
+      }
+    }
     return {
       kind: 'literal',
       needle: pattern,
-      replacement: replacement.replaceAll('$', () => '$$'),
+      regex,
+      replacement: literalReplacement,
     }
   }
 
@@ -373,17 +391,9 @@ export interface SandboxRuleStep {
 
 export type SandboxStepResult = { ok: true; step: SandboxRuleStep } | { ok: false; error: string }
 
-/** 把字面量串转成等价正则源，让后端可以统一用 `RegExp` 处理。 */
-function escapeRegExpSource(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
 /**
- * 把一条规则编译成"可以整批发给 Rust 沙盒"的形式。
- *
- * 之所以不直接复用 `compileReplaceRule` 的结果：后端需要的是 `RegExp` 能直接吃的
- * pattern/flags，而前端 `literal` 分支返回的是原始 needle（`replaceAll` 用）。这里把
- * 字面量转义成等价正则，保证两条路径对同一条规则的处理结果一致。
+ * 把一条规则编译成发给 Rust 沙盒的形式。
+ * 字面量与 `compileReplaceRule` 共用 `buildRenderedLiteralSource`，保证两条路径一致。
  */
 export function toSandboxRuleStep(
   pattern: string,
@@ -413,7 +423,7 @@ export function toSandboxRuleStep(
     return {
       ok: true,
       step: {
-        pattern: escapeRegExpSource(pattern),
+        pattern: buildRenderedLiteralSource(pattern),
         flags: 'g',
         // 同 `compileReplaceRule`：必须用函数形式转义，否则 `$$` 会被再解释一次。
         replacement: replacement.replaceAll('$', () => '$$'),

@@ -1410,11 +1410,8 @@ export const useReaderStore = defineStore('reader', () => {
       }
       if (compiled.kind === 'script') continue
       try {
-        if (compiled.kind === 'regex') {
-          result = result.replace(compiled.regex, compiled.replacement)
-        } else {
-          result = result.replaceAll(compiled.needle, compiled.replacement)
-        }
+        // 字面量规则同样用预编译的渲染文本正则匹配原始正文。
+        result = result.replace(compiled.regex, compiled.replacement)
       } catch (e) {
         if (failures) failures[rule.name] = (e as Error).message
         console.error(`Failed to apply rule: ${rule.name}`, e)

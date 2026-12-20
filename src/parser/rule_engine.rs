@@ -8,7 +8,7 @@ use crate::parser::{
     jsonpath,
     rule_analyzer::split_top_level,
 };
-use crate::util::text::{apply_regex_replace, normalize_source_url};
+use crate::util::text::{apply_regex_replace, format_book_intro, format_search_intro, normalize_source_url};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -1036,7 +1036,8 @@ impl RuleEngine {
             let intro = rule
                 .intro
                 .as_ref()
-                .and_then(|r| eval_field_html(r, &el, base_url));
+                .and_then(|r| eval_field_html(r, &el, base_url))
+                .and_then(|raw| format_search_intro(&raw));
             let kind = rule
                 .kind
                 .as_ref()
@@ -1098,7 +1099,8 @@ impl RuleEngine {
                 capture_rule_value(rule.book_url.as_deref(), &captures).unwrap_or_default();
             let cover_url = capture_rule_value(rule.cover_url.as_deref(), &captures)
                 .map(|u| resolve_url(base_url, &u));
-            let intro = capture_rule_value(rule.intro.as_deref(), &captures);
+            let intro = capture_rule_value(rule.intro.as_deref(), &captures)
+                .and_then(|raw| format_search_intro(&raw));
             let kind = capture_rule_value(rule.kind.as_deref(), &captures);
             let last_chapter = capture_rule_value(rule.last_chapter.as_deref(), &captures);
             let update_time = capture_rule_value(rule.update_time.as_deref(), &captures);
@@ -1264,7 +1266,8 @@ impl RuleEngine {
             let intro = rule
                 .intro
                 .as_ref()
-                .and_then(|r| eval_field_html(r, &el, base_url));
+                .and_then(|r| eval_field_html(r, &el, base_url))
+                .and_then(|raw| format_search_intro(&raw));
             let kind = rule
                 .kind
                 .as_ref()
@@ -1327,7 +1330,8 @@ impl RuleEngine {
             let book_url = eval_field_xpath(rule.book_url.as_deref().unwrap_or(""), item, base_url);
             let cover_url =
                 eval_field_xpath(rule.cover_url.as_deref().unwrap_or(""), item, base_url);
-            let intro = eval_field_xpath(rule.intro.as_deref().unwrap_or(""), item, base_url);
+            let intro = eval_field_xpath(rule.intro.as_deref().unwrap_or(""), item, base_url)
+                .and_then(|raw| format_search_intro(&raw));
             let kind = eval_field_xpath(rule.kind.as_deref().unwrap_or(""), item, base_url);
             let last_chapter =
                 eval_field_xpath(rule.last_chapter.as_deref().unwrap_or(""), item, base_url);
@@ -1373,7 +1377,8 @@ impl RuleEngine {
             let book_url = eval_field_json(rule.book_url.as_deref().unwrap_or(""), &item, base_url);
             let cover_url =
                 eval_field_json(rule.cover_url.as_deref().unwrap_or(""), &item, base_url);
-            let intro = eval_field_json(rule.intro.as_deref().unwrap_or(""), &item, base_url);
+            let intro = eval_field_json(rule.intro.as_deref().unwrap_or(""), &item, base_url)
+                .and_then(|raw| format_search_intro(&raw));
             let kind = eval_field_json(rule.kind.as_deref().unwrap_or(""), &item, base_url);
             let last_chapter =
                 eval_field_json(rule.last_chapter.as_deref().unwrap_or(""), &item, base_url);
@@ -1431,7 +1436,7 @@ fn parse_book_info_html(
 
     let name = field(rule.name.as_ref()).unwrap_or_default();
     let author = field(rule.author.as_ref()).unwrap_or_default();
-    let intro = field(rule.intro.as_ref());
+    let intro = field(rule.intro.as_ref()).and_then(|raw| format_book_intro(&raw));
     let kind = field(rule.kind.as_ref());
     let last_chapter = field(rule.last_chapter.as_ref());
     let update_time = field(rule.update_time.as_ref());
@@ -1494,7 +1499,8 @@ fn parse_book_info_xpath(
         eval_field_xpath_with_ctx(rule.author.as_deref().unwrap_or(""), scope, base_url, ctx)
             .unwrap_or_default();
     let intro =
-        eval_field_xpath_with_ctx(rule.intro.as_deref().unwrap_or(""), scope, base_url, ctx);
+        eval_field_xpath_with_ctx(rule.intro.as_deref().unwrap_or(""), scope, base_url, ctx)
+            .and_then(|raw| format_book_intro(&raw));
     let kind = eval_field_xpath_with_ctx(rule.kind.as_deref().unwrap_or(""), scope, base_url, ctx);
     let last_chapter = eval_field_xpath_with_ctx(
         rule.last_chapter.as_deref().unwrap_or(""),
@@ -1573,7 +1579,8 @@ fn parse_book_info_json(
         eval_field_json_with_ctx(rule.author.as_deref().unwrap_or(""), &scope, base_url, ctx)
             .unwrap_or_default();
     let intro =
-        eval_field_json_with_ctx(rule.intro.as_deref().unwrap_or(""), &scope, base_url, ctx);
+        eval_field_json_with_ctx(rule.intro.as_deref().unwrap_or(""), &scope, base_url, ctx)
+            .and_then(|raw| format_book_intro(&raw));
     let kind = eval_field_json_with_ctx(rule.kind.as_deref().unwrap_or(""), &scope, base_url, ctx);
     let last_chapter = eval_field_json_with_ctx(
         rule.last_chapter.as_deref().unwrap_or(""),
@@ -4400,7 +4407,8 @@ fn build_search_book_from_json(
         item,
         base_url,
         &mut ctx,
-    );
+    )
+    .and_then(|raw| format_search_intro(&raw));
     let kind =
         eval_field_json_with_ctx(rule.kind.as_deref().unwrap_or(""), item, base_url, &mut ctx);
     let last_chapter = eval_field_json_with_ctx(
@@ -4538,6 +4546,111 @@ mod tests {
         assert_eq!(books[0].intro.as_deref(), Some("简介"));
         assert_eq!(books[0].kind, None, "空规则不能返回元素 HTML");
         assert_eq!(books[0].update_time, None, "空规则不能返回元素 HTML");
+    }
+
+    #[test]
+    fn test_search_intro_html_is_formatted_like_legado() {
+        let engine = RuleEngine::new().unwrap();
+        let source = BookSource {
+            book_source_name: "Test".to_string(),
+            book_source_url: "https://source.example".to_string(),
+            rule_search: Some(SearchRule {
+                book_list: Some("class.item".to_string()),
+                name: Some("class.name@text".to_string()),
+                intro: Some("class.intro@html".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let body = r#"<html><body>
+            <div class="item"><span class="name">书名</span>
+                <div class="intro"><p>第一段</p><br><p>第二段</p></div>
+            </div>
+        </body></html>"#;
+        let books = engine.search_books(&source, body, "https://source.example/search");
+        assert_eq!(books.len(), 1);
+        assert_eq!(books[0].intro.as_deref(), Some("　　第一段\n　　第二段"));
+    }
+
+    #[test]
+    fn test_search_json_intro_html_is_flattened_even_with_usehtml() {
+        let engine = RuleEngine::new().unwrap();
+        let source = BookSource {
+            book_source_name: "JSON".to_string(),
+            book_source_url: "https://source.example".to_string(),
+            rule_search: Some(SearchRule {
+                book_list: Some("$.data".to_string()),
+                name: Some("$.name".to_string()),
+                intro: Some("$.intro".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let body = r#"{"data":[{"name":"书名","intro":"<usehtml><b>摘要</b><br>下一行</usehtml>"}]}"#;
+        let books = engine.search_books(&source, body, "https://source.example/api");
+        assert_eq!(books.len(), 1);
+        assert_eq!(books[0].intro.as_deref(), Some("摘要\n　　下一行"));
+    }
+
+    #[test]
+    fn test_book_info_intro_html_is_formatted_but_rich_markers_preserved() {
+        let engine = RuleEngine::new().unwrap();
+        let html_source = BookSource {
+            book_source_name: "HTML".to_string(),
+            book_source_url: "https://source.example".to_string(),
+            rule_book_info: Some(BookInfoRule {
+                name: Some("class.name@text".to_string()),
+                intro: Some("class.intro@html".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let html_body = r#"<div class="name">书名</div>
+            <div class="intro"><span>甲</span><br/><span>乙</span></div>"#;
+        let book = engine.book_info(
+            &html_source,
+            html_body,
+            "https://source.example/1",
+            "https://source.example/1",
+        );
+        assert_eq!(book.intro.as_deref(), Some("　　甲\n　　乙"));
+
+        let json_source = BookSource {
+            book_source_name: "JSON".to_string(),
+            book_source_url: "https://source.example".to_string(),
+            rule_book_info: Some(BookInfoRule {
+                name: Some("$.name".to_string()),
+                intro: Some("$.intro".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let json_body = r#"{"name":"书名","intro":"  <usehtml><b>富文本</b><br>下一行</usehtml>"}"#;
+        let book = engine.book_info(
+            &json_source,
+            json_body,
+            "https://source.example/1",
+            "https://source.example/1",
+        );
+        assert_eq!(book.intro.as_deref(), Some("<usehtml><b>富文本</b><br>下一行</usehtml>"));
+    }
+
+    #[test]
+    fn test_book_info_intro_regex_br_replacement_is_cleaned() {
+        let engine = RuleEngine::new().unwrap();
+        let source = BookSource {
+            book_source_name: "JSON".to_string(),
+            book_source_url: "https://source.example".to_string(),
+            rule_book_info: Some(BookInfoRule {
+                name: Some("$.name".to_string()),
+                intro: Some("$.remark##(^|[。！？]+[”」）】]?)##$1<br>".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let body = r#"{"name":"示例书名","remark":"第一句。第二句！"}"#;
+        let book = engine.book_info(&source, body, "https://source.example/1", "https://source.example/1");
+        assert_eq!(book.intro.as_deref(), Some("　　第一句。\n　　第二句！"));
     }
 
     #[test]

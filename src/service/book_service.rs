@@ -4450,6 +4450,7 @@ impl BookService {
 
     pub async fn save_book(&self, user_ns: &str, mut book: Book) -> Result<Book, AppError> {
         sanitize_book_urls(&mut book);
+        normalize_legacy_intro_fields(&mut book);
         if book.origin.trim().is_empty() {
             return Err(AppError::BadRequest("missing origin".to_string()));
         }
@@ -4491,6 +4492,7 @@ impl BookService {
         let mut saved = Vec::with_capacity(books.len());
         for mut book in books {
             sanitize_book_urls(&mut book);
+            normalize_legacy_intro_fields(&mut book);
             if book.origin.trim().is_empty() {
                 return Err(AppError::BadRequest("missing origin".to_string()));
             }
@@ -4566,6 +4568,7 @@ impl BookService {
         let mut normalized = Vec::with_capacity(books.len());
         for mut book in books {
             sanitize_book_urls(&mut book);
+            normalize_legacy_intro_fields(&mut book);
             if book.origin.trim().is_empty() {
                 return Err(AppError::BadRequest("missing origin".to_string()));
             }
@@ -5951,6 +5954,7 @@ impl BookService {
         for book in &mut list {
             sanitize_book_urls(book);
             apply_book_read_config_override(book);
+            normalize_legacy_intro_fields(book);
         }
         Ok(list)
     }
@@ -6883,6 +6887,43 @@ fn sanitize_book_urls(book: &mut Book) {
     // 就再也命中不了 —— 表现正是「搜索时有封面, 加入书架后没封面」。
     if let Some(cover_url) = &book.cover_url {
         book.cover_url = Some(normalize_source_url(cover_url));
+    }
+}
+
+/// 清理旧书架数据里残留的 HTML 简介；用户自定义过的简介不动。
+fn normalize_legacy_intro_fields(book: &mut Book) {
+    use crate::util::text::format_book_intro;
+
+    let normalize_non_empty = |raw: String| -> Option<String> {
+        if raw.is_empty() {
+            None
+        } else {
+            format_book_intro(&raw)
+        }
+    };
+
+    let intro_is_custom = matches!(
+        (&book.original_intro, &book.intro),
+        (Some(original), Some(current)) if current != original
+    );
+    if !intro_is_custom {
+        if let Some(raw) = book.intro.take() {
+            book.intro = normalize_non_empty(raw);
+        }
+    }
+    if let Some(original) = book.original_intro.take() {
+        book.original_intro = Some(if original.is_empty() {
+            String::new()
+        } else {
+            format_book_intro(&original).unwrap_or_default()
+        });
+    }
+    if let Some(candidates) = &mut book.source_candidates {
+        for candidate in candidates.iter_mut() {
+            if let Some(raw) = candidate.intro.take() {
+                candidate.intro = normalize_non_empty(raw);
+            }
+        }
     }
 }
 
@@ -8054,6 +8095,90 @@ mod tests {
             storage_dir.to_str().unwrap(),
         );
         (service, storage_dir)
+    }
+
+    #[tokio::test]
+    async fn legacy_intro_html_is_cleaned_on_read_and_save() {
+        let (service, storage_dir) = cover_test_service("legacy-html");
+        let legacy = Book {
+            book_url: "https://legacy.example.com/book/1".to_string(),
+            name: "旧书".to_string(),
+            author: "作者".to_string(),
+            origin: "https://legacy.example.com".to_string(),
+            intro: Some("<br>第一句<br>第二句".to_string()),
+            source_candidates: Some(vec![crate::model::search::SearchBook {
+                origin: "https://legacy.example.com".to_string(),
+                book_url: "https://legacy.example.com/book/1".to_string(),
+                name: "旧书".to_string(),
+                author: "作者".to_string(),
+                intro: Some("<p>候选简介</p>".to_string()),
+                ..Default::default()
+            }]),
+            ..Book::default()
+        };
+        let custom = Book {
+            book_url: "https://custom.example.com/book/1".to_string(),
+            name: "自定义".to_string(),
+            author: "作者".to_string(),
+            origin: "https://custom.example.com".to_string(),
+            original_intro: Some("原始<br>简介".to_string()),
+            intro: Some("我改过的简介".to_string()),
+            ..Book::default()
+        };
+        let empty_original = Book {
+            book_url: "https://empty.example.com/book/1".to_string(),
+            name: "空原始值".to_string(),
+            author: "作者".to_string(),
+            origin: "https://empty.example.com".to_string(),
+            original_intro: Some(String::new()),
+            intro: None,
+            ..Book::default()
+        };
+        service
+            .write_bookshelf("default", &vec![legacy, custom, empty_original])
+            .await
+            .unwrap();
+
+        let list = service.read_bookshelf("default").await.unwrap();
+        assert_eq!(
+            list[0].intro.as_deref(),
+            Some("　　第一句\n　　第二句"),
+            "旧的 HTML 简介读取时应被清理"
+        );
+        assert_eq!(
+            list[0].source_candidates.as_ref().unwrap()[0].intro.as_deref(),
+            Some("　　候选简介"),
+            "候选源简介也应清理"
+        );
+        assert_eq!(
+            list[1].intro.as_deref(),
+            Some("我改过的简介"),
+            "用户改过的简介不能被动"
+        );
+        assert_eq!(
+            list[1].original_intro.as_deref(),
+            Some("原始\n　　简介"),
+            "「还原」用的原始简介同样应是干净文本"
+        );
+        assert_eq!(
+            list[2].original_intro.as_deref(),
+            Some(""),
+            "Some(\"\") 表示记录过空原始值，不能归一成 None"
+        );
+
+        // save_book 直接提交带标签的简介时也要先清理。
+        let incoming = Book {
+            book_url: "https://save.example.com/book/1".to_string(),
+            name: "保存".to_string(),
+            author: "作者".to_string(),
+            origin: "https://save.example.com".to_string(),
+            intro: Some("<div>保存前</div><div>清理</div>".to_string()),
+            ..Book::default()
+        };
+        let saved = service.save_book("default", incoming).await.unwrap();
+        assert_eq!(saved.intro.as_deref(), Some("　　保存前\n　　清理"));
+
+        let _ = tokio::fs::remove_dir_all(&storage_dir).await;
     }
 
     #[tokio::test]

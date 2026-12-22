@@ -166,12 +166,11 @@ fn legado_to_css(selector: &str) -> String {
     // Handle special "class." prefix - multiple classes separated by space
     if selector.starts_with("class.") {
         let rest = &selector[6..];
-        let classes: Vec<&str> = rest.split_whitespace().collect();
-        if classes.len() > 1 {
+        let classes: Vec<String> = rest.split_whitespace().map(escape_css_ident).collect();
+        if !classes.is_empty() {
             return format!(".{}", classes.join("."));
-        } else {
-            return format!(".{}", rest.trim());
         }
+        return selector.to_string();
     }
 
     // Handle id. prefix
@@ -194,6 +193,33 @@ fn legado_to_css(selector: &str) -> String {
     }
 
     selector.to_string()
+}
+
+/// CSS.escape() 等价的 CSS 标识符转义（class 名可能含 `:`、`/` 等字符）。
+fn escape_css_ident(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 8);
+    for (idx, ch) in value.chars().enumerate() {
+        let cp = ch as u32;
+        if cp == 0 {
+            out.push('\u{FFFD}');
+        } else if cp >= 0x80 || ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            if (idx == 0 && ch.is_ascii_digit())
+                || (idx == 1 && value.starts_with('-') && ch.is_ascii_digit())
+            {
+                out.push('\\');
+                out.push_str(&format!("{:x} ", cp));
+            } else {
+                out.push(ch);
+            }
+        } else if cp <= 0x1F || cp == 0x7F {
+            out.push('\\');
+            out.push_str(&format!("{:x} ", cp));
+        } else {
+            out.push('\\');
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn parse_selector_with_index(selector: &str) -> ParsedSelector {
@@ -453,6 +479,16 @@ fn split_jsoup_pseudos(selector: &str) -> Option<(String, Vec<JsoupFilter>)> {
                 base.push(ch);
                 i += ch.len_utf8();
             }
+            continue;
+        }
+        // 跳过 CSS 转义序列（如 `md\:first`），不要当成 JSoup 伪类。
+        if bytes[i] == b'\\' && i + 1 < selector.len() {
+            let ch = selector[i..].chars().next().unwrap();
+            base.push(ch);
+            i += ch.len_utf8();
+            let ch = selector[i..].chars().next().unwrap();
+            base.push(ch);
+            i += ch.len_utf8();
             continue;
         }
         if bytes[i] != b':' {
@@ -1791,6 +1827,41 @@ mod tests {
         assert_eq!(legado_to_css("class.test"), ".test");
         assert_eq!(legado_to_css("id.main"), "#main");
         assert_eq!(legado_to_css("tag.div"), "div");
+    }
+
+    #[test]
+    fn test_legado_to_css_escapes_tailwind_class_names() {
+        assert_eq!(
+            legado_to_css("class.grid grid-cols-1 md:grid-cols-4 gap-3 text-sm"),
+            ".grid.grid-cols-1.md\\:grid-cols-4.gap-3.text-sm"
+        );
+        assert_eq!(
+            legado_to_css("class.bg-gray-950/95 p-4"),
+            ".bg-gray-950\\/95.p-4"
+        );
+        assert_eq!(legado_to_css("class.md:grid-cols-4"), ".md\\:grid-cols-4");
+        assert_eq!(legado_to_css("class.1a -1a 中文"), ".\\31 a.-\\31 a.中文");
+        assert_eq!(legado_to_css("class.a\u{0}b"), ".a\u{FFFD}b");
+    }
+
+    #[test]
+    fn test_select_list_tailwind_class_selector() {
+        let doc = parse_document(
+            r#"<div class="grid grid-cols-1 md:grid-cols-4 gap-3 text-sm"><a href="/1">第1章</a><a href="/2">第2章</a></div>"#,
+        );
+        let items = select_list(
+            &doc,
+            "class.grid grid-cols-1 md:grid-cols-4 gap-3 text-sm@tag.a",
+        );
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].text().collect::<Vec<_>>().join(""), "第1章");
+    }
+
+    #[test]
+    fn test_select_list_escaped_class_name_that_looks_like_jsoup_pseudo() {
+        let doc = parse_document(r#"<div class="md:first">x</div>"#);
+        let items = select_list(&doc, "class.md:first");
+        assert_eq!(items.len(), 1);
     }
 
     #[test]

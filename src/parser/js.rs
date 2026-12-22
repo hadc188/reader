@@ -874,6 +874,27 @@ fn eval_js_inner(
 const WEB_SHIM: &str = r#"  (function () {
   var S = function (v) { return v === undefined || v === null ? '' : String(v); };
 
+  // CSS.escape() 等价实现（class 名可能含 : / 等字符）。
+  function __cssEscapeIdent(value) {
+    var s = S(value), out = '';
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if (c === 0) out += '\uFFFD';
+      else if (c >= 0x80 || (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c === 0x2D || c === 0x5F) {
+        if ((i === 0 && c >= 0x30 && c <= 0x39) || (i === 1 && s.charCodeAt(0) === 0x2D && c >= 0x30 && c <= 0x39)) out += '\\' + c.toString(16) + ' ';
+        else out += s.charAt(i);
+      } else if (c <= 0x1F || c === 0x7F) out += '\\' + c.toString(16) + ' ';
+      else out += '\\' + s.charAt(i);
+    }
+    return out;
+  }
+
+  function __classNameSelector(classes) {
+    var out = '';
+    for (var i = 0; i < classes.length; i++) out += '.' + __cssEscapeIdent(classes[i]);
+    return out;
+  }
+
   function parseList(raw) {
     try {
       var list = JSON.parse(S(raw));
@@ -918,7 +939,7 @@ const WEB_SHIM: &str = r#"  (function () {
     el.getElementsByClassName = function (name) {
       var classes = S(name).split(/\s+/).filter(function (item) { return item; });
       if (!classes.length) return [];
-      return wrapElements(parseList(__web_dom_in(el.__scope, '.' + classes.join('.'), true)));
+      return wrapElements(parseList(__web_dom_in(el.__scope, __classNameSelector(classes), true)));
     };
     el.classList = {
       contains: function (name) { return (' ' + el.className + ' ').indexOf(' ' + S(name) + ' ') >= 0; }
@@ -980,7 +1001,7 @@ const WEB_SHIM: &str = r#"  (function () {
     getElementsByClassName: function (name) {
       var classes = S(name).split(/\s+/).filter(function (item) { return item; });
       if (!classes.length) return [];
-      return wrapElements(parseList(__web_dom('.' + classes.join('.'), true)));
+      return wrapElements(parseList(__web_dom(__classNameSelector(classes), true)));
     },
     createElement: function (tag) {
       return wrapElement({ tag: S(tag), id: '', className: '', text: '', innerHTML: '', outerHTML: '<' + S(tag) + '></' + S(tag) + '>', attrs: {} }, null);
@@ -1184,6 +1205,13 @@ fn install_web_page_globals<'js>(
         "__web_dom",
         Func::new(move |selector: String, all: Opt<bool>| -> String {
             web_dom_json(&dom_page, &selector, all.0.unwrap_or(true))
+        }),
+    )?;
+    // 元素级查询把 __scope 的 outerHTML 传回来。
+    globals.set(
+        "__web_dom_in",
+        Func::new(|html: String, selector: String, all: Opt<bool>| -> String {
+            web_dom_json(&html, &selector, all.0.unwrap_or(true))
         }),
     )?;
     let id_page = page.clone();
@@ -8163,5 +8191,36 @@ mod tests {
             json!({"opened": 0, "failure": "验证尚未完成"})
         );
     }
-}
 
+    #[test]
+    fn webjs_get_elements_by_class_name_escapes_tailwind_class_names() {
+        let html = r#"<div class="grid grid-cols-1 md:grid-cols-4 gap-3 text-sm"><a class="item" href="/1">第1章</a></div>"#;
+        assert_eq!(
+            eval_web_js(
+                "document.getElementsByClassName('grid grid-cols-1 md:grid-cols-4 gap-3 text-sm').length",
+                html,
+                "https://example.test",
+            )
+            .unwrap(),
+            "1"
+        );
+        assert_eq!(
+            eval_web_js(
+                r#"document.querySelector('div').getElementsByClassName('grid grid-cols-1 md:grid-cols-4 gap-3 text-sm').length"#,
+                html,
+                "https://example.test",
+            )
+            .unwrap(),
+            "1"
+        );
+        assert_eq!(
+            eval_web_js(
+                "document.getElementsByClassName('md:first').length",
+                r#"<div class="md:first">x</div>"#,
+                "https://example.test",
+            )
+            .unwrap(),
+            "1"
+        );
+    }
+}

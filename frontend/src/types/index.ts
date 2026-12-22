@@ -143,6 +143,8 @@ export interface BookSource {
   enabledExplore?: boolean
   enabledCookieJar?: boolean
   customOrder?: number
+  /** 首次加入时间(毫秒)，用于新增书源排序。 */
+  addedAt?: number
   weight?: number
   searchUrl?: string
   exploreUrl?: string
@@ -354,4 +356,3 @@ export interface RssArticle {
   read?: boolean
   variable?: string
 }
-

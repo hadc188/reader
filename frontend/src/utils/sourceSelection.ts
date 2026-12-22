@@ -127,6 +127,29 @@ export function filterBookSources(
   })
 }
 
+/** 排序分组：0 置顶，1 新增，2 普通，3 沉底。 */
+function bookSourceSortGroup(source: BookSource): number {
+  const order = source.customOrder ?? 0
+  if (order < 0) return 0
+  if (order > 0) return 3
+  return source.addedAt != null ? 1 : 2
+}
+
+/** 书源默认排序：置顶 → 新增 → 普通 → 沉底。 */
+export function compareBookSources(a: BookSource, b: BookSource): number {
+  const ga = bookSourceSortGroup(a)
+  const gb = bookSourceSortGroup(b)
+  if (ga !== gb) return ga - gb
+  const byName = () => a.bookSourceName.localeCompare(b.bookSourceName, 'zh-Hans-CN')
+  if (ga === 0 || ga === 3) {
+    return (a.customOrder ?? 0) - (b.customOrder ?? 0) || byName()
+  }
+  if (ga === 1) {
+    return (b.addedAt ?? 0) - (a.addedAt ?? 0) || byName()
+  }
+  return byName()
+}
+
 export function getBookSourceStats(allSources: BookSource[], filteredSources: BookSource[]) {
   return {
     total: allSources.length,

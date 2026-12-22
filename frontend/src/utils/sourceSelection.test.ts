@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   addBookSourceGroups,
+  compareBookSources,
   filterBookSources,
   getBookSourceGroups,
   getBookSourceOverview,
@@ -165,6 +166,28 @@ describe('sourceSelection', () => {
 
     expect(moveBookSourcesToEdge(sources, new Set(), 'top')).toBe(sources)
     expect(moveBookSourcesToEdge(sources, new Set(), 'bottom')).toBe(sources)
+  })
+
+  it('sorts pinned, then newly added, then ordinary, then sunk sources', () => {
+    const sources: BookSource[] = [
+      { bookSourceName: '普通B', bookSourceUrl: 'b' },
+      { bookSourceName: '沉底', bookSourceUrl: 'sunk', customOrder: 5 },
+      { bookSourceName: '新增旧', bookSourceUrl: 'old', addedAt: 100 },
+      { bookSourceName: '置顶', bookSourceUrl: 'pinned', customOrder: -1 },
+      { bookSourceName: '普通A', bookSourceUrl: 'a', customOrder: 0 },
+      { bookSourceName: '新增新', bookSourceUrl: 'new', addedAt: 200 },
+      { bookSourceName: '置顶更前', bookSourceUrl: 'pinned2', customOrder: -2 },
+    ]
+
+    expect([...sources].sort(compareBookSources).map((source) => source.bookSourceName)).toEqual([
+      '置顶更前',
+      '置顶',
+      '新增新',
+      '新增旧',
+      '普通A',
+      '普通B',
+      '沉底',
+    ])
   })
 
   it('treats reformatted editor text as unchanged but real edits as changed', () => {

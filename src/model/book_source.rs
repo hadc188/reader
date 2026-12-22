@@ -13,6 +13,8 @@ pub struct BookSource {
     pub book_source_type: Option<i32>,
     pub book_url_pattern: Option<String>,
     pub custom_order: Option<i32>,
+    /// 首次加入书源库的时间(毫秒)，用于新增书源排序。
+    pub added_at: Option<i64>,
     pub enabled: Option<bool>,
     pub enabled_explore: Option<bool>,
     pub enabled_cookie_jar: Option<bool>,

@@ -1,6 +1,8 @@
 use crate::error::error::AppError;
 use crate::model::book_source::{book_source_from_value, BookSource};
 use crate::storage::db::repo::BookSourceRepo;
+use crate::util::time::now_ms;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use tokio::fs;
 
@@ -28,7 +30,15 @@ impl BookSourceService {
         self.repo.shrink_memory().await;
     }
 
-    pub async fn save(&self, user_ns: &str, source: BookSource) -> Result<(), AppError> {
+    pub async fn save(&self, user_ns: &str, mut source: BookSource) -> Result<(), AppError> {
+        // 新增书源写入 addedAt；已有书源沿用原值。
+        if source.added_at.is_none() {
+            let existing = self.get(user_ns, &source.book_source_url).await?;
+            source.added_at = match existing.as_ref() {
+                Some(existing) => existing.added_at,
+                None => Some(now_ms()),
+            };
+        }
         let json =
             serde_json::to_string(&source).map_err(|e| AppError::BadRequest(e.to_string()))?;
         self.repo.upsert(user_ns, &source, &json).await
@@ -39,9 +49,31 @@ impl BookSourceService {
     /// 与 `save` 保持同样的错误语义: 任一失败仍上报(返回第一个错误), 但**不再
     /// 中断其余写入** —— 与"取消测试后照常写库"同一考虑, 半途中断会留下
     /// "部分导入成功"这种更难排查的状态。
-    pub async fn save_many(&self, user_ns: &str, sources: Vec<BookSource>) -> Result<(), AppError> {
+    pub async fn save_many(
+        &self,
+        user_ns: &str,
+        mut sources: Vec<BookSource>,
+    ) -> Result<(), AppError> {
         if sources.is_empty() {
             return Ok(());
+        }
+        // 同 save：新加入的书源写入 addedAt。
+        if sources.iter().any(|source| source.added_at.is_none()) {
+            let existing = self.list(user_ns).await?;
+            let existing_added_at: HashMap<&str, Option<i64>> = existing
+                .iter()
+                .map(|source| (source.book_source_url.as_str(), source.added_at))
+                .collect();
+            let added_now = now_ms();
+            for source in &mut sources {
+                if source.added_at.is_some() {
+                    continue;
+                }
+                source.added_at = match existing_added_at.get(source.book_source_url.as_str()) {
+                    Some(added_at) => *added_at,
+                    None => Some(added_now),
+                };
+            }
         }
         let mut writes = tokio::task::JoinSet::new();
         for source in sources {
@@ -131,19 +163,13 @@ impl BookSourceService {
                 out.push(s);
             }
         }
-        // Pinned sources (lower custom_order) come first; 沉底 (larger positive
-        // custom_order) last; 未设置 (None) 与 0 同级按名称排. This ordering
-        // drives multi-source search, 换源, and the source manager list.
+        // 默认排序：置顶 → 新增 → 普通 → 沉底，见 compare_book_sources。
         //
         // None 必须视为 0 而不是 i32::MAX: 前端搜索结果已经按 `customOrder ?? 0`
         // 排序(SearchResults), 后端若把 None 当最大值, 两侧顺序会不一致; 且
         // "沉底所选"给选中源分配的正数序号将永远压不过未设置的源(i32::MAX),
         // 置底形同虚设, unpin(置 0) 也会把源错误地顶到所有未设置源之前.
-        out.sort_by(|a, b| {
-            let oa = a.custom_order.unwrap_or(0);
-            let ob = b.custom_order.unwrap_or(0);
-            oa.cmp(&ob).then_with(|| a.book_source_name.cmp(&b.book_source_name))
-        });
+        out.sort_by(compare_book_sources);
         Ok(out)
     }
 
@@ -219,6 +245,44 @@ impl BookSourceService {
     }
 }
 
+/// 排序分组：0 置顶，1 新增，2 普通，3 沉底。
+fn book_source_sort_group(source: &BookSource) -> u8 {
+    let order = source.custom_order.unwrap_or(0);
+    if order < 0 {
+        0
+    } else if order > 0 {
+        3
+    } else if source.added_at.is_some() {
+        1
+    } else {
+        2
+    }
+}
+
+/// 书源默认排序：置顶 → 新增 → 普通 → 沉底。
+fn compare_book_sources(a: &BookSource, b: &BookSource) -> std::cmp::Ordering {
+    let ga = book_source_sort_group(a);
+    let gb = book_source_sort_group(b);
+    if ga != gb {
+        return ga.cmp(&gb);
+    }
+    match ga {
+        // 置顶、沉底：custom_order 升序。
+        0 | 3 => a
+            .custom_order
+            .unwrap_or(0)
+            .cmp(&b.custom_order.unwrap_or(0))
+            .then_with(|| a.book_source_name.cmp(&b.book_source_name)),
+        // 新增：越晚加入越靠前。
+        1 => b
+            .added_at
+            .unwrap_or(0)
+            .cmp(&a.added_at.unwrap_or(0))
+            .then_with(|| a.book_source_name.cmp(&b.book_source_name)),
+        _ => a.book_source_name.cmp(&b.book_source_name),
+    }
+}
+
 pub fn book_source_has_group(source: &BookSource, target: &str) -> bool {
     source
         .book_source_group
@@ -270,4 +334,94 @@ fn split_source_groups(raw: &str) -> Vec<String> {
             }
             groups
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn service() -> BookSourceService {
+        BookSourceService::new(BookSourceRepo::new(crate::storage::db::test_pool().await), ".")
+    }
+
+    fn source(name: &str, custom_order: Option<i32>, added_at: Option<i64>) -> BookSource {
+        BookSource {
+            book_source_name: name.to_string(),
+            book_source_url: format!("https://{name}.test"),
+            custom_order,
+            added_at,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn default_order_puts_pinned_then_new_then_normal_then_sunk() {
+        let mut list = vec![
+            source("普通B", None, None),
+            source("沉底", Some(5), None),
+            source("新增旧", None, Some(100)),
+            source("置顶", Some(-1), None),
+            source("普通A", Some(0), None),
+            source("新增新", None, Some(200)),
+            source("置顶更前", Some(-2), None),
+        ];
+        list.sort_by(compare_book_sources);
+        let names: Vec<_> = list.iter().map(|s| s.book_source_name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["置顶更前", "置顶", "新增新", "新增旧", "普通A", "普通B", "沉底"]
+        );
+    }
+
+    #[test]
+    fn added_source_with_positive_order_is_still_sunk() {
+        // 沉底优先于新增标记。
+        let mut list = vec![
+            source("新增", None, Some(100)),
+            source("沉底的新增", Some(5), Some(200)),
+        ];
+        list.sort_by(compare_book_sources);
+        let names: Vec<_> = list.iter().map(|s| s.book_source_name.as_str()).collect();
+        assert_eq!(names, vec!["新增", "沉底的新增"]);
+    }
+
+    #[tokio::test]
+    async fn save_stamps_new_source_and_keeps_stamp_when_edited() {
+        let service = service().await;
+        service
+            .save("default", source("新源", None, None))
+            .await
+            .unwrap();
+        let listed = service.list("default").await.unwrap();
+        assert!(listed[0].added_at.is_some(), "新书源应写入 addedAt");
+
+        let stamp = listed[0].added_at;
+        let mut edited = listed[0].clone();
+        edited.added_at = None;
+        edited.book_source_name = "改名".to_string();
+        service.save("default", edited).await.unwrap();
+        assert_eq!(
+            service.list("default").await.unwrap()[0].added_at,
+            stamp,
+            "编辑已有书源不能丢掉原来的 addedAt"
+        );
+    }
+
+    #[tokio::test]
+    async fn save_many_stamps_new_sources() {
+        let service = service().await;
+        service
+            .save_many(
+                "default",
+                vec![source("甲", None, None), source("乙", None, None)],
+            )
+            .await
+            .unwrap();
+        assert!(service
+            .list("default")
+            .await
+            .unwrap()
+            .iter()
+            .all(|source| source.added_at.is_some()));
+    }
 }

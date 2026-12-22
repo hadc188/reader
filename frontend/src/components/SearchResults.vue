@@ -146,6 +146,7 @@ import BookDetailModal from './BookDetailModal.vue'
 import { showContextMenu } from '../composables/useContextMenu'
 import type { Book, SearchBook } from '../types'
 import { normalizeSearchConcurrency } from '../utils/searchConcurrency'
+import { compareBookSources } from '../utils/sourceSelection'
 
 import { storeToRefs } from 'pinia'
 
@@ -242,11 +243,7 @@ const sourceGroups = computed(() => {
 const sourceOptions = computed(() => {
   return [...sourceStore.sources]
     .filter((source) => source.enabled !== false)
-    .sort((a, b) => {
-      const orderDiff = (a.customOrder ?? 0) - (b.customOrder ?? 0)
-      if (orderDiff !== 0) return orderDiff
-      return a.bookSourceName.localeCompare(b.bookSourceName, 'zh-Hans-CN')
-    })
+    .sort(compareBookSources)
 })
 
 const enabledSourceUrls = computed(() => {

@@ -92,6 +92,17 @@ select {
   accent-color: var(--color-primary);
 }
 
+/* 单选下拉统一使用轻量箭头；多选或列表型 select 保留原生外观。 */
+select:not([multiple]):not([size]):not([data-native-arrow]) {
+  padding-right: 32px;
+  background-image: var(--select-arrow);
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 14px;
+  appearance: none;
+  -webkit-appearance: none;
+}
+
 ::selection {
   color: var(--color-text);
   background: var(--color-primary-bg);

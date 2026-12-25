@@ -86,6 +86,7 @@
   --shadow-xl: 0 22px 56px rgba(27, 34, 40, 0.16);
   --shadow-2xl: 0 28px 72px rgba(27, 34, 40, 0.2);
   --focus-ring: 0 0 0 3px rgba(197, 111, 53, 0.14);
+  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%235d666e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m7 10 5 5 5-5'/%3E%3C/svg%3E");
 
   /* Spacing (4px grid) */
   --space-1: 4px;
@@ -193,6 +194,7 @@
   --shadow-xl: 0 16px 48px rgba(0, 0, 0, 0.45);
   --shadow-2xl: 0 28px 72px rgba(0, 0, 0, 0.55);
   --focus-ring: 0 0 0 3px rgba(223, 154, 105, 0.16);
+  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23adb5bc' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m7 10 5 5 5-5'/%3E%3C/svg%3E");
 }
 
 /*

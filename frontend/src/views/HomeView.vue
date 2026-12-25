@@ -151,32 +151,27 @@
           :class="{ 'is-group-dragging': groupTabsDrag.dragActive.value }"
           @scroll="updateGroupScrollState"
           @wheel="handleGroupTabsWheel"
+          @pointermove="groupTabsDrag.handlePointerMove"
+          @pointerup="groupTabsDrag.handlePointerUp"
+          @pointercancel="groupTabsDrag.handlePointerCancel"
         >
-          <div
-            v-if="groupTabsDrag.dropMarker.value"
-            class="group-drop-marker"
-            :style="groupTabsDrag.dropMarkerStyle.value"
-          />
-          <button
-            v-for="group in shelfStore.displayGroups"
-            :key="group.groupId"
-            :data-group-id="group.groupId"
-            class="tab-item"
-            :class="{
-              active: shelfStore.activeGroupId === group.groupId,
-              'is-group-dragging': groupTabsDrag.draggingGroupId.value === group.groupId && groupTabsDrag.dragActive.value,
-            }"
-            :aria-pressed="shelfStore.activeGroupId === group.groupId"
-            @click="groupTabsDrag.handleClick(group.groupId)"
-            @pointerdown="group.groupId > 0 && handleGroupTabPointerDown($event, group)"
-            @pointermove="groupTabsDrag.handlePointerMove($event)"
-            @touchmove="groupTabsDrag.handleTouchMove($event)"
-            @pointerup="groupTabsDrag.handlePointerUp($event)"
-            @pointercancel="groupTabsDrag.handlePointerCancel($event)"
-            @touchend="groupTabsDrag.handleTouchEnd($event)"
-          >
-            {{ group.groupName }}
-          </button>
+          <TransitionGroup name="group-reorder" tag="div" class="group-tabs-track">
+            <button
+              v-for="group in displayedGroups"
+              :key="group.groupId"
+              :data-group-id="group.groupId"
+              class="tab-item"
+              :class="{
+                active: shelfStore.activeGroupId === group.groupId,
+                'is-group-dragging': groupTabsDrag.draggingGroupId.value === group.groupId && groupTabsDrag.dragActive.value,
+              }"
+              :aria-pressed="shelfStore.activeGroupId === group.groupId"
+              @click="groupTabsDrag.handleClick(group.groupId)"
+              @pointerdown="group.groupId > 0 && handleGroupTabPointerDown($event, group)"
+            >
+              {{ group.groupName }}
+            </button>
+          </TransitionGroup>
         </div>
         <button
           v-if="groupScrollRight"
@@ -190,20 +185,6 @@
             <path d="m9 18 6-6-6-6" />
           </svg>
         </button>
-        <Teleport to="body">
-          <div
-            v-if="groupTabsDrag.dragActive.value"
-            class="group-drag-ghost"
-            :style="{
-              left: `${groupTabsDrag.ghost.value.x}px`,
-              top: `${groupTabsDrag.ghost.value.y}px`,
-              width: `${groupTabsDrag.ghost.value.width}px`,
-              height: `${groupTabsDrag.ghost.value.height}px`,
-            }"
-          >
-            {{ groupTabsDrag.draggedName.value }}
-          </div>
-        </Teleport>
         <!-- 编辑模式(全选/批量删除)作用于整个分组, 此时隐藏搜索框: 显示筛选
              子集却批量操作看不见的书, 对不可撤销的删除是危险的歧义。 -->
         <div v-if="!shelfStore.editMode" class="shelf-search">
@@ -493,6 +474,7 @@ import { BOOK_SORT_KEYS, BOOK_SORT_OPTIONS, bookSortLabel } from '../utils/books
 import { filterShelfBooks } from '../utils/bookshelfFilter'
 import { groupMask as groupMaskFromIds } from '../utils/bookGroupBits'
 import { useGroupDragSort } from '../composables/useGroupDragSort'
+import { resolveGroupReorderTarget } from '../utils/groupOrder'
 import { useDelayedMount } from '../utils/delayedMount'
 import type { Book, BookGroup, SearchBook } from '../types'
 
@@ -517,9 +499,20 @@ const groupScrollLeft = ref(false)
 const groupScrollRight = ref(false)
 let groupTabsResizeObserver: ResizeObserver | null = null
 let groupTabsScrollTimer: number | null = null
+const groupPreviewOrder = ref<number[] | null>(null)
+const displayedGroups = computed(() => {
+  const source = shelfStore.displayGroups
+  if (!groupPreviewOrder.value) return source
+  const byId = new Map(source.map((group) => [group.groupId, group]))
+  const reordered = groupPreviewOrder.value.flatMap((id) => {
+    const group = byId.get(id)
+    return group ? [group] : []
+  })
+  return reordered.length === source.length ? reordered : source
+})
 const groupTabsDrag = useGroupDragSort({
   items: () => shelfStore.displayGroups.map((group) => ({
-    ...group,
+    groupId: group.groupId,
     draggable: group.groupId > 0,
   })),
   direction: 'horizontal',
@@ -528,10 +521,27 @@ const groupTabsDrag = useGroupDragSort({
   onTap: (groupId) => {
     shelfStore.activeGroupId = groupId
   },
-  onReorder: async (draggedId, targetId, placement) => {
-    await shelfStore.reorderGroups(draggedId, targetId, placement)
+  onPreviewReorder: (orderedIds) => {
+    groupPreviewOrder.value = orderedIds
   },
+  onReorder: (orderedIds, draggedId) => persistGroupTabsOrder(orderedIds, draggedId),
 })
+watch(() => groupTabsDrag.dragActive.value, (active) => {
+  if (!active) groupPreviewOrder.value = null
+})
+
+async function persistGroupTabsOrder(orderedIds: number[], draggedId: number) {
+  const originalIds = shelfStore.visibleGroups.map((group) => group.groupId)
+  const target = resolveGroupReorderTarget(
+    originalIds,
+    orderedIds.filter((id) => id > 0),
+    draggedId,
+  )
+  if (!target) return
+  try {
+    await shelfStore.reorderGroups(draggedId, target.targetId, target.placement)
+  } catch {}
+}
 /** 书架网格实际展示的书: 当前分组按排序排好后, 再按关键词过滤。 */
 const visibleShelfBooks = computed(() => (
   filterShelfBooks(shelfStore.sortedBooks, bookSearchText.value)
@@ -588,7 +598,7 @@ function handleGroupTabsWheel(event: WheelEvent) {
 }
 
 function handleGroupTabPointerDown(event: PointerEvent, group: BookGroup) {
-  groupTabsDrag.handlePointerDown(event, group.groupId, group.groupName)
+  groupTabsDrag.handlePointerDown(event, group.groupId)
 }
 
 const showGroupSelect = ref(false)
@@ -1770,8 +1780,6 @@ onBeforeUnmount(() => {
 .tabs-scroll {
   flex: 1;
   min-width: 0;
-  display: flex;
-  gap: 0;
   position: relative;
   overflow-x: auto;
   scrollbar-width: none;
@@ -1780,35 +1788,42 @@ onBeforeUnmount(() => {
 
 .tabs-scroll.is-group-dragging {
   cursor: grabbing;
+  user-select: none;
 }
 
-.group-drop-marker {
-  position: absolute;
-  z-index: 2;
-  width: 2px;
-  pointer-events: none;
-  background: var(--color-primary);
-  border-radius: 999px;
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-primary) 16%, transparent);
+.group-tabs-track {
+  position: relative;
+  display: flex;
+  width: max-content;
+  min-width: 100%;
+}
+
+.group-reorder-move {
+  transition: transform 220ms cubic-bezier(0.2, 0, 0, 1);
 }
 
 .group-drag-ghost {
-  position: fixed;
+  position: fixed !important;
   z-index: calc(var(--z-sticky) + 10);
-  pointer-events: none;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0 var(--space-3);
+  top: 0 !important;
+  left: 0 !important;
+  margin: 0 !important;
+  box-sizing: border-box;
+  border: 1px solid var(--color-primary-soft-border) !important;
+  border-radius: var(--radius-md) !important;
+  background: var(--color-bg-elevated) !important;
+  box-shadow:
+    0 14px 32px rgba(27, 34, 40, 0.18),
+    0 3px 10px rgba(27, 34, 40, 0.08);
+  opacity: 1 !important;
   overflow: hidden;
-  border: 1px solid var(--color-primary);
-  border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--color-bg-elevated) 96%, transparent);
-  box-shadow: var(--shadow-xl);
-  color: var(--color-primary);
-  font-size: var(--text-sm);
-  font-weight: 500;
-  white-space: nowrap;
+  pointer-events: none !important;
+  transform-origin: center;
+  will-change: transform;
+}
+
+.group-drag-ghost * {
+  pointer-events: none !important;
 }
 
 .tabs-scroll-btn {
@@ -2050,7 +2065,8 @@ onBeforeUnmount(() => {
 }
 
 .tab-item.is-group-dragging {
-  opacity: 0.35;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .shelf-grid-wrapper {

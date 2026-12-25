@@ -24,93 +24,74 @@
                 :ref="setGroupDragContainer"
                 class="group-list-drag-surface"
                 :class="{ 'is-group-dragging': groupDrag.dragActive.value }"
+                @pointermove="groupDrag.handlePointerMove"
+                @pointerup="groupDrag.handlePointerUp"
+                @pointercancel="groupDrag.handlePointerCancel"
               >
-                <div
-                  v-if="groupDrag.dropMarker.value"
-                  class="group-drop-marker"
-                  :style="groupDrag.dropMarkerStyle.value"
-                />
-                <div
-                  v-for="group in shelfStore.visibleGroups"
-                  :key="group.groupId"
-                  :data-group-id="group.groupId"
-                  class="group-item"
-                  :class="{
-                    'is-selected': selectedIds.has(group.groupId),
-                    'is-group-dragging': groupDrag.draggingGroupId.value === group.groupId && groupDrag.dragActive.value,
-                  }"
-                  @pointerdown="handleGroupPointerDown($event, group)"
-                  @pointermove="groupDrag.handlePointerMove"
-                  @touchmove="groupDrag.handleTouchMove($event)"
-                  @pointerup="groupDrag.handlePointerUp"
-                  @pointercancel="groupDrag.handlePointerCancel"
-                  @touchend="groupDrag.handleTouchEnd($event)"
-                >
-                  <span class="group-drag-handle" aria-hidden="true">
-                    <svg viewBox="0 0 24 24" fill="currentColor">
-                      <circle cx="9" cy="6" r="1.35" />
-                      <circle cx="15" cy="6" r="1.35" />
-                      <circle cx="9" cy="12" r="1.35" />
-                      <circle cx="15" cy="12" r="1.35" />
-                      <circle cx="9" cy="18" r="1.35" />
-                      <circle cx="15" cy="18" r="1.35" />
-                    </svg>
-                  </span>
-                  <label class="group-check">
-                    <input
-                      type="checkbox"
-                      :checked="selectedIds.has(group.groupId)"
-                      :aria-label="`选择分组 ${group.groupName}`"
-                      @change="toggleSelect(group.groupId)"
-                    />
-                  </label>
-                  <input
-                    v-model.trim="editingNames[group.groupId]"
-                    class="group-name-input"
-                    :aria-label="`分组名称 ${group.groupName}`"
-                    @keyup.enter="renameGroup(group.groupId)"
-                  />
-                  <div class="group-actions">
-                    <button
-                      class="icon-btn"
-                      type="button"
-                      title="保存分组名称"
-                      aria-label="保存分组名称"
-                      :disabled="reordering"
-                      @click="renameGroup(group.groupId)"
-                    >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M20 6 9 17l-5-5" />
-                      </svg>
-                    </button>
-                    <button
-                      class="icon-btn danger"
-                      type="button"
-                      title="删除分组"
-                      aria-label="删除分组"
-                      :disabled="reordering"
-                      @click="deleteGroup(group.groupId, group.groupName)"
-                    >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                      </svg>
-                    </button>
-                  </div>
-                </div>
-                <Teleport to="body">
+                <TransitionGroup name="group-reorder" tag="div" class="group-items">
                   <div
-                    v-if="groupDrag.dragActive.value"
-                    class="group-drag-ghost"
-                    :style="{
-                      left: `${groupDrag.ghost.value.x}px`,
-                      top: `${groupDrag.ghost.value.y}px`,
-                      width: `${groupDrag.ghost.value.width}px`,
-                      height: `${groupDrag.ghost.value.height}px`,
+                    v-for="group in displayedGroups"
+                    :key="group.groupId"
+                    :data-group-id="group.groupId"
+                    class="group-item"
+                    :class="{
+                      'is-selected': selectedIds.has(group.groupId),
+                      'is-group-dragging': groupDrag.draggingGroupId.value === group.groupId && groupDrag.dragActive.value,
                     }"
+                    @pointerdown="handleGroupPointerDown($event, group)"
                   >
-                    {{ groupDrag.draggedName.value }}
+                    <span class="group-drag-handle" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" fill="currentColor">
+                        <circle cx="9" cy="6" r="1.35" />
+                        <circle cx="15" cy="6" r="1.35" />
+                        <circle cx="9" cy="12" r="1.35" />
+                        <circle cx="15" cy="12" r="1.35" />
+                        <circle cx="9" cy="18" r="1.35" />
+                        <circle cx="15" cy="18" r="1.35" />
+                      </svg>
+                    </span>
+                    <label class="group-check">
+                      <input
+                        type="checkbox"
+                        :checked="selectedIds.has(group.groupId)"
+                        :aria-label="`选择分组 ${group.groupName}`"
+                        @change="toggleSelect(group.groupId)"
+                      />
+                    </label>
+                    <input
+                      v-model.trim="editingNames[group.groupId]"
+                      class="group-name-input"
+                      :aria-label="`分组名称 ${group.groupName}`"
+                      @keyup.enter="renameGroup(group.groupId)"
+                    />
+                    <div class="group-actions">
+                      <button
+                        class="icon-btn"
+                        type="button"
+                        title="保存分组名称"
+                        aria-label="保存分组名称"
+                        :disabled="reordering"
+                        @click="renameGroup(group.groupId)"
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                          <path d="M20 6 9 17l-5-5" />
+                        </svg>
+                      </button>
+                      <button
+                        class="icon-btn danger"
+                        type="button"
+                        title="删除分组"
+                        aria-label="删除分组"
+                        :disabled="reordering"
+                        @click="deleteGroup(group.groupId, group.groupName)"
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                          <path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                        </svg>
+                      </button>
+                    </div>
                   </div>
-                </Teleport>
+                </TransitionGroup>
               </div>
               <p v-if="!shelfStore.visibleGroups.length" class="empty-hint">还没有分组</p>
             </div>
@@ -144,6 +125,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import { useBookshelfStore } from '../../stores/bookshelf'
 import { useAppStore } from '../../stores/app'
 import { useGroupDragSort } from '../../composables/useGroupDragSort'
+import { resolveGroupReorderTarget } from '../../utils/groupOrder'
 import type { BookGroup } from '../../types'
 
 defineProps<{
@@ -161,14 +143,29 @@ const editingNames = reactive<Record<number, string>>({})
 const selectedIds = reactive(new Set<number>())
 const deleting = ref(false)
 const reordering = ref(false)
+const groupPreviewOrder = ref<number[] | null>(null)
+const displayedGroups = computed(() => {
+  const source = shelfStore.visibleGroups
+  if (!groupPreviewOrder.value) return source
+  const byId = new Map(source.map((group) => [group.groupId, group]))
+  const reordered = groupPreviewOrder.value.flatMap((id) => {
+    const group = byId.get(id)
+    return group ? [group] : []
+  })
+  return reordered.length === source.length ? reordered : source
+})
 const groupDrag = useGroupDragSort({
   items: () => shelfStore.visibleGroups,
   direction: 'vertical',
   disabled: () => reordering.value,
   longPressOnTouch: true,
-  onReorder: (draggedId, targetId, placement) => (
-    persistGroupOrder(draggedId, targetId, placement)
-  ),
+  onPreviewReorder: (orderedIds) => {
+    groupPreviewOrder.value = orderedIds
+  },
+  onReorder: (orderedIds, draggedId) => persistGroupOrder(orderedIds, draggedId),
+})
+watch(() => groupDrag.dragActive.value, (active) => {
+  if (!active) groupPreviewOrder.value = null
 })
 
 const allSelected = computed(() => (
@@ -201,23 +198,24 @@ function toggleSelectAll() {
 }
 
 async function persistGroupOrder(
+  orderedIds: number[],
   draggedId: number,
-  targetId: number,
-  placement: 'before' | 'after' = 'before',
 ) {
   if (reordering.value) return
+  const originalIds = shelfStore.visibleGroups.map((group) => group.groupId)
+  const target = resolveGroupReorderTarget(originalIds, orderedIds, draggedId)
+  if (!target) return
   reordering.value = true
   try {
-    await shelfStore.reorderGroups(draggedId, targetId, placement)
-  } catch (e: unknown) {
-    // 保存失败时分组顺序会自动回滚, 不再额外弹提示。
+    await shelfStore.reorderGroups(draggedId, target.targetId, target.placement)
+  } catch {
   } finally {
     reordering.value = false
   }
 }
 
 function handleGroupPointerDown(event: PointerEvent, group: BookGroup) {
-  groupDrag.handlePointerDown(event, group.groupId, group.groupName)
+  groupDrag.handlePointerDown(event, group.groupId)
 }
 
 function setGroupDragContainer(el: Element | { $el?: Element } | null) {
@@ -429,11 +427,26 @@ async function renameGroup(groupId: number) {
 .group-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
 }
 
 .group-list-drag-surface {
   position: relative;
+}
+
+.group-list-drag-surface.is-group-dragging {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.group-items {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.group-reorder-move {
+  transition: transform 220ms cubic-bezier(0.2, 0, 0, 1);
 }
 
 .group-item {
@@ -457,7 +470,8 @@ async function renameGroup(groupId: number) {
 }
 
 .group-item.is-group-dragging {
-  opacity: 0.35;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .group-drag-handle {
@@ -476,31 +490,28 @@ async function renameGroup(groupId: number) {
   height: 17px;
 }
 
-.group-drop-marker {
-  position: absolute;
-  z-index: 2;
-  pointer-events: none;
-  background: var(--color-primary);
-  border-radius: 999px;
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-primary) 16%, transparent);
+.group-drag-ghost {
+  position: fixed !important;
+  z-index: calc(var(--z-modal) + 2);
+  top: 0 !important;
+  left: 0 !important;
+  margin: 0 !important;
+  box-sizing: border-box;
+  overflow: hidden;
+  border: 1px solid var(--color-primary-soft-border) !important;
+  border-radius: var(--radius-md) !important;
+  background: var(--color-bg-elevated) !important;
+  box-shadow:
+    0 18px 42px rgba(27, 34, 40, 0.2),
+    0 4px 12px rgba(27, 34, 40, 0.1);
+  opacity: 1 !important;
+  pointer-events: none !important;
+  transform-origin: center;
+  will-change: transform;
 }
 
-.group-drag-ghost {
-  position: fixed;
-  z-index: calc(var(--z-modal) + 2);
-  pointer-events: none;
-  display: flex;
-  align-items: center;
-  padding: 0 var(--space-3);
-  overflow: hidden;
-  border: 1px solid var(--color-primary);
-  border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--color-bg-elevated) 96%, transparent);
-  box-shadow: var(--shadow-xl);
-  color: var(--color-text);
-  font-size: var(--text-sm);
-  white-space: nowrap;
-  text-overflow: ellipsis;
+.group-drag-ghost * {
+  pointer-events: none !important;
 }
 
 .group-item:hover {

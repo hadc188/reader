@@ -35,7 +35,9 @@ interface UseVerticalDragSortOptions {
 const TOUCH_LONG_PRESS_MS = 240
 const MOUSE_START_DISTANCE = 6
 const EDGE_SCROLL_PX = 48
-const MAX_EDGE_SCROLL_STEP = 14
+const MIN_EDGE_SCROLL_SPEED = 55
+const MAX_EDGE_SCROLL_SPEED = 360
+const MAX_FRAME_MS = 32
 
 /** 手机端式纵向拖拽：实时预览让位，松手后提交。 */
 export function useVerticalDragSort(options: UseVerticalDragSortOptions) {
@@ -52,6 +54,9 @@ export function useVerticalDragSort(options: UseVerticalDragSortOptions) {
   let longPressTimer: number | null = null
   let autoScrollFrame: number | null = null
   let autoScrollDirection = 0
+  let autoScrollIntensity = 0
+  let autoScrollRemainder = 0
+  let lastEdgeScrollTime: number | null = null
   let dropIndex = -1
 
   function sameIds(left: string[], right: string[]) {
@@ -167,6 +172,9 @@ export function useVerticalDragSort(options: UseVerticalDragSortOptions) {
       autoScrollFrame = null
     }
     autoScrollDirection = 0
+    autoScrollIntensity = 0
+    autoScrollRemainder = 0
+    lastEdgeScrollTime = null
   }
 
   function resetDrag() {
@@ -183,17 +191,35 @@ export function useVerticalDragSort(options: UseVerticalDragSortOptions) {
     dropIndex = -1
   }
 
-  function edgeScroll() {
+  function edgeScroll(timestamp: number) {
     const container = containerRef.value
     if (!container || !dragActive.value || !autoScrollDirection) {
       autoScrollFrame = null
+      autoScrollIntensity = 0
+      lastEdgeScrollTime = null
       return
     }
+    const elapsed = lastEdgeScrollTime === null
+      ? 16.67
+      : Math.min(Math.max(timestamp - lastEdgeScrollTime, 0), MAX_FRAME_MS)
+    lastEdgeScrollTime = timestamp
+    const speed = MIN_EDGE_SCROLL_SPEED
+      + (MAX_EDGE_SCROLL_SPEED - MIN_EDGE_SCROLL_SPEED) * autoScrollIntensity ** 2
+    autoScrollRemainder += autoScrollDirection * speed * elapsed / 1000
+    const step = Math.trunc(autoScrollRemainder)
+    if (step === 0) {
+      autoScrollFrame = window.requestAnimationFrame(edgeScroll)
+      return
+    }
+    autoScrollRemainder -= step
     const previous = container.scrollTop
-    container.scrollTop += autoScrollDirection * MAX_EDGE_SCROLL_STEP
+    container.scrollTop += step
     const atBoundary = container.scrollTop === previous
     if (atBoundary) {
       autoScrollDirection = 0
+      autoScrollIntensity = 0
+      autoScrollRemainder = 0
+      lastEdgeScrollTime = null
       autoScrollFrame = null
       return
     }
@@ -210,14 +236,27 @@ export function useVerticalDragSort(options: UseVerticalDragSortOptions) {
     const container = containerRef.value
     if (!container) {
       autoScrollDirection = 0
+      autoScrollIntensity = 0
       return
     }
     const rect = container.getBoundingClientRect()
-    autoScrollDirection = clientY < rect.top + EDGE_SCROLL_PX
-      ? -1
-      : clientY > rect.bottom - EDGE_SCROLL_PX
-        ? 1
-        : 0
+    let nextDirection = 0
+    let distance = 0
+    if (clientY < rect.top + EDGE_SCROLL_PX) {
+      nextDirection = -1
+      distance = clientY - rect.top
+    } else if (clientY > rect.bottom - EDGE_SCROLL_PX) {
+      nextDirection = 1
+      distance = rect.bottom - clientY
+    }
+    if (nextDirection !== autoScrollDirection) {
+      autoScrollRemainder = 0
+      lastEdgeScrollTime = null
+    }
+    autoScrollDirection = nextDirection
+    autoScrollIntensity = nextDirection
+      ? Math.max(0, Math.min(1, 1 - distance / EDGE_SCROLL_PX))
+      : 0
     if (autoScrollDirection && autoScrollFrame === null) {
       autoScrollFrame = window.requestAnimationFrame(edgeScroll)
     }

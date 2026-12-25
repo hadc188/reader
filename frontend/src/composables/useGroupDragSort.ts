@@ -1,10 +1,10 @@
-import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
+import { onBeforeUnmount, ref } from 'vue'
+import { moveItemToInsertionSlot } from '../utils/sourceSelection'
 
 type Direction = 'horizontal' | 'vertical'
 
-interface DragItem {
+export interface GroupDragSortItem {
   groupId: number
-  groupName: string
   draggable?: boolean
 }
 
@@ -15,6 +15,9 @@ interface DragOrigin {
   startX: number
   startY: number
   scrollLeft: number
+  scrollTop: number
+  grabOffsetX: number
+  grabOffsetY: number
   sourceElement: HTMLElement
 }
 
@@ -27,92 +30,62 @@ interface ItemRect {
 }
 
 interface UseGroupDragSortOptions {
-  items: () => DragItem[]
+  items: () => GroupDragSortItem[]
   direction: Direction
   disabled: () => boolean
   longPressOnTouch: boolean
   onTap?: (groupId: number) => void
-  onReorder: (draggedId: number, targetId: number, placement: 'before' | 'after') => Promise<void> | void
+  onPreviewReorder: (orderedIds: number[]) => void
+  onReorder: (orderedIds: number[], draggedId: number) => Promise<void> | void
 }
 
 const TOUCH_LONG_PRESS_MS = 240
 const MOUSE_START_DISTANCE = 6
 const EDGE_SCROLL_PX = 42
-const MAX_EDGE_SCROLL_STEP = 14
+const MIN_EDGE_SCROLL_SPEED = 55
+const MAX_EDGE_SCROLL_SPEED = 360
+const MAX_FRAME_MS = 32
+const INTERACTIVE_SELECTOR = 'input,button,textarea,select,label,a,[contenteditable="true"]'
 
-/** 分组拖拽排序。桌面按下即待命, 触屏长按后拖动; 松手前只在本地
- *  显示插入位, 不修改分组顺序或写盘。 */
 export function useGroupDragSort(options: UseGroupDragSortOptions) {
   const containerRef = ref<HTMLElement | null>(null)
   const draggingGroupId = ref(0)
   const dragActive = ref(false)
-  const draggedName = ref('')
-  const dropIndex = ref(-1)
-  const ghost = ref({ x: 0, y: 0, width: 0, height: 0 })
-  const itemRects = ref<ItemRect[]>([])
-  let startRects: ItemRect[] = []
 
   let origin: DragOrigin | null = null
+  let ghostElement: HTMLElement | null = null
+  let scrollElement: HTMLElement | null = null
+  let startRects: ItemRect[] = []
+  let currentRects: ItemRect[] = []
+  let originalIds: number[] = []
+  let originalDraggableIds: number[] = []
+  let draggableIdSet = new Set<number>()
+  let lastPreviewIds: number[] = []
   let longPressTimer: number | null = null
   let autoScrollFrame: number | null = null
   let autoScrollDirection = 0
+  let autoScrollIntensity = 0
+  let autoScrollRemainder = 0
+  let lastEdgeScrollTime: number | null = null
+  let dropIndex = -1
+  let suppressClick = false
+  let suppressClickTimer: number | null = null
 
-  const sortedItems = computed(() => options.items())
-  const dropMarker = computed(() => {
-    if (!dragActive.value || dropIndex.value < 0) return null
-    const rects = itemRects.value
-    if (!rects.length) return null
-    const from = rects.findIndex((rect) => rect.groupId === draggingGroupId.value)
-    const index = Math.min(dropIndex.value, rects.length)
-    if (from < 0) return null
-    if (index === from || index === from + 1) {
-      const rect = rects[from]!
-      return options.direction === 'horizontal'
-        ? { left: rect.left, top: rect.top, height: rect.bottom - rect.top }
-        : { top: rect.top, left: rect.left, width: rect.right - rect.left }
-    }
-    if (options.direction === 'horizontal') {
-      if (index <= 0) return { left: rects[0]!.left, top: rects[0]!.top, height: rects[0]!.bottom - rects[0]!.top }
-      const previous = rects[index - 1]!
-      return { left: previous.right, top: previous.top, height: previous.bottom - previous.top }
-    }
-    if (index <= 0) return { top: rects[0]!.top, left: rects[0]!.left, width: rects[0]!.right - rects[0]!.left }
-    const previous = rects[index - 1]!
-    return { top: previous.bottom, left: previous.left, width: previous.right - previous.left }
-  })
-  const dropMarkerStyle = computed(() => {
-    const marker = dropMarker.value
-    const container = containerRef.value
-    if (!marker || !container) return {}
-    const containerRect = container.getBoundingClientRect()
-    const offset = dragActive.value && draggingGroupId.value
-      ? 14
-      : 0
-    return options.direction === 'horizontal'
-      ? {
-          left: `${marker.left - containerRect.left + container.scrollLeft + offset}px`,
-          top: '8px',
-          height: `${Math.max(18, marker.height! - 16)}px`,
-        }
-      : {
-          top: `${marker.top - containerRect.top + container.scrollTop + offset}px`,
-          left: '8px',
-          width: `${Math.max(18, marker.width! - 16)}px`,
-        }
-  })
+  function sameIds(left: number[], right: number[]) {
+    return left.length === right.length
+      && left.every((id, index) => id === right[index])
+  }
 
   function freezeRects() {
     const container = containerRef.value
-    if (!container) {
-      itemRects.value = []
-      return
-    }
-    itemRects.value = [...container.querySelectorAll<HTMLElement>('[data-group-id]')]
+    if (!container) return
+    const draggableItems = options.items().filter((item) => item.draggable !== false)
+    draggableIdSet = new Set(draggableItems.map((item) => item.groupId))
+    const rows = [...container.querySelectorAll<HTMLElement>('[data-group-id]')]
       .map((element) => {
-        const groupId = Number(element.dataset.groupId)
         const rect = element.getBoundingClientRect()
         return {
-          groupId,
+          groupId: Number(element.dataset.groupId),
           left: rect.left,
           top: rect.top,
           right: rect.right,
@@ -125,62 +98,113 @@ export function useGroupDragSort(options: UseGroupDragSortOptions) {
           ? a.left - b.left
           : a.top - b.top
       ))
-    startRects = itemRects.value
+    startRects = rows
+    currentRects = rows
+    originalIds = rows.map((rect) => rect.groupId)
+    originalDraggableIds = originalIds.filter((id) => draggableIdSet.has(id))
   }
 
   function findDropIndex(clientX: number, clientY: number) {
-    const rects = itemRects.value
-    if (options.direction === 'horizontal') {
-      const first = rects[0]
-      if (first && clientX < first.left) return 0
-      for (let index = 0; index < rects.length; index += 1) {
-        const rect = rects[index]!
-        if (clientX < rect.left + (rect.right - rect.left) / 2) return index
-      }
-      return rects.length
-    }
+    const rects = currentRects.filter((rect) => draggableIdSet.has(rect.groupId))
     for (let index = 0; index < rects.length; index += 1) {
       const rect = rects[index]!
-      if (clientY < rect.top + (rect.bottom - rect.top) / 2) return index
+      const pointer = options.direction === 'horizontal' ? clientX : clientY
+      const start = options.direction === 'horizontal' ? rect.left : rect.top
+      const end = options.direction === 'horizontal' ? rect.right : rect.bottom
+      if (pointer < start + (end - start) / 2) return index
     }
     return rects.length
+  }
+
+  function previewIdsForSlot(slot: number) {
+    const reordered = moveItemToInsertionSlot(
+      originalDraggableIds,
+      (id) => String(id),
+      String(draggingGroupId.value),
+      slot,
+    )
+    let index = 0
+    return originalIds.map((id) => (
+      draggableIdSet.has(id) ? reordered[index++]! : id
+    ))
+  }
+
+  function createGhost(sourceElement: HTMLElement, width: number, height: number) {
+    const clone = sourceElement.cloneNode(true) as HTMLElement
+    clone.classList.remove('is-group-dragging')
+    clone.classList.add('group-drag-ghost')
+    clone.setAttribute('aria-hidden', 'true')
+    clone.setAttribute('inert', '')
+    clone.removeAttribute('data-group-id')
+    clone.removeAttribute('tabindex')
+    clone.querySelectorAll('[id]').forEach((element) => element.removeAttribute('id'))
+    clone.style.position = 'fixed'
+    clone.style.top = '0px'
+    clone.style.left = '0px'
+    clone.style.width = `${width}px`
+    clone.style.height = `${height}px`
+    document.body.appendChild(clone)
+    ghostElement = clone
+  }
+
+  function placeGhost() {
+    if (!origin || !ghostElement) return
+    const width = ghostElement.offsetWidth
+    const height = ghostElement.offsetHeight
+    const x = Math.max(6, Math.min(
+      origin.pointerX - origin.grabOffsetX,
+      window.innerWidth - width - 6,
+    ))
+    const y = Math.max(4, Math.min(
+      origin.pointerY - origin.grabOffsetY,
+      window.innerHeight - height - 4,
+    ))
+    const scale = options.direction === 'horizontal' ? 1.035 : 1.012
+    ghostElement.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${scale})`
+  }
+
+  function resolveScrollElement(container: HTMLElement) {
+    if (options.direction === 'horizontal') return container
+    let element = container.parentElement
+    while (element) {
+      const overflow = window.getComputedStyle(element).overflowY
+      if (
+        (overflow === 'auto' || overflow === 'scroll')
+        && element.scrollHeight > element.clientHeight + 1
+      ) {
+        return element
+      }
+      element = element.parentElement
+    }
+    return null
   }
 
   function beginDrag() {
     const container = containerRef.value
     if (!origin || !container) return
     freezeRects()
-    const startRect = itemRects.value.find((item) => item.groupId === draggingGroupId.value)
-    if (!startRect) return
-    dropIndex.value = itemRects.value.findIndex((item) => item.groupId === draggingGroupId.value)
-    dropIndex.value = dropIndex.value < 0 ? -1 : dropIndex.value + 1
-    ghost.value = {
-      x: startRect.left,
-      y: startRect.top,
-      width: startRect.right - startRect.left,
-      height: startRect.bottom - startRect.top,
-    }
-    dragActive.value = true
-    placeGhost()
-  }
-
-  function placeGhost() {
-    if (!origin) return
-    const width = Math.min(
-      options.direction === 'vertical'
-        ? Math.min(ghost.value.width, 360)
-        : ghost.value.width,
-      window.innerWidth - 16,
+    const draggedRect = currentRects.find((rect) => rect.groupId === draggingGroupId.value)
+    const sourceElement = [...container.querySelectorAll<HTMLElement>('[data-group-id]')]
+      .find((element) => Number(element.dataset.groupId) === draggingGroupId.value)
+    if (!draggedRect || !sourceElement) return
+    scrollElement = resolveScrollElement(container)
+    origin.scrollLeft = container.scrollLeft
+    origin.scrollTop = scrollElement?.scrollTop ?? 0
+    origin.grabOffsetX = origin.startX - draggedRect.left
+    origin.grabOffsetY = origin.startY - draggedRect.top
+    lastPreviewIds = originalIds
+    dropIndex = originalDraggableIds.indexOf(draggingGroupId.value)
+    createGhost(
+      sourceElement,
+      draggedRect.right - draggedRect.left,
+      draggedRect.bottom - draggedRect.top,
     )
-    ghost.value = {
-      ...ghost.value,
-      width: width || ghost.value.width,
-      x: Math.max(8, Math.min(
-        origin.pointerX - (options.direction === 'vertical' ? 120 : 24),
-        window.innerWidth - width - 8,
-      )),
-      y: origin.pointerY - ghost.value.height / 2,
+    dragActive.value = true
+    if (!container.hasPointerCapture(origin.pointerId)) {
+      container.setPointerCapture(origin.pointerId)
     }
+    updateDrop(origin.pointerX, origin.pointerY)
+    placeGhost()
   }
 
   function clearTimers() {
@@ -193,51 +217,145 @@ export function useGroupDragSort(options: UseGroupDragSortOptions) {
       autoScrollFrame = null
     }
     autoScrollDirection = 0
+    autoScrollIntensity = 0
+    autoScrollRemainder = 0
+    lastEdgeScrollTime = null
+  }
+
+  function clearClickSuppression() {
+    if (suppressClickTimer !== null) {
+      window.clearTimeout(suppressClickTimer)
+      suppressClickTimer = null
+    }
+    suppressClick = false
+  }
+
+  function suppressNextClick() {
+    suppressClick = true
+    if (suppressClickTimer !== null) window.clearTimeout(suppressClickTimer)
+    suppressClickTimer = window.setTimeout(() => {
+      suppressClickTimer = null
+      suppressClick = false
+    }, 0)
   }
 
   function resetDrag() {
     clearTimers()
+    ghostElement?.remove()
+    ghostElement = null
+    scrollElement = null
     origin = null
     draggingGroupId.value = 0
     dragActive.value = false
-    draggedName.value = ''
-    dropIndex.value = -1
-    itemRects.value = []
     startRects = []
+    currentRects = []
+    originalIds = []
+    originalDraggableIds = []
+    draggableIdSet = new Set()
+    lastPreviewIds = []
+    dropIndex = -1
   }
 
-  function captureDropTarget() {
-    const draggedId = draggingGroupId.value
-    const target = dropTarget()
-    resetDrag()
-    if (draggedId && target && draggedId !== target.targetId) {
-      void options.onReorder(draggedId, target.targetId, target.placement)
-    }
-  }
-
-  function edgeScroll() {
+  function updateRectsForScroll() {
+    if (!origin) return
     const container = containerRef.value
-    if (!container || !dragActive.value || !autoScrollDirection) {
+    if (!container) return
+    if (options.direction === 'horizontal') {
+      const delta = container.scrollLeft - origin.scrollLeft
+      currentRects = startRects.map((rect) => ({
+        ...rect,
+        left: rect.left - delta,
+        right: rect.right - delta,
+      }))
+      return
+    }
+    const delta = (scrollElement?.scrollTop ?? 0) - origin.scrollTop
+    currentRects = startRects.map((rect) => ({
+      ...rect,
+      top: rect.top - delta,
+      bottom: rect.bottom - delta,
+    }))
+  }
+
+  function updatePreview(slot: number) {
+    const previewIds = previewIdsForSlot(slot)
+    if (sameIds(previewIds, lastPreviewIds)) return
+    lastPreviewIds = previewIds
+    options.onPreviewReorder(previewIds)
+  }
+
+  function edgeScroll(timestamp: number) {
+    if (!scrollElement || !dragActive.value || !autoScrollDirection) {
+      autoScrollFrame = null
+      autoScrollIntensity = 0
+      lastEdgeScrollTime = null
+      return
+    }
+    const elapsed = lastEdgeScrollTime === null
+      ? 16.67
+      : Math.min(Math.max(timestamp - lastEdgeScrollTime, 0), MAX_FRAME_MS)
+    lastEdgeScrollTime = timestamp
+    const speed = MIN_EDGE_SCROLL_SPEED
+      + (MAX_EDGE_SCROLL_SPEED - MIN_EDGE_SCROLL_SPEED) * autoScrollIntensity ** 2
+    autoScrollRemainder += autoScrollDirection * speed * elapsed / 1000
+    const step = Math.trunc(autoScrollRemainder)
+    if (step === 0) {
+      autoScrollFrame = window.requestAnimationFrame(edgeScroll)
+      return
+    }
+    autoScrollRemainder -= step
+    const property = options.direction === 'horizontal' ? 'scrollLeft' : 'scrollTop'
+    const previous = scrollElement[property]
+    scrollElement[property] += step
+    if (scrollElement[property] === previous) {
+      autoScrollDirection = 0
+      autoScrollIntensity = 0
+      autoScrollRemainder = 0
+      lastEdgeScrollTime = null
       autoScrollFrame = null
       return
     }
-    container.scrollLeft += autoScrollDirection * MAX_EDGE_SCROLL_STEP
-    if (origin) updateDrop(origin.pointerX, origin.pointerY)
+    if (origin) {
+      updateRectsForScroll()
+      dropIndex = findDropIndex(origin.pointerX, origin.pointerY)
+      updatePreview(dropIndex)
+      placeGhost()
+    }
     autoScrollFrame = window.requestAnimationFrame(edgeScroll)
   }
 
-  function updateEdgeScroll(clientX: number) {
-    const container = containerRef.value
-    if (!container || options.direction !== 'horizontal') {
+  function updateEdgeScroll(clientX: number, clientY: number) {
+    if (!scrollElement) {
       autoScrollDirection = 0
+      autoScrollIntensity = 0
       return
     }
-    const rect = container.getBoundingClientRect()
-    autoScrollDirection = clientX < rect.left + EDGE_SCROLL_PX
-      ? -1
-      : clientX > rect.right - EDGE_SCROLL_PX
-        ? 1
-        : 0
+    const rect = scrollElement.getBoundingClientRect()
+    let nextDirection = 0
+    let distance = 0
+    if (options.direction === 'horizontal') {
+      if (clientX < rect.left + EDGE_SCROLL_PX) {
+        nextDirection = -1
+        distance = clientX - rect.left
+      } else if (clientX > rect.right - EDGE_SCROLL_PX) {
+        nextDirection = 1
+        distance = rect.right - clientX
+      }
+    } else if (clientY < rect.top + EDGE_SCROLL_PX) {
+      nextDirection = -1
+      distance = clientY - rect.top
+    } else if (clientY > rect.bottom - EDGE_SCROLL_PX) {
+      nextDirection = 1
+      distance = rect.bottom - clientY
+    }
+    if (nextDirection !== autoScrollDirection) {
+      autoScrollRemainder = 0
+      lastEdgeScrollTime = null
+    }
+    autoScrollDirection = nextDirection
+    autoScrollIntensity = nextDirection
+      ? Math.max(0, Math.min(1, 1 - distance / EDGE_SCROLL_PX))
+      : 0
     if (autoScrollDirection && autoScrollFrame === null) {
       autoScrollFrame = window.requestAnimationFrame(edgeScroll)
     }
@@ -245,176 +363,114 @@ export function useGroupDragSort(options: UseGroupDragSortOptions) {
 
   function updateDrop(clientX: number, clientY: number) {
     if (!dragActive.value) return
-    if (!itemRects.value.length) freezeRects()
-    const container = containerRef.value
-    if (container && options.direction === 'horizontal' && origin) {
-      const scrollDelta = container.scrollLeft - origin.scrollLeft
-      itemRects.value = startRects.map((rect) => ({
-        ...rect,
-        left: rect.left - scrollDelta,
-        right: rect.right - scrollDelta,
-      }))
-    }
-    dropIndex.value = findDropIndex(clientX, clientY)
-    updateEdgeScroll(clientX)
+    updateRectsForScroll()
+    dropIndex = findDropIndex(clientX, clientY)
+    updatePreview(dropIndex)
+    updateEdgeScroll(clientX, clientY)
   }
 
-  function dropTarget() {
-    const items = sortedItems.value
-    const draggableItems = items.filter((item) => item.groupId > 0 && item.draggable !== false)
-    const from = draggableItems.findIndex((item) => item.groupId === draggingGroupId.value)
-    if (from < 0 || dropIndex.value < 0 || !draggableItems.length) return null
-    const slot = Math.max(0, Math.min(dropIndex.value, items.length))
-    if (slot <= 0) {
-      const first = draggableItems[0]
-      return first && first.groupId !== draggingGroupId.value
-        ? { targetId: first.groupId, placement: 'before' as const }
-        : null
-    }
-    if (slot >= items.length) {
-      const last = draggableItems[draggableItems.length - 1]
-      return last && last.groupId !== draggingGroupId.value
-        ? { targetId: last.groupId, placement: 'after' as const }
-        : null
-    }
-    const after = items[slot]
-    if (after && after.groupId > 0 && after.draggable !== false && after.groupId !== draggingGroupId.value) {
-      return { targetId: after.groupId, placement: 'before' as const }
-    }
-    const before = items[slot - 1]
-    if (before && before.groupId > 0 && before.draggable !== false && before.groupId !== draggingGroupId.value) {
-      return { targetId: before.groupId, placement: 'after' as const }
-    }
-    return null
-  }
-
-  function handlePointerDown(event: PointerEvent, groupId: number, groupName: string) {
+  function handlePointerDown(event: PointerEvent, groupId: number) {
     if (options.disabled() || origin) return
     if (event.pointerType === 'mouse' && event.button !== 0) return
-    const item = sortedItems.value.find((entry) => entry.groupId === groupId)
-    if (!item || item.draggable === false) return
-    if (options.longPressOnTouch && event.pointerType === 'touch') {
-      event.preventDefault()
-    }
-    const target = event.currentTarget as HTMLElement
-    if ((event.target as Element | null)?.closest('input')) return
-    target.setPointerCapture(event.pointerId)
+    const interactive = (event.target as Element | null)?.closest(INTERACTIVE_SELECTOR)
+    if (interactive && interactive !== event.currentTarget) return
+    const item = options.items().find((entry) => entry.groupId === groupId)
+    const container = containerRef.value
+    if (!item || item.draggable === false || !container) return
+    container.setPointerCapture(event.pointerId)
     origin = {
       pointerId: event.pointerId,
       pointerX: event.clientX,
       pointerY: event.clientY,
       startX: event.clientX,
       startY: event.clientY,
-      scrollLeft: containerRef.value?.scrollLeft ?? 0,
-      sourceElement: target,
+      scrollLeft: container.scrollLeft,
+      scrollTop: 0,
+      grabOffsetX: 0,
+      grabOffsetY: 0,
+      sourceElement: container,
     }
     draggingGroupId.value = groupId
-    draggedName.value = groupName
     clearTimers()
     if (event.pointerType === 'touch' && options.longPressOnTouch) {
       longPressTimer = window.setTimeout(() => {
         longPressTimer = null
-        if (!origin) return
         beginDrag()
       }, TOUCH_LONG_PRESS_MS)
     }
   }
 
   function handleClick(groupId: number) {
+    if (suppressClick) {
+      suppressClick = false
+      return
+    }
     if (dragActive.value) return
     options.onTap?.(groupId)
   }
 
   function handlePointerMove(event: PointerEvent) {
     if (!origin || origin.pointerId !== event.pointerId) return
-    if (event.cancelable) event.preventDefault()
+    if (dragActive.value && event.cancelable) event.preventDefault()
     origin.pointerX = event.clientX
     origin.pointerY = event.clientY
-    const distance = Math.hypot(
-      event.clientX - origin.startX,
-      event.clientY - origin.startY,
-    )
     if (!dragActive.value) {
+      const distance = Math.hypot(
+        event.clientX - origin.startX,
+        event.clientY - origin.startY,
+      )
       if (event.pointerType !== 'touch' && distance >= MOUSE_START_DISTANCE) {
         beginDrag()
       }
     }
     if (!dragActive.value) return
-    if (!origin.sourceElement.hasPointerCapture(event.pointerId)) {
-      origin.sourceElement.setPointerCapture(event.pointerId)
-    }
     updateDrop(event.clientX, event.clientY)
     placeGhost()
   }
 
-  function handleTouchMove(event: TouchEvent) {
-    if (!origin) return
-    const touch = event.touches[0]
-    if (!touch) return
-    origin.pointerX = touch.clientX
-    origin.pointerY = touch.clientY
-    if (dragActive.value && event.cancelable) event.preventDefault()
-    if (!dragActive.value) return
-    updateDrop(touch.clientX, touch.clientY)
-    placeGhost()
-  }
-
-  function handleTouchEnd(event: TouchEvent) {
-    if (!origin) return
-    if (!dragActive.value) {
-      resetDrag()
-      return
-    }
-    const touch = event.changedTouches[0]
-    if (touch) {
-      origin.pointerX = touch.clientX
-      origin.pointerY = touch.clientY
-      updateDrop(touch.clientX, touch.clientY)
-    }
-    captureDropTarget()
-  }
-
-  async function handlePointerUp(event: PointerEvent) {
+  function finishDrag(event: PointerEvent, cancelled = false) {
     if (!origin || origin.pointerId !== event.pointerId) return
-    if (event.pointerType === 'touch') return
-    origin.pointerX = event.clientX
-    origin.pointerY = event.clientY
-    if (dragActive.value) updateDrop(event.clientX, event.clientY)
-    const shouldReorder = dragActive.value
-    const target = dropTarget()
+    if (!cancelled) {
+      origin.pointerX = event.clientX
+      origin.pointerY = event.clientY
+      if (dragActive.value) updateDrop(event.clientX, event.clientY)
+    }
+    const wasActive = dragActive.value
     const draggedId = draggingGroupId.value
-    const source = event.currentTarget as HTMLElement
-    if (source.hasPointerCapture(event.pointerId)) source.releasePointerCapture(event.pointerId)
+    const originalOrder = originalIds
+    const finalIds = wasActive && !cancelled && dropIndex >= 0
+      ? previewIdsForSlot(dropIndex)
+      : originalOrder
+    const changed = wasActive && !cancelled && !sameIds(finalIds, originalOrder)
+    const source = origin.sourceElement
+    if (source.hasPointerCapture(event.pointerId)) {
+      source.releasePointerCapture(event.pointerId)
+    }
     resetDrag()
-    if (shouldReorder && draggedId && target && draggedId !== target.targetId) {
-      await nextTick()
-      await options.onReorder(draggedId, target.targetId, target.placement)
+    if (wasActive) {
+      suppressNextClick()
+      if (changed) void options.onReorder(finalIds, draggedId)
+      else options.onPreviewReorder(originalOrder)
+    } else if (!cancelled) {
+      suppressNextClick()
+      options.onTap?.(draggedId)
     }
   }
 
-  function handlePointerCancel(event: PointerEvent) {
-    if (!origin || origin.pointerId !== event.pointerId) return
+  onBeforeUnmount(() => {
     resetDrag()
-  }
-
-  onBeforeUnmount(resetDrag)
-
+    clearClickSuppression()
+  })
 
   return {
     containerRef,
     draggingGroupId,
     dragActive,
-    draggedName,
-    dropMarker,
-    dropMarkerStyle,
-    ghost,
     handlePointerDown,
     handleClick,
     handlePointerMove,
-    handleTouchMove,
-    handleTouchEnd,
-    handlePointerUp,
-    handlePointerCancel,
+    handlePointerUp: (event: PointerEvent) => finishDrag(event),
+    handlePointerCancel: (event: PointerEvent) => finishDrag(event, true),
     resetDrag,
   }
 }

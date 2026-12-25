@@ -8,10 +8,12 @@ import {
   getBookSourceStats,
   getVisibleSelection,
   isEditorTextUnchanged,
+  moveItemToInsertionSlot,
   moveBookSourcesToEdge,
   removeBookSourceGroups,
   toBookSourceDeletePayload,
   toRssSourceDeletePayload,
+  withSequentialSourceOrder,
 } from './sourceSelection'
 import type { BookSource, RssSource } from '../types'
 
@@ -166,6 +168,27 @@ describe('sourceSelection', () => {
 
     expect(moveBookSourcesToEdge(sources, new Set(), 'top')).toBe(sources)
     expect(moveBookSourcesToEdge(sources, new Set(), 'bottom')).toBe(sources)
+  })
+
+  it('moves a source to the requested insertion slot', () => {
+    const sources = ['a', 'b', 'c', 'd']
+    const keyOf = (item: string) => item
+
+    expect(moveItemToInsertionSlot(sources, keyOf, 'a', 2)).toEqual(['b', 'a', 'c', 'd'])
+    expect(moveItemToInsertionSlot(sources, keyOf, 'd', 0)).toEqual(['d', 'a', 'b', 'c'])
+    expect(moveItemToInsertionSlot(sources, keyOf, 'b', 4)).toEqual(['a', 'c', 'd', 'b'])
+    expect(moveItemToInsertionSlot(sources, keyOf, 'b', 1)).toBe(sources)
+    expect(moveItemToInsertionSlot(sources, keyOf, 'b', 2)).toBe(sources)
+  })
+
+  it('assigns contiguous custom orders for persisted drag order', () => {
+    const sources: RssSource[] = [
+      { sourceName: 'A', sourceUrl: 'a', customOrder: 9 },
+      { sourceName: 'B', sourceUrl: 'b', customOrder: -2 },
+    ]
+
+    expect(withSequentialSourceOrder(sources, 1).map((source) => source.customOrder)).toEqual([1, 2])
+    expect(sources.map((source) => source.customOrder)).toEqual([9, -2])
   })
 
   it('sorts pinned, then newly added, then ordinary, then sunk sources', () => {

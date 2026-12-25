@@ -6,6 +6,7 @@ use serde_json::Value;
 use crate::error::error::{ApiResponse, AppError};
 use crate::model::rss::{RssArticle, RssSource};
 use crate::util::time::now_ts;
+use tauri_plugin_dialog::DialogExt;
 
 #[derive(Debug, Deserialize)]
 pub struct RemoteRssSourceParam {
@@ -107,7 +108,8 @@ pub async fn get_rss_sources(
     state: tauri::State<'_, AppState>,
 ) -> Result<ApiResponse<Value>, AppError> {
     let user_ns = "default";
-    let list = read_list::<RssSource>(&state, &user_ns, "rssSources.json").await?;
+    let mut list = read_list::<RssSource>(&state, &user_ns, "rssSources.json").await?;
+    sort_rss_sources(&mut list);
     Ok(ApiResponse::ok(
         serde_json::to_value(list).unwrap_or_default(),
     ))
@@ -116,7 +118,7 @@ pub async fn get_rss_sources(
 #[tauri::command]
 pub async fn save_rss_source(
     state: tauri::State<'_, AppState>,
-    req: RssSource,
+    mut req: RssSource,
 ) -> Result<ApiResponse<Value>, AppError> {
     let user_ns = "default";
     if req.source_url.is_empty() {
@@ -126,6 +128,9 @@ pub async fn save_rss_source(
         return Err(AppError::BadRequest("RSS名称不能为空".to_string()));
     }
     let mut list = read_list::<RssSource>(&state, &user_ns, "rssSources.json").await?;
+    if !list.iter().any(|source| source.source_url == req.source_url) {
+        ensure_new_rss_order(&list, &mut req);
+    }
     upsert_by_key(&mut list, req, |s| s.source_url.clone());
     write_list(&state, &user_ns, "rssSources.json", &list).await?;
     Ok(ApiResponse::ok(Value::String("".to_string())))
@@ -139,7 +144,10 @@ pub async fn save_rss_sources(
     let user_ns = "default";
     let mut list = read_list::<RssSource>(&state, &user_ns, "rssSources.json").await?;
     req.retain(|s| !s.source_url.is_empty() && !s.source_name.is_empty());
-    for s in req {
+    for mut s in req {
+        if !list.iter().any(|source| source.source_url == s.source_url) {
+            ensure_new_rss_order(&list, &mut s);
+        }
         upsert_by_key(&mut list, s, |v| v.source_url.clone());
     }
     write_list(&state, &user_ns, "rssSources.json", &list).await?;
@@ -202,6 +210,41 @@ pub async fn read_remote_rss_source_file(
         .map_err(|e| AppError::BadRequest(format!("序列化RSS源失败: {}", e)))?;
 
     Ok(ApiResponse::ok(vec![json_str]))
+}
+
+/// 桌面端导出订阅源；浏览器端由前端下载。
+#[tauri::command]
+pub async fn export_rss_sources_to_file(
+    app: tauri::AppHandle,
+    sources: Vec<RssSource>,
+) -> Result<ApiResponse<Value>, AppError> {
+    let Some(file) = app
+        .dialog()
+        .file()
+        .set_title("导出订阅源")
+        .set_file_name(format!(
+            "reader-rss-sources-{}.json",
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        ))
+        .add_filter("JSON 文件", &["json"])
+        .blocking_save_file()
+    else {
+        return Ok(ApiResponse::ok(
+            serde_json::json!({"saved": false, "cancelled": true}),
+        ));
+    };
+    let path = file
+        .into_path()
+        .map_err(|error| AppError::BadRequest(format!("无法访问导出路径：{error}")))?;
+    let json = serde_json::to_vec_pretty(&sources)
+        .map_err(|error| AppError::Internal(error.into()))?;
+    tokio::fs::write(&path, json)
+        .await
+        .map_err(|error| AppError::Internal(error.into()))?;
+    Ok(ApiResponse::ok(serde_json::json!({
+        "saved": true,
+        "path": path.to_string_lossy(),
+    })))
 }
 
 #[tauri::command]
@@ -788,6 +831,22 @@ where
     }
 }
 
+fn sort_rss_sources(list: &mut [RssSource]) {
+    list.sort_by_key(|source| source.custom_order.unwrap_or(0));
+}
+
+fn ensure_new_rss_order(list: &[RssSource], source: &mut RssSource) {
+    if source.custom_order.unwrap_or(0) > 0 {
+        return;
+    }
+    let max_order = list
+        .iter()
+        .filter_map(|item| item.custom_order)
+        .max()
+        .unwrap_or(0);
+    source.custom_order = Some(max_order + 1);
+}
+
 fn remove_rss_sources_by_url(list: &mut Vec<RssSource>, targets: &[RssSource]) -> usize {
     let before = list.len();
     let target_urls = targets
@@ -1021,5 +1080,40 @@ mod tests {
         // 非法地址要报错而不是放行。
         assert!(reject_non_public_target("not a url").is_err());
         assert!(reject_non_public_target("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn rss_sources_follow_custom_order_and_keep_legacy_ties_stable() {
+        let mut legacy_a = rss_source("Legacy A", "https://a.example");
+        let mut legacy_b = rss_source("Legacy B", "https://b.example");
+        legacy_a.custom_order = None;
+        legacy_b.custom_order = Some(0);
+        let mut third = rss_source("Third", "https://c.example");
+        third.custom_order = Some(3);
+        let mut first = rss_source("First", "https://d.example");
+        first.custom_order = Some(1);
+
+        let mut list = vec![third, legacy_a, first, legacy_b];
+        sort_rss_sources(&mut list);
+
+        assert_eq!(
+            list.iter()
+                .map(|source| source.source_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Legacy A", "Legacy B", "First", "Third"]
+        );
+    }
+
+    #[test]
+    fn new_rss_sources_append_after_existing_custom_order() {
+        let mut existing = rss_source("Existing", "https://existing.example");
+        existing.custom_order = Some(4);
+        let list = vec![existing];
+        let mut incoming = rss_source("New", "https://new.example");
+        incoming.custom_order = Some(0);
+
+        ensure_new_rss_order(&list, &mut incoming);
+
+        assert_eq!(incoming.custom_order, Some(5));
     }
 }

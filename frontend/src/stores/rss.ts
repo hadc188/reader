@@ -28,6 +28,8 @@ export const useRssStore = defineStore('rss', () => {
   const singleUrlMode = ref(false)
   /** 单 URL 源的地址是否由源里的 JS 求值得到(自动选到可用节点)。 */
   const singleUrlResolved = ref(false)
+  let reorderRevision = 0
+  let reorderQueue: Promise<void> = Promise.resolve()
 
   const activeSource = computed(() => sources.value.find((item) => item.sourceUrl === activeSourceUrl.value) || null)
   const enabledSources = computed(() => sources.value.filter((source) => source.enabled !== false))
@@ -109,6 +111,23 @@ export const useRssStore = defineStore('rss', () => {
   async function addSources(list: RssSource[]) {
     await saveRssSources(list)
     await fetchSources()
+  }
+
+  /** 串行保存拖拽顺序，失败时回滚。 */
+  async function reorderSources(ordered: RssSource[]) {
+    const previous = sources.value
+    sources.value = ordered
+    const revision = ++reorderRevision
+    const task = reorderQueue
+      .catch(() => undefined)
+      .then(() => saveRssSources(ordered).then(() => undefined))
+    reorderQueue = task.catch(() => undefined)
+    try {
+      await task
+    } catch (error) {
+      if (revision === reorderRevision) sources.value = previous
+      throw error
+    }
   }
 
   async function removeSource(source: RssSource) {
@@ -295,6 +314,7 @@ export const useRssStore = defineStore('rss', () => {
     singleUrlResolved,
     fetchSources,
     addSources,
+    reorderSources,
     removeSource,
     removeSources,
     fetchArticles,

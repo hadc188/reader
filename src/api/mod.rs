@@ -152,6 +152,7 @@ pub fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + '
         commands::rss::delete_rss_source,
         commands::rss::delete_rss_sources,
         commands::rss::read_remote_rss_source_file,
+        commands::rss::export_rss_sources_to_file,
         commands::rss::read_rss_source_file,
         commands::rss::get_rss_articles,
         commands::rss::get_rss_content,

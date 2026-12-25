@@ -96,30 +96,57 @@
           </label>
         </div>
 
-        <div class="source-list">
-          <div v-if="!filteredSources.length" class="source-empty">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
-              <path d="M4 11a9 9 0 0 1 9 9" />
-              <path d="M4 4a16 16 0 0 1 16 16" />
-              <circle cx="5" cy="19" r="1" />
-            </svg>
-            <strong>{{ store.sources.length ? '没有匹配的订阅源' : '还没有订阅源' }}</strong>
-            <span>{{ store.sources.length ? '调整搜索词或分组后再试' : '新增源，或从 JSON 文件导入' }}</span>
-          </div>
-
-          <button
-            v-for="source in filteredSources"
+        <div
+          :ref="bindDragContainer"
+          class="source-list"
+          :class="{ 'is-dragging': dragActive }"
+          @pointermove="handlePointerMove"
+          @pointerup="handlePointerUp"
+          @pointercancel="handlePointerCancel"
+        >
+          <TransitionGroup
+            v-if="displaySources.length"
+            name="source-reorder"
+            tag="div"
+            class="source-items"
+          >
+            <div
+            v-for="source in displaySources"
             :key="source.sourceUrl"
-            type="button"
+            :data-sort-id="source.sourceUrl"
             class="source-row"
             :class="{
               active: editingSource?.sourceUrl === source.sourceUrl,
               selected: selectedSourceUrls.has(source.sourceUrl),
               disabled: source.enabled === false,
+              dragging: dragActive && draggingId === source.sourceUrl,
             }"
+            role="button"
+            tabindex="0"
             @click="editSource(source)"
+            @keydown.enter.self.prevent="editSource(source)"
+            @keydown.space.self.prevent="editSource(source)"
             @contextmenu.prevent="handleSourceContextMenu($event, source)"
           >
+            <button
+              class="row-drag-handle"
+              type="button"
+              :disabled="!canReorder || filteredSources.length < 2"
+              :title="dragHandleTitle"
+              :aria-label="`拖动调整 ${source.sourceName} 的顺序`"
+              @pointerdown="handlePointerDown($event, { id: source.sourceUrl })"
+              @contextmenu.stop.prevent
+              @click.stop
+            >
+              <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                <circle cx="5" cy="3" r="1.2" />
+                <circle cx="11" cy="3" r="1.2" />
+                <circle cx="5" cy="8" r="1.2" />
+                <circle cx="11" cy="8" r="1.2" />
+                <circle cx="5" cy="13" r="1.2" />
+                <circle cx="11" cy="13" r="1.2" />
+              </svg>
+            </button>
             <label class="row-check" @click.stop>
               <input
                 type="checkbox"
@@ -175,7 +202,17 @@
                 </svg>
               </button>
             </span>
-          </button>
+          </div>
+          </TransitionGroup>
+          <div v-else class="source-empty">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+              <path d="M4 11a9 9 0 0 1 9 9" />
+              <path d="M4 4a16 16 0 0 1 16 16" />
+              <circle cx="5" cy="19" r="1" />
+            </svg>
+            <strong>{{ store.sources.length ? '没有匹配的订阅源' : '还没有订阅源' }}</strong>
+            <span>{{ store.sources.length ? '调整搜索词或分组后再试' : '新增源，或从 JSON 文件导入' }}</span>
+          </div>
         </div>
 
         <button
@@ -543,12 +580,22 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { readRemoteRssSourceFile, readRssSourceFile, saveRssSource } from '../api/rss'
+import {
+  exportRssSources as exportRssSourcesToFile,
+  readRemoteRssSourceFile,
+  readRssSourceFile,
+  saveRssSource,
+} from '../api/rss'
+import { isTauriRuntime } from '../api/transport'
 import { useAppStore } from '../stores/app'
 import { useRssStore } from '../stores/rss'
 import { showContextMenu } from '../composables/useContextMenu'
+import { useVerticalDragSort } from '../composables/useVerticalDragSort'
 import type { RssSource } from '../types'
-import { getVisibleSelection } from '../utils/sourceSelection'
+import {
+  getVisibleSelection,
+  withSequentialSourceOrder,
+} from '../utils/sourceSelection'
 
 type EditorTab = 'basic' | 'rules' | 'advanced'
 
@@ -619,6 +666,64 @@ const enabledCount = computed(
   () => store.sources.filter((source) => source.enabled !== false).length,
 )
 
+const canReorder = computed(() => !filterText.value.trim() && !filterGroup.value)
+const dragHandleTitle = computed(() => (
+  canReorder.value ? '拖动排序' : '清空搜索和分组筛选后可拖动排序'
+))
+const previewOrder = ref<string[] | null>(null)
+
+const displaySources = computed(() => {
+  if (!previewOrder.value) return filteredSources.value
+  const byUrl = new Map(
+    filteredSources.value.map((source) => [source.sourceUrl, source]),
+  )
+  const reordered = previewOrder.value.flatMap((url) => {
+    const source = byUrl.get(url)
+    return source ? [source] : []
+  })
+  return reordered.length === filteredSources.value.length
+    ? reordered
+    : filteredSources.value
+})
+
+watch(() => store.sources, () => {
+  if (!dragActive.value) previewOrder.value = null
+})
+
+function bindDragContainer(element: unknown) {
+  containerRef.value = element instanceof HTMLElement ? element : null
+}
+
+const {
+  containerRef,
+  draggingId,
+  dragActive,
+  handlePointerDown,
+  handlePointerMove,
+  handlePointerUp,
+  handlePointerCancel,
+} = useVerticalDragSort({
+  items: () => filteredSources.value.map((source) => ({
+    id: source.sourceUrl,
+  })),
+  disabled: () => !canReorder.value || filteredSources.value.length < 2,
+  onPreviewReorder: (orderedIds) => {
+    previewOrder.value = orderedIds
+  },
+  onReorder: (orderedIds) => {
+    const byUrl = new Map(
+      filteredSources.value.map((source) => [source.sourceUrl, source]),
+    )
+    const reordered = orderedIds.flatMap((url) => {
+      const source = byUrl.get(url)
+      return source ? [source] : []
+    })
+    previewOrder.value = null
+    if (reordered.length !== filteredSources.value.length) return
+    return reorderRssSources(withSequentialSourceOrder(reordered, 1))
+  },
+})
+
 onMounted(async () => {
   window.addEventListener('keydown', handleWindowKeydown)
   window.addEventListener('resize', syncLayoutMode)
@@ -682,6 +787,24 @@ function toggleEditorGroup(group: string) {
     groups.add(group)
   }
   formState.sourceGroup = Array.from(groups).join(', ')
+}
+
+function syncEditingSourceOrder() {
+  const activeUrl = editingSource.value?.sourceUrl
+  if (!activeUrl) return
+  const latest = store.sources.find((source) => source.sourceUrl === activeUrl)
+  if (latest) formState.customOrder = latest.customOrder ?? 0
+}
+
+async function reorderRssSources(reordered: RssSource[]) {
+  const task = store.reorderSources(reordered)
+  syncEditingSourceOrder()
+  try {
+    await task
+  } catch (error) {
+    syncEditingSourceOrder()
+    appStore.showToast((error as Error).message || '订阅源排序保存失败', 'error')
+  }
 }
 
 async function refreshAll() {
@@ -932,7 +1055,18 @@ async function importRemoteJson() {
   }
 }
 
-function exportSources() {
+async function exportSources() {
+  if (isTauriRuntime()) {
+    try {
+      const result = await exportRssSourcesToFile(store.sources)
+      if (result.cancelled) return
+      appStore.showToast('订阅源已导出', 'success')
+    } catch (error) {
+      appStore.showToast((error as Error).message || '导出失败', 'error')
+    }
+    return
+  }
+
   const blob = new Blob([JSON.stringify(store.sources, null, 2)], {
     type: 'application/json;charset=utf-8',
   })
@@ -940,8 +1074,10 @@ function exportSources() {
   const anchor = document.createElement('a')
   anchor.href = url
   anchor.download = `reader-rss-sources-${Date.now()}.json`
+  document.body.appendChild(anchor)
   anchor.click()
-  URL.revokeObjectURL(url)
+  anchor.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 0)
 }
 
 function handleWindowKeydown(event: KeyboardEvent) {
@@ -1247,6 +1383,7 @@ watch(() => store.sources, pruneSelection)
 }
 
 .source-list {
+  position: relative;
   flex: 1;
   min-height: 0;
   overflow: auto;
@@ -1254,18 +1391,32 @@ watch(() => store.sources, pruneSelection)
   overscroll-behavior: contain;
 }
 
+.source-list.is-dragging {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.source-items {
+  position: relative;
+}
+
+.source-reorder-move {
+  transition: transform 220ms cubic-bezier(0.2, 0, 0, 1);
+}
+
 .source-row {
   position: relative;
-    width: 100%;
-    min-height: 64px;
+  width: 100%;
+  min-height: 64px;
   display: flex;
   align-items: center;
   gap: 9px;
-    padding: 8px;
+  padding: 8px;
   border: 1px solid transparent;
   border-radius: var(--radius-md);
   color: var(--color-text);
   text-align: left;
+  cursor: pointer;
   transition:
     background var(--duration-fast) var(--ease-out),
     border-color var(--duration-fast) var(--ease-out);
@@ -1299,8 +1450,69 @@ watch(() => store.sources, pruneSelection)
   border-color: var(--color-selected-border);
 }
 
+.source-row.dragging {
+  opacity: 0;
+  pointer-events: none;
+}
+
 .source-row.disabled .source-copy {
   opacity: 0.55;
+}
+
+.row-drag-handle {
+  width: 18px;
+  height: 28px;
+  flex: 0 0 18px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: grab;
+  touch-action: none;
+}
+
+.row-drag-handle:hover:not(:disabled) {
+  background: var(--color-bg-hover);
+  color: var(--color-text-secondary);
+}
+
+.row-drag-handle:active:not(:disabled) {
+  cursor: grabbing;
+}
+
+.row-drag-handle:disabled {
+  opacity: 0.24;
+  cursor: default;
+}
+
+.row-drag-handle svg {
+  width: 14px;
+  height: 14px;
+}
+
+.source-drag-ghost {
+  position: fixed !important;
+  z-index: 12000;
+  top: 0 !important;
+  left: 0 !important;
+  margin: 0 !important;
+  box-sizing: border-box;
+  border: 1px solid var(--color-primary-soft-border) !important;
+  border-radius: var(--radius-md) !important;
+  background: var(--color-bg-elevated) !important;
+  box-shadow:
+    0 18px 42px rgba(27, 34, 40, 0.2),
+    0 4px 12px rgba(27, 34, 40, 0.1);
+  opacity: 1 !important;
+  pointer-events: none !important;
+  transform-origin: center;
+  will-change: transform;
+}
+
+.source-drag-ghost * {
+  pointer-events: none !important;
 }
 
 .row-check {
@@ -2253,6 +2465,12 @@ watch(() => store.sources, pruneSelection)
 
   .dialog-backdrop {
     padding: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .source-reorder-move {
+    transition-duration: 1ms;
   }
 }
 </style>

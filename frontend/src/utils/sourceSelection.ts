@@ -8,6 +8,35 @@ export function getVisibleSelection<T>(
   return visibleItems.filter((item) => selectedKeys.has(keyOf(item)))
 }
 
+/** 按原列表的插入槽位移动一项。 */
+export function moveItemToInsertionSlot<T>(
+  items: T[],
+  keyOf: (item: T) => string,
+  draggedKey: string,
+  insertionSlot: number,
+) {
+  const from = items.findIndex((item) => keyOf(item) === draggedKey)
+  if (from < 0) return items
+  const slot = Math.max(0, Math.min(insertionSlot, items.length))
+  if (slot === from || slot === from + 1) return items
+  const next = [...items]
+  const [dragged] = next.splice(from, 1)
+  if (!dragged) return items
+  next.splice(slot > from ? slot - 1 : slot, 0, dragged)
+  return next
+}
+
+/** 写入连续 customOrder（手机端 upOrder 语义）。 */
+export function withSequentialSourceOrder<T extends { customOrder?: number }>(
+  items: T[],
+  startIndex = 0,
+) {
+  return items.map((item, index) => ({
+    ...item,
+    customOrder: startIndex + index,
+  }))
+}
+
 export function toBookSourceDeletePayload(sources: Pick<BookSource, 'bookSourceUrl'>[]) {
   return sources.map((source) => ({ bookSourceUrl: source.bookSourceUrl }))
 }

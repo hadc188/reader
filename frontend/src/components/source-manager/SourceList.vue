@@ -4,60 +4,96 @@
       <div class="loading-spinner"></div>
       <p>加载书源中...</p>
     </div>
-    <div v-else class="source-list">
-      <article
-        v-for="source in sources"
-        :key="source.bookSourceUrl"
-        class="source-item"
-        :class="{
-          active: activeUrl === source.bookSourceUrl,
-          selected: selectedUrls.has(source.bookSourceUrl),
-        }"
-        @contextmenu.prevent="$emit('contextmenu', { source, event: $event })"
+    <div
+      v-else
+      :ref="bindDragContainer"
+      class="source-list"
+      :class="{ 'is-dragging': dragActive }"
+      @pointermove="handlePointerMove"
+      @pointerup="handlePointerUp"
+      @pointercancel="handlePointerCancel"
+    >
+      <TransitionGroup
+        v-if="displaySources.length"
+        name="source-reorder"
+        tag="div"
+        class="source-items"
       >
-        <label class="row-check" @click.stop>
-          <input
-            type="checkbox"
-            :checked="selectedUrls.has(source.bookSourceUrl)"
-            @change="$emit('toggle-selection', source)"
-          />
-        </label>
-        <button class="source-info" type="button" @click="$emit('edit', source)">
-          <span class="source-name">{{ source.bookSourceName }}</span>
-          <span class="source-url">{{ source.bookSourceUrl }}</span>
-          <span v-if="source.bookSourceGroup" class="source-group">{{ source.bookSourceGroup }}</span>
-        </button>
-        <div class="source-actions">
+        <article
+          v-for="source in displaySources"
+          :key="source.bookSourceUrl"
+          :data-sort-id="source.bookSourceUrl"
+          class="source-item"
+          :class="{
+            active: activeUrl === source.bookSourceUrl,
+            selected: selectedUrls.has(source.bookSourceUrl),
+            dragging: dragActive && draggingId === source.bookSourceUrl,
+          }"
+          @contextmenu.prevent="$emit('contextmenu', { source, event: $event })"
+        >
           <button
-            class="icon-btn small"
+            class="row-drag-handle"
             type="button"
-            :title="isPinned(source) ? '取消置顶' : '置顶'"
-            :class="{ pinned: isPinned(source) }"
-            @click="togglePin(source)"
+            :disabled="!canReorder || sources.length < 2"
+            :title="dragHandleTitle"
+            :aria-label="`拖动调整 ${source.bookSourceName} 的顺序`"
+            @pointerdown="handlePointerDown($event, { id: source.bookSourceUrl })"
+            @contextmenu.stop.prevent
+            @click.stop
           >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M12 17v5" />
-              <path d="M9 10.8V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v6.8l1.5 2.2a1 1 0 0 1-.8 1.5H8.3a1 1 0 0 1-.8-1.5L9 10.8Z" />
+            <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+              <circle cx="5" cy="3" r="1.2" />
+              <circle cx="11" cy="3" r="1.2" />
+              <circle cx="5" cy="8" r="1.2" />
+              <circle cx="11" cy="8" r="1.2" />
+              <circle cx="5" cy="13" r="1.2" />
+              <circle cx="11" cy="13" r="1.2" />
             </svg>
           </button>
-          <label class="toggle" title="启用状态">
-            <input type="checkbox" :checked="source.enabled !== false" @change="$emit('toggle-enabled', source)" />
-            <span class="toggle-slider"></span>
+          <label class="row-check" @click.stop>
+            <input
+              type="checkbox"
+              :checked="selectedUrls.has(source.bookSourceUrl)"
+              @change="$emit('toggle-selection', source)"
+            />
           </label>
-          <button class="icon-btn small" type="button" title="编辑" @click="$emit('edit', source)">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M12 20h9" />
-              <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
-            </svg>
+          <button class="source-info" type="button" @click="$emit('edit', source)">
+            <span class="source-name">{{ source.bookSourceName }}</span>
+            <span class="source-url">{{ source.bookSourceUrl }}</span>
+            <span v-if="source.bookSourceGroup" class="source-group">{{ source.bookSourceGroup }}</span>
           </button>
-          <button class="icon-btn small danger" type="button" title="删除" @click="$emit('delete', source)">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M3 6h18M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
-            </svg>
-          </button>
-        </div>
-      </article>
-      <div v-if="!sources.length" class="empty-state">
+          <div class="source-actions">
+            <button
+              class="icon-btn small"
+              type="button"
+              :title="isPinned(source) ? '取消置顶' : '置顶'"
+              :class="{ pinned: isPinned(source) }"
+              @click="togglePin(source)"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M12 17v5" />
+                <path d="M9 10.8V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v6.8l1.5 2.2a1 1 0 0 1-.8 1.5H8.3a1 1 0 0 1-.8-1.5L9 10.8Z" />
+              </svg>
+            </button>
+            <label class="toggle" title="启用状态">
+              <input type="checkbox" :checked="source.enabled !== false" @change="$emit('toggle-enabled', source)" />
+              <span class="toggle-slider"></span>
+            </label>
+            <button class="icon-btn small" type="button" title="编辑" @click="$emit('edit', source)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M12 20h9" />
+                <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+              </svg>
+            </button>
+            <button class="icon-btn small danger" type="button" title="删除" @click="$emit('delete', source)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M3 6h18M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
+              </svg>
+            </button>
+          </div>
+        </article>
+      </TransitionGroup>
+      <div v-else class="empty-state">
         <strong>{{ emptyTitle }}</strong>
         <span>{{ emptyDescription }}</span>
       </div>
@@ -66,15 +102,19 @@
 </template>
 
 <script setup lang="ts">
+import { computed, ref, watch } from 'vue'
 import type { BookSource } from '../../types'
+import { useVerticalDragSort } from '../../composables/useVerticalDragSort'
+import { withSequentialSourceOrder } from '../../utils/sourceSelection'
 
-defineProps<{
+const props = defineProps<{
   sources: BookSource[]
   loading: boolean
   selectedUrls: ReadonlySet<string>
   activeUrl?: string
   emptyTitle: string
   emptyDescription: string
+  reorderEnabled?: boolean
 }>()
 
 function isPinned(source: BookSource) {
@@ -97,7 +137,65 @@ const emit = defineEmits<{
   pin: [source: BookSource]
   unpin: [source: BookSource]
   contextmenu: [{ source: BookSource; event: MouseEvent }]
+  reorder: [sources: BookSource[]]
 }>()
+
+const canReorder = computed(() => props.reorderEnabled !== false)
+const dragHandleTitle = computed(() => {
+  if (!canReorder.value) return '清空搜索和分组筛选后可拖动排序'
+  return '拖动排序'
+})
+const previewOrder = ref<string[] | null>(null)
+
+const displaySources = computed(() => {
+  if (!previewOrder.value) return props.sources
+  const byUrl = new Map(
+    props.sources.map((source) => [source.bookSourceUrl, source]),
+  )
+  const reordered = previewOrder.value.flatMap((url) => {
+    const source = byUrl.get(url)
+    return source ? [source] : []
+  })
+  return reordered.length === props.sources.length ? reordered : props.sources
+})
+
+watch(() => props.sources, () => {
+  if (!dragActive.value) previewOrder.value = null
+})
+
+function bindDragContainer(element: unknown) {
+  containerRef.value = element instanceof HTMLElement ? element : null
+}
+
+const {
+  containerRef,
+  draggingId,
+  dragActive,
+  handlePointerDown,
+  handlePointerMove,
+  handlePointerUp,
+  handlePointerCancel,
+} = useVerticalDragSort({
+  items: () => props.sources.map((source) => ({
+    id: source.bookSourceUrl,
+  })),
+  disabled: () => !canReorder.value || props.sources.length < 2,
+  onPreviewReorder: (orderedIds) => {
+    previewOrder.value = orderedIds
+  },
+  onReorder: (orderedIds) => {
+    const byUrl = new Map(
+      props.sources.map((source) => [source.bookSourceUrl, source]),
+    )
+    const reordered = orderedIds.flatMap((url) => {
+      const source = byUrl.get(url)
+      return source ? [source] : []
+    })
+    previewOrder.value = null
+    if (reordered.length !== props.sources.length) return
+    emit('reorder', withSequentialSourceOrder(reordered))
+  },
+})
 </script>
 
 <style scoped>
@@ -112,13 +210,27 @@ const emit = defineEmits<{
 }
 
 .source-list {
+  position: relative;
   flex: 1;
   overflow: auto;
 }
 
+.source-list.is-dragging {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.source-items {
+  position: relative;
+}
+
+.source-reorder-move {
+  transition: transform 220ms cubic-bezier(0.2, 0, 0, 1);
+}
+
 .source-item {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 12px;
   padding: 13px 14px;
@@ -133,6 +245,68 @@ const emit = defineEmits<{
 .source-item.selected {
   background: rgba(201, 127, 58, 0.1);
   box-shadow: inset 3px 0 0 var(--color-primary);
+}
+
+.source-item.dragging {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.row-drag-handle {
+  width: 22px;
+  height: 30px;
+  margin: -4px 0;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: grab;
+  touch-action: none;
+}
+
+.row-drag-handle:hover:not(:disabled) {
+  background: var(--color-bg-hover);
+  color: var(--color-text-secondary);
+}
+
+.row-drag-handle:active:not(:disabled) {
+  cursor: grabbing;
+}
+
+.row-drag-handle:disabled {
+  opacity: 0.24;
+  cursor: default;
+}
+
+.row-drag-handle svg {
+  width: 15px;
+  height: 15px;
+}
+
+.source-drag-ghost {
+  position: fixed !important;
+  z-index: 12000;
+  top: 0 !important;
+  left: 0 !important;
+  margin: 0 !important;
+  box-sizing: border-box;
+  border: 1px solid var(--color-primary-soft-border) !important;
+  border-radius: var(--radius-md) !important;
+  background: var(--color-bg-elevated) !important;
+  box-shadow:
+    0 18px 42px rgba(27, 34, 40, 0.2),
+    0 4px 12px rgba(27, 34, 40, 0.1);
+  opacity: 1 !important;
+  overflow: hidden;
+  pointer-events: none !important;
+  transform-origin: center;
+  will-change: transform;
+}
+
+.source-drag-ghost * {
+  pointer-events: none !important;
 }
 
 .row-check {
@@ -299,12 +473,18 @@ const emit = defineEmits<{
 
 @media (max-width: 560px) {
   .source-item {
-    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-columns: auto auto minmax(0, 1fr);
   }
 
   .source-actions {
-    grid-column: 2;
+    grid-column: 3;
     justify-content: flex-start;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .source-reorder-move {
+    transition-duration: 1ms;
   }
 }
 </style>

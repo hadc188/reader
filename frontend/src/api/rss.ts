@@ -1,4 +1,4 @@
-import { get, post, invokeUpload } from './invoke'
+import { get, post, invokeEnvelope, invokeUpload } from './invoke'
 import { FILE_NAME_HEADER, encodeFileName } from './uploadHeader'
 import type { RssArticle, RssSource } from '../types'
 
@@ -74,5 +74,12 @@ export async function readRssSourceFile(file: File) {
     'read_rss_source_file',
     { [FILE_NAME_HEADER]: encodeFileName(file.name) },
     file,
+  )
+}
+
+export function exportRssSources(sources: RssSource[]) {
+  return invokeEnvelope<{ saved: boolean; cancelled?: boolean; path?: string }>(
+    'export_rss_sources_to_file',
+    { sources },
   )
 }

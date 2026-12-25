@@ -68,6 +68,8 @@
               @pin="pinSource"
               @unpin="unpinSource"
               @contextmenu="handleSourceContextMenu"
+              :reorder-enabled="!filterText && !filterGroup"
+              @reorder="reorderSources"
             />
 
             <SourceEditorPanel
@@ -193,6 +195,8 @@ const filterText = ref('')
 const filterGroup = ref('')
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const selectedSourceUrls = ref(new Set<string>())
+let sourceReorderRevision = 0
+let sourceReorderQueue: Promise<void> = Promise.resolve()
 
 const subscriptionPanelVisible = ref(false)
 const remoteUrl = ref('')
@@ -605,6 +609,46 @@ async function moveSelectedSources(edge: 'top' | 'bottom') {
   }
 }
 
+/** 乐观更新并串行保存，失败后重新加载实际顺序。 */
+function reorderSources(reordered: BookSource[]) {
+  const previous = sources.value
+  sources.value = reordered
+  syncEditorOrderAfterListChange(reordered)
+
+  const revision = ++sourceReorderRevision
+  const task = sourceReorderQueue
+    .catch(() => undefined)
+    .then(() => saveBookSources(reordered).then(() => undefined))
+  sourceReorderQueue = task.catch(() => undefined)
+  return task
+    .then(() => {
+      if (revision === sourceReorderRevision) {
+        sourceStore.fetchSources(true).catch(() => undefined)
+      }
+    })
+    .catch((error: unknown) => {
+      if (revision !== sourceReorderRevision) return
+      sources.value = previous
+      syncEditorOrderAfterListChange(previous)
+      appStore.showToast((error as Error).message || '书源排序保存失败', 'error')
+      void loadSources()
+    })
+}
+
+function syncEditorOrderAfterListChange(list: BookSource[]) {
+  const current = editingSource.value
+  const latest = current
+    ? list.find((source) => source.bookSourceUrl === current.bookSourceUrl)
+    : undefined
+  if (current && latest) {
+    if (isEditorUnchanged()) {
+      editSource(latest)
+    } else {
+      current.customOrder = latest.customOrder
+    }
+  }
+}
+
 /** 单源沉底: 复用批量的排序计算, 但提示语按单源措辞。置顶走后端 pinSource(数值等价)。 */
 async function sinkSourceToBottom(source: BookSource) {
   const targetUrls = new Set([source.bookSourceUrl])
@@ -852,7 +896,7 @@ async function saveEditor() {
         throw new Error('书源链接不能为空')
       }
     }
-    await saveBookSources(parsed)
+    await saveBookSources(withLatestSourceOrder(parsed))
     appStore.showToast(`保存书源成功（${parsed.length} 个）`, 'success')
     await loadSources()
     const latest = sources.value.find((item) => item.bookSourceUrl === parsed[0].bookSourceUrl)
@@ -871,7 +915,7 @@ async function handleSourceLogin() {
       throw new Error('请填写书源名称和地址')
     }
     sourceLoginLoading.value = true
-    await saveBookSource(parsed)
+    await saveBookSource(withLatestSourceOrder([parsed])[0]!)
     await loadSources()
     if (!props.modelValue) return
     loginSource.value = parsed
@@ -881,6 +925,29 @@ async function handleSourceLogin() {
   } finally {
     sourceLoginLoading.value = false
   }
+}
+
+/** 保存编辑内容时保留列表拖动产生的最新顺序。 */
+function withLatestSourceOrder(items: BookSource[]) {
+  let baselineItems: BookSource[] = []
+  try {
+    const raw = JSON.parse(editorBaseline.value)
+    baselineItems = (Array.isArray(raw) ? raw : [raw]) as BookSource[]
+  } catch {
+    return items
+  }
+  const baselineByUrl = new Map(
+    baselineItems.map((source) => [source.bookSourceUrl, source]),
+  )
+  return items.map((source) => {
+    const latest = sources.value.find(
+      (item) => item.bookSourceUrl === source.bookSourceUrl,
+    )
+    if (!latest) return source
+    const baselineOrder = baselineByUrl.get(source.bookSourceUrl)?.customOrder
+    if (source.customOrder !== baselineOrder) return source
+    return { ...source, customOrder: latest.customOrder }
+  })
 }
 
 function triggerFileImport() {

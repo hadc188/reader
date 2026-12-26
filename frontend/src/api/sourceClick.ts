@@ -19,14 +19,7 @@ export interface ShowBrowserRequest {
    * 嵌入」并整页替换成拦截提示。独立窗口里 window.top === window，这些检测都不触发。
    */
   externalWindow?: boolean
-  /**
-   * 发起这次打开操作的**书源地址**（`bookSourceUrl`）。
-   *
-   * 由后端随请求带回，前端要原样转给 `openExternalWindow` 的第三个参数：
-   * 独立窗口据此套用书源自己的 User-Agent、按移动/桌面选窗口尺寸、并把已有
-   * Cookie 注入窗口。缺了它，移动端 H5 登录页（如 `fanqienovel.com`）会按
-   * 桌面宽度渲染，显示不全且无法下滑。
-   */
+  /** 书源地址，用于沿用 User-Agent、窗口尺寸和 Cookie。 */
   bookSourceUrl?: string | null
   /**
    * 等待确认的标识：有值时这个独立窗口是 `startBrowserAwait` 打开的，

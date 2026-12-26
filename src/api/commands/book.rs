@@ -1,7 +1,13 @@
 use crate::api::commands::{decode_header_file_name, decode_upload_body};
 use crate::api::AppState;
 use crate::error::error::{ApiResponse, AppError};
-use crate::model::{book::Book, book_chapter::BookChapter, book_source::BookSource, cache_manifest::{CacheFailedEntry, CacheManifest}, search::SearchBook};
+use crate::model::{
+    book::{apply_book_source_type, Book},
+    book_chapter::BookChapter,
+    book_source::BookSource,
+    cache_manifest::{CacheFailedEntry, CacheManifest},
+    search::SearchBook,
+};
 use crate::service::book_service::BookService;
 use crate::service::local_epub_book::{
     is_local_epub_origin, is_local_epub_url, LocalEpubBookService, LOCAL_EPUB_ORIGIN,
@@ -1905,6 +1911,13 @@ pub async fn save_book_core(
     if let Some(toc_url) = &req.toc_url {
         req.toc_url = Some(repair_encoded_url(toc_url));
     }
+    let source_for_book = state
+        .book_source_service
+        .get(&user_ns, &req.origin)
+        .await?;
+    if let Some(source) = source_for_book.as_ref() {
+        apply_book_source_type(&mut req, source.book_source_type);
+    }
 
     let previous_local_identity = state
         .book_service
@@ -1933,10 +1946,7 @@ pub async fn save_book_core(
 
     // 缺目录地址/书名时先落库返回，详情放后台补齐，避免阻塞「加入书架」。
     let enrich_source = if req.toc_url.is_none() || req.name.trim().is_empty() {
-        state
-            .book_source_service
-            .get(&user_ns, &req.origin)
-            .await?
+        source_for_book
     } else {
         None
     };
@@ -2049,6 +2059,13 @@ pub async fn save_books_core(
         if let Some(toc_url) = &book.toc_url {
             book.toc_url = Some(repair_encoded_url(toc_url));
         }
+        if let Some(source) = state
+            .book_source_service
+            .get(&user_ns, &book.origin)
+            .await?
+        {
+            apply_book_source_type(book, source.book_source_type);
+        }
     }
 
     let saved = state.book_service.save_books(&user_ns, req).await?;
@@ -2147,6 +2164,7 @@ pub async fn set_book_source(
     updated.origin = new_source.book_source_url.clone();
     updated.origin_name = Some(new_source.book_source_name.clone());
     updated.toc_url = None;
+    apply_book_source_type(&mut updated, new_source.book_source_type);
 
     // 换源前从旧书缓存读取候选, 既用于元数据回填, 也用于为新书 URL 预置缓存。
     let mut candidates_for_seed: Vec<SearchBook> = Vec::new();

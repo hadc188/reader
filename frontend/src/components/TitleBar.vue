@@ -9,6 +9,7 @@
       'surface-open': surface !== null,
       'settings-surface-open': surface === 'settings',
       'reader-surface-open': surface === 'reader-panel',
+      'manga-titlebar': isMangaReader,
     }"
     :style="titlebarStyle"
   >
@@ -55,20 +56,31 @@ import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useReaderStore } from '../stores/reader'
+import { useSourceStore } from '../stores/source'
 import { useAppStore } from '../stores/app'
 import { isTauriRuntime } from '../api/transport'
+import { isImageBook } from '../utils/bookType'
 
 const { surface = null } = defineProps<{
   surface?: 'settings' | 'reader-panel' | null
 }>()
 
 const readerStore = useReaderStore()
+const sourceStore = useSourceStore()
 const appStore = useAppStore()
 const route = useRoute()
 const isTauri = isTauriRuntime()
 const appWindow = isTauri ? getCurrentWindow() : null
 const isMaximized = ref(false)
 const isReader = computed(() => route.name === 'reader')
+const currentSource = computed(() => sourceStore.sources.find((source) => (
+  source.bookSourceUrl.replace(/\/+$/, '')
+    === (readerStore.book?.origin || '').replace(/\/+$/, '')
+)))
+const isMangaReader = computed(() => isReader.value && isImageBook(
+  readerStore.book,
+  currentSource.value?.bookSourceType,
+))
 /** 上/下工具栏是否呼出。有背景图时标题栏要和工具栏一起变成同一层毛玻璃，
  *  否则顶部会重新出现"标题栏透图、工具栏带色"的材质分层。 */
 const readerControlsVisible = computed(() => readerStore.readerControlsVisible)
@@ -95,6 +107,13 @@ const titlebarStyle = computed(() => {
     : 'var(--color-bg-elevated)'
 
   if (isReader.value) {
+    if (isMangaReader.value) {
+      return {
+        '--titlebar-surface-background': '#17191d',
+        background: 'var(--manga-reader-bg, #0d0e10)',
+        color: '#eef0f2',
+      }
+    }
     const readerBackground = readerStore.readerTheme
     const readerFontColor = readerBackground.fontColor
     // 有背景图且工具栏呼出时，标题栏也铺同一层主题色玻璃：工具栏已经用
@@ -232,6 +251,17 @@ onBeforeUnmount(() => cleanup())
 .titlebar.reader-titlebar.reader-glass-open:not(.solid-chrome) {
   backdrop-filter: blur(16px) saturate(130%);
   -webkit-backdrop-filter: blur(16px) saturate(130%);
+}
+
+.titlebar.reader-titlebar.manga-titlebar {
+  border-bottom-color: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  text-shadow: none;
+}
+
+.titlebar.manga-titlebar .titlebar-title {
+  opacity: 0;
 }
 
 .titlebar.has-custom-background {

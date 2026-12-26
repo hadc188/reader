@@ -13,7 +13,7 @@ const router = createRouter({
     {
       path: '/reader',
       name: 'reader',
-      component: () => import('../views/ReaderView.vue'),
+      component: () => import('../views/ReaderEntryView.vue'),
     },
     {
       path: '/explore',

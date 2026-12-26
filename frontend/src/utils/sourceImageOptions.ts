@@ -23,6 +23,8 @@ export interface SourceImageOption {
   width: string
   /** 用于提示的显示文本（`displayText` / `num` / `text`）。 */
   label: string
+  /** 逐图请求头（Legado `,{json}` 里的 `headers`）。 */
+  headers: Record<string, string>
 }
 
 const SVG_BASE64_MARKER = ';base64,'
@@ -81,12 +83,21 @@ export function parseSourceImageOptions(rawSrc: string): SourceImageOption | nul
       const value = option[key]
       return typeof value === 'string' || typeof value === 'number' ? String(value) : ''
     }
+    const headers: Record<string, string> = {}
+    if (option.headers && typeof option.headers === 'object' && !Array.isArray(option.headers)) {
+      Object.entries(option.headers as Record<string, unknown>).forEach(([name, value]) => {
+        if (typeof value === 'string' || typeof value === 'number') {
+          headers[name] = String(value)
+        }
+      })
+    }
     return {
       url: rawSrc.slice(0, separator.index).trim(),
       style: asText('style').toLowerCase(),
       click: asText('click'),
       width: asText('width'),
       label: asText('displayText') || asText('num') || asText('text'),
+      headers,
     }
   }
   return null
@@ -167,6 +178,9 @@ export function processSourceImageOptions(root: HTMLElement) {
 
     image.dataset.sourceRawSrc = rawSrc
     image.setAttribute('src', ensureSvgNamespace(parsed.url))
+    if (Object.keys(parsed.headers).length) {
+      image.dataset.sourceHeaders = JSON.stringify(parsed.headers)
+    }
 
     if (parsed.click) {
       image.dataset.sourceClick = parsed.click
@@ -201,6 +215,8 @@ export function rewriteSourceImageUrls(
       source: sourceUrl,
       chapter: chapterUrl,
     })
+    const headers = image.dataset.sourceHeaders
+    if (headers) query.set('headers', headers)
     image.setAttribute('src', `${readerOrigin}/chapterImage?${query.toString()}`)
   })
 }

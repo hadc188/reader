@@ -3108,6 +3108,8 @@ const JS_PRELUDE: &str = r#"(function (g) {
   // 函数 —— 取不到就是 login is not defined, 发现页整块失效。
   src.loginUrl = si.loginUrl;
   src.loginUi = si.loginUi;
+  src.getLoginUrl = function () { return S(si.loginUrl); };
+  src.getLoginUi = function () { return S(si.loginUi); };
   // legado 的 `getVariable()` 在**无值**时返回空串，不是 `undefined`/`null`。
   //
   // 书源普遍写 `var v = source.getVariable(); if (v == "") { set(0); }` 做首次
@@ -6620,6 +6622,20 @@ mod tests {
     }
     use super::*;
 
+    #[test]
+    fn source_login_ui_getter_matches_legado_bean_property() {
+        let source = crate::model::book_source::BookSource {
+            book_source_url: "https://source.example/".to_string(),
+            login_ui: Some("[{\"name\":\"登录\"}]".to_string()),
+            ..Default::default()
+        };
+        let output = with_source(&source, || {
+            eval_js("typeof source.getLoginUi + '|' + source.getLoginUi()", "", "")
+        })
+        .expect("source.getLoginUi() 应当可调用");
+        assert_eq!(output, "function|[{\"name\":\"登录\"}]");
+    }
+
     /// `java.url` 必须取到当前请求地址, `urlNoQuery` 去掉 query。
     ///
     /// legado 里脚本的 `java` 是 `AnalyzeUrl` 实例, 上面有 `url`/`urlNoQuery`
@@ -7883,29 +7899,23 @@ mod tests {
         });
     }
 
-    /// 封面解密（issue #23）：`coverDecodeJs` 的 `result` 是**字节**，返回值也是字节。
-    ///
-    /// 18mh 的规则是
-    /// `java.createSymmetricCrypto("AES/CBC/NoPadding", key, iv).decrypt(result)`，
-    /// 密文与明文都含 ≥0x80 的字节。若 `result` 按字符串注入、`decrypt` 按
-    /// UTF-8 文本返回，解出来必然是花图 —— 这条用例把字节往返钉死。
+    /// `coverDecodeJs` 的输入和返回值都必须是原始字节。
     #[test]
     fn cover_decode_js_returns_raw_image_bytes() {
-        // AES-128/CBC/NoPadding, key/iv 取自 18mh 书源；明文是一个 JPEG 头
-        // + 0x00..0x3F + 尾部标记，长度 96（16 的整数倍）。
+        // AES-128/CBC/NoPadding；明文为 JPEG 头 + 0x00..0x3F + 尾部标记。
         let cipher_hex = "\
-            093de3b1fc4af46ff223ac4c8bdb076a2cd8265cb34aa1f5b2108d081a019956\
-            d014684a3ea5f29b05c20175c3d50f1e78835c48eef745af103df74d525e9010080\
-            cbb77195f73e94364a9dd5237613c674c340a17dc360501cb9b9ba5835b8b";
+            22f2953da45cbb8b80170b7da3808d0faa882724385d4c81e86e6bbaf30c05b8\
+            50b7ea440d380f3b01e6e64298f33b0862883bc93c338b3eb5082d4ff84266fc\
+            100784f295b16b043c08a99921500bfcbc4d17a5f3f32601883ea5a72364b0d6";
         let cipher: Vec<u8> = (0..cipher_hex.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(&cipher_hex[i..i + 2], 16).unwrap())
             .collect();
-        let rule = r#"java.createSymmetricCrypto("AES/CBC/NoPadding", "f5d965df75336270", "97b60394abc2fbe1").decrypt(result)"#;
+        let rule = r#"java.createSymmetricCrypto("AES/CBC/NoPadding", "0011223344556677", "0123456789abcdef").decrypt(result)"#;
 
         let source = BookSource {
             book_source_name: "封面解密".to_string(),
-            book_source_url: "https://18mh.example".to_string(),
+            book_source_url: "https://source.example".to_string(),
             cover_decode_js: Some(rule.to_string()),
             ..Default::default()
         };

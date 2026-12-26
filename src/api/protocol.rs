@@ -926,16 +926,27 @@ pub async fn chapter_image_route(
     };
     let header_source = source.clone();
     let header_context = context.clone();
-    let header_spec = tokio::task::spawn_blocking(move || {
+    let raw_option_headers = params.get("headers").cloned();
+    let prepared_headers = tokio::task::spawn_blocking(move || {
         crate::parser::js::with_http_context(header_context, || {
             crate::parser::js::with_source(&header_source, || {
-                crate::crawler::url_analyzer::source_header_spec(&header_source)
+                let header_spec =
+                    crate::crawler::url_analyzer::source_header_spec(&header_source)?;
+                let option_headers = raw_option_headers
+                    .map(|raw| {
+                        crate::crawler::url_analyzer::expand_source_templates(
+                            &raw,
+                            &header_source,
+                        )
+                    })
+                    .transpose()?;
+                Ok::<_, AppError>((header_spec, option_headers))
             })
         })
     })
     .await;
-    let header_spec = match header_spec {
-        Ok(Ok(spec)) => spec,
+    let (header_spec, option_headers) = match prepared_headers {
+        Ok(Ok(prepared)) => prepared,
         _ => {
             return http::Response::builder()
                 .status(400)
@@ -961,7 +972,8 @@ pub async fn chapter_image_route(
         }
     };
 
-    let headers = chapter_image_headers(header_spec.headers, chapter_url);
+    let mut headers = chapter_image_headers(header_spec.headers, chapter_url);
+    apply_option_headers(&mut headers, option_headers.as_deref());
     let request = client.get(target).headers(headers);
     let response = match request.send().await {
         Ok(response) => response,
@@ -985,7 +997,7 @@ pub async fn chapter_image_route(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("application/octet-stream")
         .to_string();
-    let bytes = match response.bytes().await {
+    let mut bytes = match response.bytes().await {
         Ok(bytes) => bytes.to_vec(),
         Err(_) => {
             return http::Response::builder()
@@ -994,11 +1006,82 @@ pub async fn chapter_image_route(
                 .unwrap_or_default()
         }
     };
+    bytes = decode_chapter_image(&source, &context, url, bytes).await;
     let content_type = chapter_image_content_type(&content_type, &bytes);
     bytes_response(bytes, &content_type, Some("86400"))
 }
 
+/// 合并图片选项里的逐图请求头；单项无效时保留书源请求头。
+fn apply_option_headers(headers: &mut http::HeaderMap, raw: Option<&str>) {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return;
+    };
+    let Ok(options) = serde_json::from_str::<HashMap<String, String>>(raw) else {
+        return;
+    };
+    for (name, value) in options {
+        let Ok(name) = http::HeaderName::from_bytes(name.as_bytes()) else {
+            continue;
+        };
+        let Ok(value) = http::HeaderValue::from_str(&value) else {
+            continue;
+        };
+        headers.insert(name, value);
+    }
+}
+
+/// 解密正文图片；失败或结果无效时返回原始字节。
+async fn decode_chapter_image(
+    source: &BookSource,
+    context: &crate::crawler::source_session::SourceHttpContext,
+    src: &str,
+    bytes: Vec<u8>,
+) -> Vec<u8> {
+    let Some(script) = source
+        .rule_content
+        .as_ref()
+        .and_then(|rule| rule.image_decode.as_deref())
+        .map(str::trim)
+        .filter(|script| !script.is_empty())
+        .map(str::to_string)
+    else {
+        return bytes;
+    };
+    let source = source.clone();
+    let context = context.clone();
+    let src = src.to_string();
+    let script_src = src.clone();
+    let original = bytes.clone();
+    let decoded = tokio::task::spawn_blocking(move || {
+        crate::parser::js::with_http_context(context, || {
+            crate::parser::js::with_source(&source, || {
+                crate::parser::js::eval_js_cover_decode(&script, &script_src, &original)
+            })
+        })
+    })
+    .await;
+    match decoded {
+        Ok(Ok(decoded))
+            if crate::service::book_service::sniff_image_content_type(&decoded).is_some() =>
+        {
+            decoded
+        }
+        Ok(Ok(_)) => bytes,
+        Ok(Err(error)) => {
+            tracing::warn!(%src, %error, "正文图片解密失败，保留原始字节");
+            bytes
+        }
+        Err(error) => {
+            tracing::warn!(%src, %error, "正文图片解密任务失败，保留原始字节");
+            bytes
+        }
+    }
+}
+
 fn chapter_image_content_type(content_type: &str, bytes: &[u8]) -> String {
+    if let Some(sniffed) = crate::service::book_service::sniff_image_content_type(bytes) {
+        return sniffed;
+    }
     let mime = content_type
         .split(';')
         .next()
@@ -1008,13 +1091,11 @@ fn chapter_image_content_type(content_type: &str, bytes: &[u8]) -> String {
     if mime.starts_with("image/") {
         return content_type.to_string();
     }
-    crate::service::book_service::sniff_image_content_type(bytes).unwrap_or_else(|| {
-        if content_type.trim().is_empty() {
-            "application/octet-stream".to_string()
-        } else {
-            content_type.to_string()
-        }
-    })
+    if content_type.trim().is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        content_type.to_string()
+    }
 }
 
 fn chapter_image_headers(
@@ -2886,10 +2967,10 @@ mod tests {
         // 初始加载已删掉 __readerPanelUrl(桥的 proxyUrl(url, storedHtml=true)),
         // 合并必须把 mode=register 送到上游, 否则页面永远是登录态。
         let params = parse_query("__readerPanelId=panel-1&mode=register");
-        let merged = merge_panel_outer_query("https://v1.vossc.com/user_login", &params, true).unwrap();
-        assert_eq!(merged, "https://v1.vossc.com/user_login?mode=register");
+        let merged = merge_panel_outer_query("https://api.source.example/user_login", &params, true).unwrap();
+        assert_eq!(merged, "https://api.source.example/user_login?mode=register");
         // 与真实域名校验配合, 合并结果仍在书源域名内
-        assert!(proxy_target_matches_source(&merged, "https://v1.vossc.com"));
+        assert!(proxy_target_matches_source(&merged, "https://api.source.example"));
     }
 
     #[test]
@@ -2974,15 +3055,15 @@ mod tests {
         // 初始加载形态: proxyUrl(url, storedHtml=true) 会删掉 __readerPanelUrl
         let initial = "http://reader.localhost/sourcePanel?__readerPanelId=panel-1";
         let params = parse_query("__readerPanelId=panel-1");
-        assert!(merge_panel_outer_query("https://v1.vossc.com/user_login", &params, true).is_none());
+        assert!(merge_panel_outer_query("https://api.source.example/user_login", &params, true).is_none());
         // 页面 sw('register') 等价: 在 location.href 上加 mode 后整页导航
         let navigated = format!("{initial}&mode=register");
         let params = parse_query("__readerPanelId=panel-1&mode=register");
-        let merged = merge_panel_outer_query("https://v1.vossc.com/user_login", &params, true).unwrap();
-        assert_eq!(merged, "https://v1.vossc.com/user_login?mode=register");
-        assert!(proxy_target_matches_source(&merged, "https://v1.vossc.com"));
+        let merged = merge_panel_outer_query("https://api.source.example/user_login", &params, true).unwrap();
+        assert_eq!(merged, "https://api.source.example/user_login?mode=register");
+        assert!(proxy_target_matches_source(&merged, "https://api.source.example"));
         // 面板 URL 自身不得被当成上游地址
-        assert!(!proxy_target_matches_source(&navigated, "https://v1.vossc.com"));
+        assert!(!proxy_target_matches_source(&navigated, "https://api.source.example"));
     }
 
     /// HTML 改写只代理同域资源。
@@ -3321,19 +3402,19 @@ mod tests {
     fn cover_query_carries_source_and_path() {
         let query = format!(
             "path={}&source={}",
-            urlencoding::encode("https://xi.dzuxta.cn/a/b.jpeg?auth_key=1-2-3"),
-            urlencoding::encode("https://18mh.net/novel"),
+            urlencoding::encode("https://img.example/a/b.jpeg?auth_key=1-2-3"),
+            urlencoding::encode("https://source.example/novel"),
         );
         let params: HashMap<String, String> =
             serde_urlencoded::from_str(&query).unwrap_or_default();
         assert_eq!(
             params.get("path").map(String::as_str),
-            Some("https://xi.dzuxta.cn/a/b.jpeg?auth_key=1-2-3"),
+            Some("https://img.example/a/b.jpeg?auth_key=1-2-3"),
             "封面地址里的 & ? 不能被查询串解析吃掉"
         );
         assert_eq!(
             params.get("source").map(String::as_str),
-            Some("https://18mh.net/novel")
+            Some("https://source.example/novel")
         );
     }
 
@@ -3358,13 +3439,29 @@ mod tests {
     }
 
     #[test]
+    fn chapter_image_applies_per_image_headers() {
+        let mut headers = chapter_image_headers(
+            vec![("User-Agent".to_string(), "Legado/3.0".to_string())],
+            "https://source.example/chapter/1",
+        );
+        apply_option_headers(
+            &mut headers,
+            Some(r#"{"Referer":"https://m.example/","X-Token":"abc","Bad Header":"x"}"#),
+        );
+        assert_eq!(headers.get("user-agent").unwrap(), "Legado/3.0");
+        assert_eq!(headers.get("referer").unwrap(), "https://m.example/");
+        assert_eq!(headers.get("x-token").unwrap(), "abc");
+        assert!(!headers.contains_key("bad header"));
+    }
+
+    #[test]
     fn chapter_image_hosts_follow_parsed_content() {
         let source = "https://chapter-image-host-test.invalid";
         remember_chapter_image_hosts(
             source,
-            r#"<img src="https://img3.readpai.com/3/3928/216193/234224.jpg">"#,
+            r#"<img src="https://img.example/3/3928/216193/234224.jpg">"#,
         );
-        assert!(chapter_image_host_allowed(source, "img3.readpai.com"));
+        assert!(chapter_image_host_allowed(source, "img.example"));
         assert!(!chapter_image_host_allowed(source, "127.0.0.1"));
         remember_chapter_image_hosts(
             "https://source.example/",
@@ -3432,6 +3529,11 @@ mod tests {
         assert_eq!(
             chapter_image_content_type("", b"\x89PNG\r\n\x1a\n"),
             "image/png"
+        );
+        assert_eq!(
+            chapter_image_content_type("image/jpeg", b"\x89PNG\r\n\x1a\n"),
+            "image/png",
+            "imageDecode 改变图片格式后不能继续沿用密文响应的 MIME"
         );
         assert_eq!(
             chapter_image_content_type("image/svg+xml; charset=utf-8", b"<svg />"),

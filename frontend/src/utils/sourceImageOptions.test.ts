@@ -73,6 +73,17 @@ describe('parseSourceImageOptions', () => {
     expect(parsed!.label).toBe('12')
     expect(parsed!.width).toBe('2em')
   })
+
+  it('保留逐图 headers，供图片代理分别设置图床请求头', () => {
+    const parsed = parseSourceImageOptions(
+      'https://cdn.example/a.jpg,{"headers":{"Referer":"https://m.example/","X-Token":7}}',
+    )
+    expect(parsed!.url).toBe('https://cdn.example/a.jpg')
+    expect(parsed!.headers).toEqual({
+      Referer: 'https://m.example/',
+      'X-Token': '7',
+    })
+  })
 })
 
 describe('processSourceImageOptions（用最小 DOM 桩，不依赖 jsdom）', () => {
@@ -134,7 +145,7 @@ describe('processSourceImageOptions（用最小 DOM 桩，不依赖 jsdom）', (
   })
 
   it('把远端图片改写到章节图片代理，data 图片不动', () => {
-    const remote = makeFakeImage('https://img3.readpai.com/3/3928/216193/234224.jpg').image
+    const remote = makeFakeImage('https://img.example/3/3928/216193/234224.jpg').image
     const inline = makeFakeImage('data:image/png;base64,AAAA').image
     const root = {
       querySelectorAll: (selector: string) => selector === 'img' ? [remote, inline] : [],
@@ -142,16 +153,31 @@ describe('processSourceImageOptions（用最小 DOM 桩，不依赖 jsdom）', (
 
     rewriteSourceImageUrls(
       root,
-      'https://www.bilinovel.net',
-      'https://www.bilinovel.net/novel/3928/216193.html',
+      'https://source.example',
+      'https://source.example/novel/3928/216193.html',
     )
 
     const proxied = new URL(remote.getAttribute('src')!)
     expect(proxied.pathname).toBe('/chapterImage')
-    expect(proxied.searchParams.get('path')).toBe('https://img3.readpai.com/3/3928/216193/234224.jpg')
-    expect(proxied.searchParams.get('source')).toBe('https://www.bilinovel.net')
-    expect(proxied.searchParams.get('chapter')).toBe('https://www.bilinovel.net/novel/3928/216193.html')
+    expect(proxied.searchParams.get('path')).toBe('https://img.example/3/3928/216193/234224.jpg')
+    expect(proxied.searchParams.get('source')).toBe('https://source.example')
+    expect(proxied.searchParams.get('chapter')).toBe('https://source.example/novel/3928/216193.html')
     expect(inline.getAttribute('src')).toBe('data:image/png;base64,AAAA')
+  })
+
+  it('把逐图 headers 传进图片代理查询串', () => {
+    const remote = makeFakeImage('https://img.example/a.jpg,{"headers":{"Referer":"https://m.example/"}}').image
+    const root = {
+      querySelectorAll: (selector: string) => selector === 'img' ? [remote] : [],
+    } as unknown as HTMLElement
+
+    processSourceImageOptions(root)
+    rewriteSourceImageUrls(root, 'https://source.example', 'https://source.example/ch/1')
+
+    const proxied = new URL(remote.getAttribute('src')!)
+    expect(JSON.parse(proxied.searchParams.get('headers') || '{}')).toEqual({
+      Referer: 'https://m.example/',
+    })
   })
 })
 

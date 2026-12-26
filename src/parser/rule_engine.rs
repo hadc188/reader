@@ -5102,6 +5102,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_manga_content_script_uses_lib_and_image_options() {
+        let engine = RuleEngine::new().unwrap();
+        let source = BookSource {
+            book_source_name: "漫画".to_string(),
+            book_source_url: "https://source.example/".to_string(),
+            js_lib: Some(
+                "function getUrl2() { return String(this.source.key).replace(/\\/$/, ''); }"
+                    .to_string(),
+            ),
+            rule_content: Some(ContentRule {
+                content: Some(
+                    r#"<js>
+var img=java.getString('.img-placeholder-wrap@img@data-src');
+var mobileUA = {
+"Referer":"{{getUrl2()}}/"
+};
+var options = JSON.stringify({"headers": mobileUA});
+img.split("\n").map(i => `<img src="${i},${options}">`).join("\n")
+</js>"#
+                        .to_string(),
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let body = r#"<div class="img-placeholder-wrap"><img src="placeholder.gif" data-src="https://img.example/1.jpg"></div>
+<div class="img-placeholder-wrap"><img src="placeholder.gif" data-src="https://img.example/2.jpg"></div>"#;
+
+        let content = engine.content(
+            &source,
+            body,
+            "https://source.example/chapter/1",
+            Some("https://source.example/book/1"),
+        );
+        assert!(content.contains("https://img.example/1.jpg"));
+        assert!(content.contains("https://img.example/2.jpg"));
+        assert!(content.contains(r#"{"headers":{"Referer":"{{getUrl2()}}/"}}"#));
+    }
+
     /// `@html` 提取后交给 JS, 未定义函数时回退为提取结果(legado 语义是 outerHtml)。
     #[test]
     fn test_content_rule_html_then_js_keeps_html() {

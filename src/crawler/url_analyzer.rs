@@ -342,7 +342,26 @@ fn eval_header_rule(rule: &str, source: &BookSource) -> Result<String, AppError>
     {
         return eval_js(script, "", &source.book_source_url).map_err(AppError::Internal);
     }
-    Ok(trimmed.to_string())
+    expand_source_templates(trimmed, source)
+}
+
+/// 求值规则中的 `{{...}}`，并保留书源与 jsLib 作用域。
+pub(crate) fn expand_source_templates(
+    rule: &str,
+    source: &BookSource,
+) -> Result<String, AppError> {
+    if !rule.contains("{{") {
+        return Ok(rule.to_string());
+    }
+    with_source(source, || {
+        replace_inline_js(
+            rule,
+            "",
+            1,
+            &source.book_source_url,
+            &source.book_source_url,
+        )
+    })
 }
 
 fn headers_from_value(value: &Value) -> Result<Vec<(String, String)>, AppError> {
@@ -946,6 +965,32 @@ mod tests {
     #[test]
     fn rejects_js_array_literal_as_options() {
         assert!(eval_options_as_js_literal("[1,2,3]").is_none());
+    }
+
+    #[test]
+    fn header_templates_use_js_lib_and_source_url() {
+        let source = BookSource {
+            book_source_url: "https://comic.example/".to_string(),
+            js_lib: Some(
+                "function getUrl2() { return String(this.source.key).replace(/\\/$/, ''); }"
+                    .to_string(),
+            ),
+            header: Some(r#"{"Referer":"{{getUrl2()}}/"}"#.to_string()),
+            ..Default::default()
+        };
+
+        let spec = crate::parser::js::with_source(&source, || source_header_spec(&source))
+            .expect("请求头模板应当可以求值");
+        assert!(spec
+            .headers
+            .iter()
+            .any(|(name, value)| name == "Referer" && value == "https://comic.example/"));
+
+        let raw = r#"{"Referer":"{{getUrl2()}}/"}"#;
+        let expanded =
+            crate::parser::js::with_source(&source, || expand_source_templates(raw, &source))
+                .expect("逐图请求头模板应当可以求值");
+        assert_eq!(expanded, r#"{"Referer":"https://comic.example/"}"#);
     }
 
     /// 尾逗号（宽松 JSON 允许、严格 JSON 拒绝）也要能用。

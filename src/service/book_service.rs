@@ -5234,20 +5234,7 @@ impl BookService {
         self.get_cover_for_source(user_ns, url, None).await
     }
 
-    /// 取封面，并按书源的 `coverDecodeJs` 解密。
-    ///
-    /// 很多站点（如 18mh）的封面图是 AES 加密的：下载到的字节不是图片，直接
-    /// 交给 `<img>` 只能是花图/空白。legado 在 Glide 拿到流之后调用
-    /// `ImageUtils.decode(..., isCover = true)` 执行书源的 `coverDecodeJs`
-    /// （见 `app/src/main/java/io/legado/app/utils/ImageUtils.kt`），本端此前
-    /// 只把该字段解析进模型、封面流水线从未执行 —— 于是同一书源在手机上正常、
-    /// 在桌面端花屏（issue #23）。
-    ///
-    /// 解密必须发生在**嗅探 Content-Type 与写缓存之前**：密文的魔数不是任何
-    /// 图片格式，先嗅探只会得到 `application/octet-stream`，落盘扩展名也就错了。
-    ///
-    /// `source` 由 `/cover` 路由反查得到（前端把书籍的 `origin` 带在查询串里）。
-    /// 拿不到书源时保持原行为，只是不解密。
+    /// 获取封面，并在嗅探格式和写缓存前执行书源的 `coverDecodeJs`。
     pub async fn get_cover_for_source(
         &self,
         user_ns: &str,
@@ -5449,12 +5436,7 @@ impl BookService {
                 (bytes, false)
             }
         };
-        // 服务器没给 Content-Type 时, 上面的兜底会拿 URL 后缀猜, 而带尺寸参数的
-        // `…:1200:0.image` 猜不出来。图就在手里, 按魔数认格式最可靠。
-        //
-        // 解密过的字节要**无条件**重认: 服务端给的 content-type 描述的是密文
-        // (18mh 回 `binary/octet-stream`, 也有站点照旧回 `image/jpeg`), 而真正
-        // 落盘的扩展名必须按解密后明文的魔数来定。
+        // 图已下载，按魔数识别格式；解密后需重新识别，不能沿用密文的 Content-Type。
         let content_type = if decoded || is_unknown_image_type(&content_type) {
             sniff_image_content_type(&bytes).unwrap_or(content_type)
         } else {
@@ -9065,20 +9047,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(storage_dir);
     }
 
-    /// issue #23 端到端：书源的 `coverDecodeJs` 必须在封面流水线里执行。
-    ///
-    /// 用一个本地 HTTP 服务返回**加密的封面字节**（Content-Type 还是
-    /// `binary/octet-stream`，和 18mh 的真实响应一致），断言 `get_cover_for_source`
-    /// 返回的是解密后的 JPEG。
+    /// `coverDecodeJs` 必须在封面嗅探和缓存前执行。
     #[tokio::test]
     async fn cover_is_decoded_with_source_cover_decode_js() {
         use std::sync::Arc;
 
-        // AES-128/CBC/NoPadding，key/iv 与 18mh 书源相同；明文以 JPEG 魔数开头。
+        // AES-128/CBC/NoPadding；明文以 JPEG 魔数开头。
         let cipher: Vec<u8> = hex::decode(
-            "093de3b1fc4af46ff223ac4c8bdb076a2cd8265cb34aa1f5b2108d081a019956\
-             d014684a3ea5f29b05c20175c3d50f1e78835c48eef745af103df74d525e9010080\
-             cbb77195f73e94364a9dd5237613c674c340a17dc360501cb9b9ba5835b8b",
+            "22f2953da45cbb8b80170b7da3808d0faa882724385d4c81e86e6bbaf30c05b8\
+             50b7ea440d380f3b01e6e64298f33b0862883bc93c338b3eb5082d4ff84266fc\
+             100784f295b16b043c08a99921500bfcbc4d17a5f3f32601883ea5a72364b0d6",
         )
         .unwrap();
         let payload = Arc::new(cipher);
@@ -9111,7 +9089,7 @@ mod tests {
         let source: BookSource = serde_json::from_value(serde_json::json!({
             "bookSourceUrl": base,
             "bookSourceName": "加密封面",
-            "coverDecodeJs": "java.createSymmetricCrypto(\"AES/CBC/NoPadding\", \"f5d965df75336270\", \"97b60394abc2fbe1\").decrypt(result)",
+            "coverDecodeJs": "java.createSymmetricCrypto(\"AES/CBC/NoPadding\", \"0011223344556677\", \"0123456789abcdef\").decrypt(result)",
         }))
         .unwrap();
 
@@ -9211,7 +9189,7 @@ mod tests {
         let source: BookSource = serde_json::from_value(serde_json::json!({
             "bookSourceUrl": base,
             "bookSourceName": "部分加密",
-            "coverDecodeJs": "java.createSymmetricCrypto(\"AES/CBC/NoPadding\", \"f5d965df75336270\", \"97b60394abc2fbe1\").decrypt(result)",
+            "coverDecodeJs": "java.createSymmetricCrypto(\"AES/CBC/NoPadding\", \"0011223344556677\", \"0123456789abcdef\").decrypt(result)",
         }))
         .unwrap();
 
@@ -9555,9 +9533,9 @@ mod tests {
         );
         let cover_dir = storage_dir.join("cache").join("public").join("cover");
         let cipher = hex::decode(
-            "093de3b1fc4af46ff223ac4c8bdb076a2cd8265cb34aa1f5b2108d081a019956\
-             d014684a3ea5f29b05c20175c3d50f1e78835c48eef745af103df74d525e9010080\
-             cbb77195f73e94364a9dd5237613c674c340a17dc360501cb9b9ba5835b8b",
+            "22f2953da45cbb8b80170b7da3808d0faa882724385d4c81e86e6bbaf30c05b8\
+             50b7ea440d380f3b01e6e64298f33b0862883bc93c338b3eb5082d4ff84266fc\
+             100784f295b16b043c08a99921500bfcbc4d17a5f3f32601883ea5a72364b0d6",
         )
         .unwrap();
         let url = "https://img.example/legacy.jpg";
@@ -9567,9 +9545,9 @@ mod tests {
             .unwrap();
 
         let source: BookSource = serde_json::from_value(serde_json::json!({
-            "bookSourceUrl": "https://18mh.example",
+            "bookSourceUrl": "https://source.example",
             "bookSourceName": "加密封面",
-            "coverDecodeJs": "java.createSymmetricCrypto(\"AES/CBC/NoPadding\", \"f5d965df75336270\", \"97b60394abc2fbe1\").decrypt(result)",
+            "coverDecodeJs": "java.createSymmetricCrypto(\"AES/CBC/NoPadding\", \"0011223344556677\", \"0123456789abcdef\").decrypt(result)",
         }))
         .unwrap();
 

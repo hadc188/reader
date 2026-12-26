@@ -2,6 +2,31 @@ use serde::{Deserialize, Serialize};
 
 use super::search::SearchBook;
 
+pub const BOOK_TYPE_VIDEO: i32 = 1 << 2;
+pub const BOOK_TYPE_TEXT: i32 = 1 << 3;
+pub const BOOK_TYPE_AUDIO: i32 = 1 << 5;
+pub const BOOK_TYPE_IMAGE: i32 = 1 << 6;
+pub const BOOK_TYPE_WEB_FILE: i32 = 1 << 7;
+
+const MEDIA_TYPE_MASK: i32 =
+    BOOK_TYPE_VIDEO | BOOK_TYPE_TEXT | BOOK_TYPE_AUDIO | BOOK_TYPE_IMAGE | BOOK_TYPE_WEB_FILE;
+
+/// 替换书籍类型中的媒体位，保留其他标志位。
+pub fn apply_book_source_type(book: &mut Book, book_source_type: Option<i32>) {
+    let media_type = match book_source_type.unwrap_or(0) {
+        1 => BOOK_TYPE_AUDIO,
+        2 => BOOK_TYPE_IMAGE,
+        3 => BOOK_TYPE_WEB_FILE,
+        4 => BOOK_TYPE_VIDEO,
+        _ => BOOK_TYPE_TEXT,
+    };
+    book.r#type = Some((book.r#type.unwrap_or(0) & !MEDIA_TYPE_MASK) | media_type);
+}
+
+pub fn is_image_book(book: &Book) -> bool {
+    book.r#type.unwrap_or(0) & BOOK_TYPE_IMAGE != 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BookReadConfig {
@@ -64,4 +89,24 @@ pub struct Book {
     /// book is added to the shelf.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_candidates: Option<Vec<SearchBook>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_type_sets_legado_media_bits_without_losing_flags() {
+        let mut book = Book {
+            r#type: Some(BOOK_TYPE_TEXT | (1 << 8)),
+            ..Book::default()
+        };
+        apply_book_source_type(&mut book, Some(2));
+        assert_eq!(book.r#type, Some(BOOK_TYPE_IMAGE | (1 << 8)));
+        assert!(is_image_book(&book));
+
+        apply_book_source_type(&mut book, Some(0));
+        assert_eq!(book.r#type, Some(BOOK_TYPE_TEXT | (1 << 8)));
+        assert!(!is_image_book(&book));
+    }
 }

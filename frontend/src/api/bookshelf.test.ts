@@ -36,19 +36,18 @@ describe('getCoverUrl', () => {
       .toBe(`${readerOrigin}/cover?path=${encodeURIComponent('https://example.com/c.jpg')}`)
   })
 
-  /** 加密封面要靠书源反查 `coverDecodeJs`, 所以书籍所属书源必须随请求带上
-   *  (issue #23)。少了它, 后端只能退化成按封面地址翻书架。 */
+  /** 加密封面需要书源地址来定位 `coverDecodeJs`。 */
   it('carries the book source so encrypted covers can be decoded', () => {
-    expect(getCoverUrl('https://example.com/c.jpg', 'https://18mh.net/novel'))
+    expect(getCoverUrl('https://example.com/c.jpg', 'https://source.example/novel'))
       .toBe(
         `${readerOrigin}/cover?path=${encodeURIComponent('https://example.com/c.jpg')}` +
-          `&source=${encodeURIComponent('https://18mh.net/novel')}`,
+          `&source=${encodeURIComponent('https://source.example/novel')}`,
       )
   })
 
   /** 本地 PDF 封面与书源无关, 不该多带一个用不上的参数。 */
   it('does not attach a source to a local pdf cover', () => {
-    expect(getCoverUrl('/local-pdf/abc/cover.jpg', 'https://18mh.net/novel'))
+    expect(getCoverUrl('/local-pdf/abc/cover.jpg', 'https://source.example/novel'))
       .toBe(`${readerOrigin}/cover?path=${encodeURIComponent('/local-pdf/abc/cover.jpg')}`)
   })
 

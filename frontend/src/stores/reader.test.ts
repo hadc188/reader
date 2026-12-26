@@ -133,23 +133,21 @@ describe('reader local txt chapters', () => {
   })
 
   it('does not run the content rule for a synthetic volume chapter url', async () => {
-    // 番茄这类书源把卷名的 url 留空，目录解析会拼出「标题 + 序号」的合成地址。
-    // 拿它去请求会跑正文脚本并抛「参数错误」（线上报错就是
-    // `bad request: 参数错误 at <anonymous> (eval_script:2:155)`）。
+    // 卷名没有地址时，目录解析会合成地址，不能拿它请求正文。
     const appStore = useAppStore()
     const readerStore = useReaderStore()
     appStore.setOnlineStatus(true)
     readerStore.book = {
-      name: '神通者',
-      author: '天蚕土豆',
-      origin: 'https://fanqienovel.com',
-      bookUrl: 'https://fanqienovel.com/page/7665193065501445145',
+      name: '示例书籍',
+      author: '示例作者',
+      origin: 'https://source.example',
+      bookUrl: 'https://source.example/book/1',
     }
     readerStore.chapters = [
       { title: '第一卷：默认', url: '第一卷：默认0', index: 0, isVolume: true },
       {
         title: '第0章 新书感言',
-        url: 'https://fanqienovel.com/page/7665193065501445145#7665231561104556569',
+        url: 'https://source.example/book/1#chapter-1',
         index: 1,
       },
     ]

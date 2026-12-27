@@ -106,12 +106,12 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
    *  而缺省行为会让后端把书架里每本没有目录缓存的书都联网抓一遍目录 ——
    *  几十个请求会和正在读的这章正文抢连接池与书源限速额度。书架/探索/详情
    *  这些"以书架为主角"的页面仍用缺省值，顺带把目录缓存建起来。 */
-  async function fetchBooks(options: { prefetch?: boolean } = {}) {
-    loading.value = true
+  async function fetchBooks(options: { prefetch?: boolean; silent?: boolean } = {}) {
+    if (!options.silent) loading.value = true
     try {
       await loadBooks(options)
     } finally {
-      loading.value = false
+      if (!options.silent) loading.value = false
     }
   }
 
@@ -130,7 +130,7 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
 
   /// 共用的书架加载逻辑: 读取书架及应用本地缓存信息后刷新最近阅读。
   async function loadBooks(options: { prefetch?: boolean } = {}) {
-    const fetched = await getBookshelfWithCacheInfo(options)
+    const fetched = await getBookshelfWithCacheInfo({ prefetch: options.prefetch })
     const localByUrl = new Map(books.value.map((book) => [book.bookUrl, book]))
     books.value = fetched.map((book) => keepNewerLocalProgress(book, localByUrl.get(book.bookUrl)))
     // 只有真正拿到数据才算「已加载」: 抛错时保持 false, 阅读页便不会据此判定。

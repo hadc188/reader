@@ -48,6 +48,7 @@
         :author="book.author"
         :cover-url="rawCoverUrl"
         :origin="asBook.origin"
+        :show-author="!isLocalBook(asBook)"
         variant="card"
       />
 
@@ -65,13 +66,28 @@
     <div class="card-info">
       <div class="card-topline">
         <div class="title-block">
-          <h3 class="book-name">{{ book.name }}</h3>
+          <h3 class="book-name" :title="book.name">{{ book.name }}</h3>
           <div class="book-meta">
             <span class="book-author">{{ book.author || '未知作者' }}</span>
             <span v-if="asBook.totalChapterNum" class="meta-dot">·</span>
             <span v-if="asBook.totalChapterNum" class="book-chapters">共{{ asBook.totalChapterNum }}章</span>
           </div>
         </div>
+        <button
+          v-if="!editMode"
+          type="button"
+          class="card-more-btn"
+          title="更多操作"
+          aria-label="更多操作"
+          @click.stop="handleMoreClick"
+          @contextmenu.stop
+        >
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <circle cx="5" cy="12" r="1.7" />
+            <circle cx="12" cy="12" r="1.7" />
+            <circle cx="19" cy="12" r="1.7" />
+          </svg>
+        </button>
       </div>
 
       <div v-if="isSearch && (sourceName || sourceGroup || sourceCount > 1)" class="book-source-row">
@@ -81,11 +97,14 @@
       </div>
 
       <div class="chapter-lines">
-        <p v-if="asBook.durChapterTitle && !isSearch" class="book-progress">
+        <p v-if="asBook.durChapterTitle && !isSearch" class="book-progress" :title="asBook.durChapterTitle">
           已读：{{ asBook.durChapterTitle }}
         </p>
-        <p v-if="latestChapterText" class="book-latest">
+        <p v-if="showLatestLine" class="book-latest" :title="latestChapterText">
           最新：{{ latestChapterText }}
+        </p>
+        <p v-else-if="!(asBook.durChapterTitle && !isSearch)" class="book-latest">
+          {{ isSearch ? '网络书籍' : '尚未开始阅读' }}
         </p>
       </div>
 
@@ -94,7 +113,7 @@
           未读 <strong class="unread-chip-count">{{ unreadCount }}</strong>
         </span>
         <div v-if="!isSearch && serverCachedCount > 0" class="book-cache-row">
-          <span v-if="serverCachedCount > 0" class="cache-chip">本地 {{ serverCachedCount }} 章</span>
+          <span class="cache-chip">本地 {{ serverCachedCount }} 章</span>
         </div>
         <!-- Search mode: add to shelf -->
         <button
@@ -139,7 +158,12 @@ const emit = defineEmits<{
   delete: [book: Book | SearchBook]
   addToShelf: [book: Book | SearchBook]
   select: [book: Book | SearchBook]
+  menu: [event: MouseEvent]
 }>()
+
+function handleMoreClick(event: MouseEvent) {
+  emit('menu', event)
+}
 
 function handleCardClick() {
   if (props.editMode) {
@@ -183,6 +207,13 @@ const latestChapterText = computed(() => {
   }
   return asBook.value.latestChapterTitle || ''
 })
+/** 已读与最新章节同名时只显示一次 */
+const showLatestLine = computed(() => {
+  const latest = latestChapterText.value.trim()
+  if (!latest) return false
+  const read = !props.isSearch ? (asBook.value.durChapterTitle || '').trim() : ''
+  return !read || latest !== read
+})
 const sourceName = computed(() => {
   if (!props.isSearch) return ''
   return asSearchBook.value.originName || props.book.origin || ''
@@ -204,13 +235,13 @@ const sourceCount = computed(() => {
 <style scoped>
 .book-card {
   display: grid;
-  grid-template-columns: 86px minmax(0, 1fr);
-  align-items: center;
-  gap: 15px;
+  grid-template-columns: 82px minmax(0, 1fr);
+  align-items: start;
+  gap: 14px;
   height: 100%;
-  min-height: 148px;
-  padding: 13px 14px;
-  border-radius: 8px;
+  min-height: 140px;
+  padding: 13px 15px;
+  border-radius: var(--radius-lg);
   border: 1px solid var(--color-border-light);
   background: var(--color-bg-elevated);
   cursor: pointer;
@@ -250,16 +281,16 @@ const sourceCount = computed(() => {
 }
 
 .card-cover {
-  width: 86px;
-  height: 118px;
+  width: 82px;
+  height: 112px;
   flex-shrink: 0;
-  border-radius: 6px;
+  border-radius: 7px;
   overflow: hidden;
   position: relative;
   background: var(--color-bg-sunken);
   box-shadow:
-    0 10px 18px rgba(48, 35, 20, 0.16),
-    0 0 0 1px rgba(0, 0, 0, 0.04);
+    0 6px 14px rgba(0, 0, 0, 0.16),
+    0 0 0 1px rgba(0, 0, 0, 0.05);
 }
 
 .card-cover::after {
@@ -275,16 +306,12 @@ const sourceCount = computed(() => {
 .book-card.no-cover {
   grid-template-columns: minmax(0, 1fr);
   min-height: 0;
-  padding: 12px 14px;
+  padding: 11px 14px;
 }
 
 .book-card.no-cover .card-info {
-  gap: 6px;
+  gap: 5px;
   padding: 0;
-}
-
-.book-card.no-cover .book-name {
-  font-size: 15px;
 }
 
 .book-card.no-cover .book-meta {
@@ -293,18 +320,16 @@ const sourceCount = computed(() => {
 }
 
 .book-card.no-cover .chapter-lines {
-  min-height: 0;
   gap: 2px;
 }
 
 .book-card.no-cover .card-footer {
-  min-height: 23px;
-  gap: 8px;
+  margin-top: 2px;
 }
 
 .book-card.no-cover .unread-chip,
 .book-card.no-cover .cache-chip {
-  min-height: 22px;
+  min-height: 20px;
 }
 
 /* 封面不再遮挡右上角：删除按钮与选择框改在卡片本体上，标题给它们让位 */
@@ -330,7 +355,7 @@ const sourceCount = computed(() => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  min-height: 25px;
+  min-height: 24px;
   padding: 0 10px;
   border-radius: 999px;
   background: var(--color-bg-hover);
@@ -449,8 +474,8 @@ const sourceCount = computed(() => {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  justify-content: center;
-  gap: 8px;
+  justify-content: flex-start;
+  gap: 6px;
   align-self: stretch;
   padding: 2px 0;
   position: relative;
@@ -460,7 +485,7 @@ const sourceCount = computed(() => {
 .card-topline {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
 }
 
@@ -469,26 +494,68 @@ const sourceCount = computed(() => {
   flex: 1;
 }
 
+.card-more-btn {
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  margin: -2px -6px 0 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  opacity: 0;
+  transition: opacity var(--duration-fast), background var(--duration-fast), color var(--duration-fast);
+}
+
+.card-more-btn svg {
+  width: 16px;
+  height: 16px;
+}
+
+.card-more-btn:hover {
+  background: var(--color-bg-hover);
+  color: var(--color-text);
+}
+
+.book-card:hover .card-more-btn,
+.card-more-btn:focus-visible {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .card-more-btn {
+    opacity: 0.65;
+  }
+}
+
+/* 无封面删除按钮在右上角，此处让位避免重叠 */
+.book-card.no-cover.has-delete .card-more-btn {
+  margin-right: 30px;
+}
+
 .card-footer {
+  margin-top: auto;
   display: flex;
   align-items: center;
   justify-content: flex-start;
   flex-wrap: wrap;
   gap: 10px;
   min-width: 0;
-  min-height: 25px;
+  min-height: 24px;
 }
 
 .book-name {
   margin: 0;
   font-size: 16px;
-  font-weight: 700;
+  font-weight: 600;
   color: var(--color-text);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
+  display: block;
+  white-space: nowrap;
   overflow: hidden;
-  line-height: var(--leading-tight);
+  text-overflow: ellipsis;
+  line-height: 20px;
 }
 
 .book-meta {
@@ -496,7 +563,7 @@ const sourceCount = computed(() => {
   align-items: center;
   gap: var(--space-1);
   min-height: 18px;
-  font-size: 12px;
+  font-size: 12.5px;
   color: var(--color-text-tertiary);
   white-space: nowrap;
   overflow: hidden;
@@ -517,13 +584,13 @@ const sourceCount = computed(() => {
 .book-progress,
 .book-latest {
   margin: 0;
-  font-size: 12px;
+  font-size: 12.5px;
   color: var(--color-text-secondary);
-  display: -webkit-box;
-  -webkit-line-clamp: 1;
-  -webkit-box-orient: vertical;
+  display: block;
+  white-space: nowrap;
   overflow: hidden;
-  line-height: var(--leading-normal);
+  text-overflow: ellipsis;
+  line-height: 18px;
 }
 
 .book-latest {
@@ -532,8 +599,8 @@ const sourceCount = computed(() => {
 
 .chapter-lines {
   display: grid;
-  gap: 3px;
-  min-height: 35px;
+  align-content: start;
+  gap: 2px;
 }
 
 .book-source-row {
@@ -577,13 +644,13 @@ const sourceCount = computed(() => {
   flex-wrap: wrap;
   gap: 6px;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 0 0 auto;
 }
 
 .cache-chip {
   display: inline-flex;
   align-items: center;
-  min-height: 25px;
+  min-height: 24px;
   padding: 0 10px;
   border-radius: 999px;
   background: var(--color-bg-hover);
@@ -591,6 +658,7 @@ const sourceCount = computed(() => {
   font-size: 11.5px;
   line-height: 1;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .cache-chip.primary {
@@ -603,7 +671,8 @@ const sourceCount = computed(() => {
   align-items: center;
   gap: var(--space-1);
   flex: 0 0 auto;
-  min-height: 30px;
+  margin-left: auto;
+  min-height: 28px;
   padding: 0 12px;
   background: var(--color-primary-soft-bg);
   color: var(--color-primary-soft-text);
@@ -638,14 +707,14 @@ const sourceCount = computed(() => {
 
 @media (max-width: 520px) {
   .book-card {
-    grid-template-columns: 76px minmax(0, 1fr);
+    grid-template-columns: 80px minmax(0, 1fr);
     gap: 13px;
     padding: 12px;
   }
 
   .card-cover {
-    width: 76px;
-    height: 106px;
+    width: 80px;
+    height: 108px;
   }
 
   .book-name {
@@ -653,7 +722,7 @@ const sourceCount = computed(() => {
   }
 
   .card-footer {
-    gap: 7px;
+    gap: 8px;
   }
 }
 </style>

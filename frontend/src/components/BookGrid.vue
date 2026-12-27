@@ -56,6 +56,7 @@
           @delete="$emit('delete', $event)"
           @select="$emit('select', $event)"
           @addToShelf="$emit('addToShelf', $event)"
+          @menu="!isPlaceholder(item) && $emit('contextmenu', { book: item, event: $event })"
         />
       </div>
     </component>
@@ -174,7 +175,7 @@ const dragPointerOffset = ref({
 })
 let longPressTimer: number | null = null
 let autoScrollFrame: number | null = null
-const flipAnimationDurationMs = 680
+const flipAnimationDurationMs = 320
 const edgeScrollThresholdPx = 140
 const maxAutoScrollStepPx = 24
 
@@ -548,13 +549,12 @@ onBeforeUnmount(() => {
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   justify-content: stretch;
   gap: var(--space-3);
-  padding: var(--space-1) 0;
+  padding: 2px 0 var(--space-1);
 }
 
 @media (min-width: 1920px) {
   .book-grid-list {
-    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-    grid-auto-rows: minmax(168px, auto);
+    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   }
 }
 
@@ -575,20 +575,20 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 100%;
   transition:
-    transform 820ms cubic-bezier(0.16, 0.84, 0.2, 1),
-    filter 700ms ease,
-    opacity 700ms ease;
+    transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 240ms ease,
+    opacity 240ms ease;
   transform-origin: center center;
 }
 
 /* 搜索/发现/最近阅读等非拖拽列表启用 content-visibility，让浏览器自动跳过并释放屏幕外卡片的绘制与图层缓存。 */
 .book-grid.virtual-cards .book-grid-item {
   content-visibility: auto;
-  contain-intrinsic-size: auto 168px;
+  contain-intrinsic-size: auto 146px;
 }
 
 .book-grid.virtual-cards.compact-cards .book-grid-item {
-  contain-intrinsic-size: auto 116px;
+  contain-intrinsic-size: auto 112px;
 }
 
 .book-grid-item.drop-target :deep(.book-card) {
@@ -677,21 +677,20 @@ onBeforeUnmount(() => {
 
 /* Card transition group */
 .card-enter-active {
-  transition: all 820ms cubic-bezier(0.16, 0.84, 0.2, 1);
+  transition: opacity 240ms ease-out, transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .card-leave-active {
-  transition: all 360ms ease-out;
+  transition: opacity 200ms ease-out;
 }
 .card-enter-from {
   opacity: 0;
-  transform: scale(0.95) translateY(8px);
+  transform: translateY(6px);
 }
 .card-leave-to {
   opacity: 0;
-  transform: scale(0.95);
 }
 .card-move {
-  transition: transform 820ms cubic-bezier(0.16, 0.84, 0.2, 1);
+  transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .touch-drag-ghost {

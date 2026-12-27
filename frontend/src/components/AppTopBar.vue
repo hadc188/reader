@@ -17,6 +17,10 @@
           role="search"
           @submit.prevent="handleSearch"
         >
+          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.5-3.5" />
+          </svg>
           <input
             v-model="searchValue"
             type="text"
@@ -176,22 +180,16 @@ function openSourceManager() {
   box-sizing: border-box;
 }
 
+/* 顶栏通栏，统一 24px 左右边距 */
 .topbar-inner {
   width: 100%;
-  max-width: 1760px;
-  margin: 0 auto;
+  max-width: none;
+  margin: 0;
   min-height: var(--header-height);
   display: flex;
   align-items: center;
   gap: var(--space-4);
   padding: 0 var(--space-6);
-}
-
-@media (min-width: 1600px) {
-  .topbar-inner {
-    max-width: 1920px;
-    padding-inline: var(--space-10);
-  }
 }
 
 .topbar-left {
@@ -226,15 +224,17 @@ function openSourceManager() {
 .search-box {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: 8px;
+  height: 36px;
   background: var(--color-bg);
   border: 1px solid var(--color-border-light);
-  border-radius: var(--radius-lg);
-  padding: 5px 6px 5px var(--space-4);
-  max-width: 500px;
-  flex: 1 1 420px;
-  min-width: 220px;
-  transition: all var(--duration-normal) var(--ease-out);
+  border-radius: var(--radius-md);
+  padding: 0 5px 0 12px;
+  width: 460px;
+  max-width: 460px;
+  flex: 0 1 460px;
+  min-width: 180px;
+  transition: border-color var(--duration-fast), box-shadow var(--duration-fast), background var(--duration-fast);
 }
 
 .search-box.focused {
@@ -244,8 +244,8 @@ function openSourceManager() {
 }
 
 .search-icon {
-  width: 18px;
-  height: 18px;
+  width: 15px;
+  height: 15px;
   color: var(--color-text-tertiary);
   flex-shrink: 0;
 }
@@ -281,21 +281,22 @@ function openSourceManager() {
 }
 
 .search-submit {
-  width: 30px;
-  height: 30px;
+  width: 26px;
+  height: 26px;
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: var(--radius-md);
-  color: var(--color-primary-soft-text);
-  background: var(--color-primary-soft-bg);
+  border-radius: var(--radius-sm);
+  color: var(--color-primary);
+  background: transparent;
   flex-shrink: 0;
   padding: 0;
-  transition: transform var(--duration-fast), opacity var(--duration-fast), background var(--duration-fast);
+  transition: background var(--duration-fast), color var(--duration-fast), opacity var(--duration-fast);
 }
 
 .search-submit:hover:not(:disabled) {
-  background: var(--color-primary-soft-bg-hover);
+  background: var(--color-primary-soft-bg);
+  color: var(--color-primary-soft-text);
 }
 
 .search-submit:active:not(:disabled) {
@@ -305,7 +306,7 @@ function openSourceManager() {
 .search-submit:disabled {
   color: var(--color-text-tertiary);
   background: transparent;
-  opacity: 0.75;
+  opacity: 0.45;
 }
 
 .search-submit svg {
@@ -376,6 +377,69 @@ function openSourceManager() {
   font-weight: 600;
 }
 
+/* 大屏放大一档顶栏控件 */
+@media (min-width: 1600px) {
+  .app-topbar,
+  .topbar-inner {
+    min-height: 64px;
+  }
+
+  .logo {
+    gap: 10px;
+  }
+
+  .logo-icon {
+    width: 28px;
+    height: 28px;
+  }
+
+  .logo-text {
+    font-size: 21px;
+  }
+
+  .search-box {
+    width: 520px;
+    max-width: 520px;
+    flex-basis: 520px;
+    height: 40px;
+    padding: 0 7px 0 14px;
+  }
+
+  .search-icon {
+    width: 16px;
+    height: 16px;
+  }
+
+  .search-box input {
+    font-size: 14px;
+  }
+
+  .search-submit {
+    width: 30px;
+    height: 30px;
+  }
+
+  .search-submit svg {
+    width: 17px;
+    height: 17px;
+  }
+
+  .topbar-right {
+    gap: 6px;
+  }
+
+  .topbar-btn {
+    min-width: 42px;
+    min-height: 42px;
+    padding: 10px;
+  }
+
+  .topbar-btn svg {
+    width: 22px;
+    height: 22px;
+  }
+}
+
 @media (max-width: 640px) {
   .topbar-inner {
     padding: 0 var(--space-3);
@@ -387,10 +451,13 @@ function openSourceManager() {
   }
 
   .search-box {
+    flex: 1 1 auto;
+    width: auto;
     max-width: none;
     min-width: 0;
+    height: 36px;
     gap: 6px;
-    padding: 5px 6px 5px var(--space-3);
+    padding: 0 5px 0 10px;
   }
 
   .search-submit {

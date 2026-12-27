@@ -2,12 +2,12 @@
   <div
     class="bottom-nav-shell"
     :class="`theme-${theme}`"
-    @touchmove.prevent="handleTouchMove"
+    @touchmove="handleTouchMove"
     @touchend="handleTouchEnd"
-    @touchcancel="handleTouchEnd"
+    @touchcancel="handleTouchCancel"
     @mousemove="handleMouseMove"
     @mouseup="handleMouseUp"
-    @mouseleave="handleMouseUp"
+    @mouseleave="handleMouseLeave"
   >
     <div ref="navRef" class="bottom-nav">
       <div v-if="indicatorStyle" class="nav-indicator" :style="indicatorStyle" />
@@ -19,9 +19,10 @@
         :class="{ active: activeKey === item.key }"
         :style="getItemStyle(item.key)"
         :title="item.label"
-        @click="go(item.path)"
+        @click="handleItemClick(item.path)"
+        @pointerenter="preloadChunk(item.key)"
         @touchstart="handlePointerStart($event, item.key)"
-        @mousedown.prevent="handlePointerStart($event, item.key)"
+        @mousedown="handlePointerStart($event, item.key)"
       >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <path v-for="(path, index) in item.paths" :key="index" :d="path" />
@@ -142,56 +143,146 @@ function nearestKey(clientX: number): NavKey {
   return winner
 }
 
+const DRAG_THRESHOLD_PX = 7
+// 未过拖拽阈值前按普通点击处理
+let pointerDown = false
+let pointerStartClientX = 0
+let suppressClickUntil = 0
+
 function getClientX(event: TouchEvent | MouseEvent) {
   return 'touches' in event ? event.touches[0]?.clientX ?? 0 : event.clientX
 }
 
-function handlePointerStart(event: TouchEvent | MouseEvent, key: NavKey) {
+function beginDragIfNeeded(clientX: number): boolean {
+  if (!pointerDown || !navRef.value) return false
+  if (!dragging.value) {
+    if (Math.abs(clientX - pointerStartClientX) < DRAG_THRESHOLD_PX) return false
+    const activeEl = itemRefs.value[activeKey.value]
+    const navRect = navRef.value.getBoundingClientRect()
+    const activeRect = activeEl?.getBoundingClientRect()
+    if (activeRect) {
+      pointerOffsetX.value = pointerStartClientX - activeRect.left
+      dragX.value = activeRect.left - navRect.left
+    }
+    dragging.value = true
+  }
+  return true
+}
+
+function updateDragPosition(clientX: number) {
   const nav = navRef.value
-  const el = itemRefs.value[key]
-  if (!nav || !el) return
+  if (!nav) return
   const navRect = nav.getBoundingClientRect()
-  const rect = el.getBoundingClientRect()
-  dragging.value = true
-  pointerOffsetX.value = getClientX(event) - rect.left
-  dragX.value = rect.left - navRect.left
+  const width = indicatorRect.value.width || itemRefs.value[activeKey.value]?.getBoundingClientRect().width || 0
+  dragX.value = Math.min(
+    Math.max(clientX - navRect.left - pointerOffsetX.value, 0),
+    Math.max(0, navRect.width - width),
+  )
+}
+
+function handlePointerStart(event: TouchEvent | MouseEvent, key: NavKey) {
+  preloadChunk(key)
+  pointerDown = true
+  pointerStartClientX = getClientX(event)
 }
 
 function handleTouchMove(event: TouchEvent) {
-  if (!dragging.value || !navRef.value) return
-  const navRect = navRef.value.getBoundingClientRect()
-  const width = indicatorRect.value.width || itemRefs.value[activeKey.value]?.getBoundingClientRect().width || 0
-  dragX.value = Math.min(
-    Math.max(getClientX(event) - navRect.left - pointerOffsetX.value, 0),
-    Math.max(0, navRect.width - width),
-  )
+  if (!pointerDown) return
+  const x = getClientX(event)
+  if (!beginDragIfNeeded(x)) return
+  event.preventDefault()
+  updateDragPosition(x)
 }
 
 function handleMouseMove(event: MouseEvent) {
-  if (!dragging.value || !navRef.value) return
-  const navRect = navRef.value.getBoundingClientRect()
-  const width = indicatorRect.value.width || itemRefs.value[activeKey.value]?.getBoundingClientRect().width || 0
-  dragX.value = Math.min(
-    Math.max(event.clientX - navRect.left - pointerOffsetX.value, 0),
-    Math.max(0, navRect.width - width),
-  )
+  if (!pointerDown) return
+  if (!beginDragIfNeeded(event.clientX)) return
+  updateDragPosition(event.clientX)
+}
+
+function finishPointerDrag() {
+  pointerDown = false
+  if (!dragging.value) return
+  const navRect = navRef.value?.getBoundingClientRect()
+  const clientX = (navRect?.left || 0) + dragX.value + indicatorRect.value.width / 2
+  const key = nearestKey(clientX)
+  dragging.value = false
+  suppressClickUntil = performance.now() + 350
+  const path = items.value.find((item) => item.key === key)?.path || '/'
+  if (route.path === path) {
+    nextTick(syncIndicatorToActive)
+  } else {
+    go(path)
+  }
 }
 
 function handleTouchEnd() {
-  if (!dragging.value) return
-  const key = nearestKey((navRef.value?.getBoundingClientRect().left || 0) + dragX.value + indicatorRect.value.width / 2)
-  dragging.value = false
-  go(items.value.find((item) => item.key === key)?.path || '/')
-  nextTick(syncIndicatorToActive)
+  finishPointerDrag()
+}
+
+function handleTouchCancel() {
+  pointerDown = false
+  if (dragging.value) {
+    dragging.value = false
+    nextTick(syncIndicatorToActive)
+  }
 }
 
 function handleMouseUp() {
-  if (!dragging.value) return
-  const key = nearestKey((navRef.value?.getBoundingClientRect().left || 0) + dragX.value + indicatorRect.value.width / 2)
-  dragging.value = false
-  go(items.value.find((item) => item.key === key)?.path || '/')
-  nextTick(syncIndicatorToActive)
+  finishPointerDrag()
 }
+
+function handleMouseLeave() {
+  if (dragging.value) {
+    finishPointerDrag()
+  } else {
+    pointerDown = false
+  }
+}
+
+function handleItemClick(path: string) {
+  if (performance.now() < suppressClickUntil) return
+  go(path)
+}
+
+// 路由分包空闲预热与悬停即时预热
+const CHUNK_LOADERS: Record<NavKey, () => Promise<unknown>> = {
+  home: () => import('../views/HomeView.vue'),
+  explore: () => import('../views/ExploreView.vue'),
+  recent: () => import('../views/StatsView.vue'),
+  rss: () => import('../views/RssView.vue'),
+}
+const preloadedChunks = new Set<NavKey>()
+let cancelIdlePrefetch: (() => void) | null = null
+
+function preloadChunk(key: NavKey) {
+  if (preloadedChunks.has(key)) return
+  preloadedChunks.add(key)
+  CHUNK_LOADERS[key]?.().catch(() => {
+    preloadedChunks.delete(key)
+  })
+}
+
+onMounted(() => {
+  const runPrefetch = () => {
+    for (const item of items.value) preloadChunk(item.key)
+  }
+  const w = window as Window & {
+    requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+    cancelIdleCallback?: (id: number) => void
+  }
+  if (w.requestIdleCallback) {
+    const id = w.requestIdleCallback(runPrefetch, { timeout: 2500 })
+    cancelIdlePrefetch = () => w.cancelIdleCallback?.(id)
+  } else {
+    const id = window.setTimeout(runPrefetch, 1200)
+    cancelIdlePrefetch = () => window.clearTimeout(id)
+  }
+})
+
+onBeforeUnmount(() => {
+  cancelIdlePrefetch?.()
+})
 
 const indicatorStyle = computed(() => {
   const left = dragging.value ? dragX.value : indicatorRect.value.left
@@ -258,7 +349,7 @@ onBeforeUnmount(() => {
   bottom: calc(12px + var(--safe-area-bottom));
   transform: translateX(-50%);
   z-index: calc(var(--z-sticky) + 2);
-  width: min(620px, calc(100vw - 24px));
+  width: min(580px, calc(100vw - 24px));
 }
 
 .bottom-nav {
@@ -266,11 +357,11 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
   align-items: center;
-  gap: 5px;
-  padding: 7px;
+  gap: 4px;
+  padding: 6px;
   border-radius: var(--radius-full);
-  background: color-mix(in srgb, var(--color-bg-elevated) 93%, transparent);
-  border: 1px solid var(--color-border);
+  background: color-mix(in srgb, var(--color-bg-elevated) 92%, transparent);
+  border: 1px solid var(--color-border-light);
   box-shadow: var(--shadow-md);
   backdrop-filter: blur(22px) saturate(140%);
   -webkit-backdrop-filter: blur(22px) saturate(140%);
@@ -278,14 +369,14 @@ onBeforeUnmount(() => {
 
 .bottom-nav-shell.theme-dark .bottom-nav {
   background: color-mix(in srgb, var(--color-bg-elevated) 91%, transparent);
-  border-color: var(--color-border);
+  border-color: var(--color-border-light);
   box-shadow: var(--shadow-lg);
 }
 
 .nav-indicator {
   position: absolute;
-  top: 7px;
-  bottom: 7px;
+  top: 6px;
+  bottom: 6px;
   left: 0;
   border-radius: var(--radius-full);
   background: var(--color-primary-bg);
@@ -308,7 +399,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  min-height: 54px;
+  min-height: 48px;
   border-radius: var(--radius-full);
   color: var(--color-text-secondary);
   font-size: 14px;
@@ -321,8 +412,8 @@ onBeforeUnmount(() => {
 }
 
 .nav-item svg {
-  width: 24px;
-  height: 24px;
+  width: 21px;
+  height: 21px;
   flex-shrink: 0;
 }
 
@@ -341,6 +432,33 @@ onBeforeUnmount(() => {
 
 .nav-item:active {
   transform: scale(0.98);
+}
+
+@media (min-width: 1600px) {
+  .bottom-nav-shell {
+    width: min(680px, calc(100vw - 24px));
+    bottom: calc(14px + var(--safe-area-bottom));
+  }
+
+  .bottom-nav {
+    padding: 7px;
+  }
+
+  .nav-indicator {
+    top: 7px;
+    bottom: 7px;
+  }
+
+  .nav-item {
+    min-height: 54px;
+    font-size: 15px;
+    gap: 9px;
+  }
+
+  .nav-item svg {
+    width: 23px;
+    height: 23px;
+  }
 }
 
 @media (max-width: 640px) {

@@ -27,7 +27,14 @@
     ></div>
     <div class="app-body">
       <AppTopBar v-if="showHeader" />
-      <main class="app-main" :class="{ 'with-bottom-nav': showBottomNav, 'without-header': !showHeader }">
+      <main
+        class="app-main"
+        :class="{
+          'with-bottom-nav': showBottomNav,
+          'without-header': !showHeader,
+          'flush-bottom': isFlushBottomMain,
+        }"
+      >
         <router-view />
       </main>
       <AppBottomNav v-if="showBottomNav" />
@@ -142,6 +149,12 @@ const usesCustomChrome = computed(() => !appStore.isWebMode)
    就够切换, 底部常驻一条导航反而占掉手机的阅读高度。 */
 const showBottomNav = computed(
   () => route.name !== 'reader' && !appStore.miniMode && !appStore.isWebMode,
+)
+/** 主 tab 容器贴窗口底部，内层滚动区自行避开底栏。 */
+const FLUSH_BOTTOM_ROUTE_NAMES = new Set(['home', 'explore', 'stats', 'rss'])
+const isFlushBottomMain = computed(
+  () => FLUSH_BOTTOM_ROUTE_NAMES.has(String(route.name))
+    && !(route.name === 'home' && shelfStore.isSearchMode),
 )
 const titlebarSurface = computed<'settings' | 'reader-panel' | null>(() => {
   if (appStore.showSettingsDrawer) return 'settings'
@@ -562,7 +575,7 @@ html.reader-transparent-window body #app {
   background: color-mix(in srgb, var(--color-bg-elevated) 84%, transparent);
 }
 
-.app-shell.has-custom-background .shelf-btn,
+.app-shell.has-custom-background .shelf-btn:not(.shelf-btn--ghost),
 .app-shell.has-custom-background .book-card,
 .app-shell.has-custom-background .batch-toolbar {
   background: color-mix(in srgb, var(--color-bg-elevated) 82%, transparent);
@@ -716,6 +729,10 @@ body.custom-background-active .detail-modal :is(.tag, .action-btn:not(.primary))
 
 .app-main.with-bottom-nav {
   padding-bottom: calc(88px + var(--safe-area-bottom));
+}
+
+.app-main.with-bottom-nav.flush-bottom {
+  padding-bottom: 0;
 }
 
 /* 迷你模式: 隐藏顶栏/底栏后正文能占满小窗。顶栏与底栏本身由 showHeader /

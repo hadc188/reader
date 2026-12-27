@@ -614,6 +614,17 @@ function handleArticleContextMenu(event: MouseEvent, article: RssArticle & { var
   overscroll-behavior: contain;
 }
 
+/* 避开悬浮底栏 */
+:global(.app-main.with-bottom-nav.flush-bottom .panel-scroll) {
+  padding-bottom: calc(88px + var(--safe-area-bottom));
+}
+
+@media (min-width: 1600px) {
+  :global(.app-main.with-bottom-nav.flush-bottom .panel-scroll) {
+    padding-bottom: calc(104px + var(--safe-area-bottom));
+  }
+}
+
 .article-list-scroll {
   padding-right: 4px;
 }

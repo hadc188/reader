@@ -288,7 +288,8 @@ const shelfBookKeys = computed(() => new Set(shelfStore.books.map((book) => shel
 onMounted(async () => {
   // 书架为空时「已加入」标记与 join 判重全都失效(见 shelfBookUrls 注释),
   // 所以本页必须自己保证书架数据到手; 失败不阻断发现页浏览。
-  void shelfStore.fetchBooks().catch(() => undefined)
+  // 已加载过则本地静默刷新，不触发联网补目录
+  void shelfStore.fetchBooks(shelfStore.loaded ? { prefetch: false, silent: true } : {}).catch(() => undefined)
 
   // 从阅读页返回：那一屏数据还在就原地续看，不要重新拉第一页。
   const returnScrollTop = store.takeReaderReturn()
@@ -557,8 +558,8 @@ function handleBookInfo(book: Book | SearchBook) {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  padding: var(--space-3) var(--space-5);
-  border-bottom: 1px solid var(--color-border);
+  padding: var(--space-3) var(--space-6);
+  border-bottom: 1px solid var(--color-border-light);
   background: var(--color-bg-elevated);
 }
 
@@ -570,7 +571,7 @@ function handleBookInfo(book: Book | SearchBook) {
 }
 
 .view-title {
-  font-size: var(--text-lg);
+  font-size: var(--text-xl);
   font-weight: 700;
   color: var(--color-text);
   margin: 0;
@@ -646,8 +647,8 @@ function handleBookInfo(book: Book | SearchBook) {
   display: flex;
   align-items: center;
   min-width: 0;
-  flex: 1;
-  max-width: 420px;
+  flex: 0 1 320px;
+  max-width: 320px;
 }
 
 /* 登录按钮：与分类同宽度的控件，靠主色区分出它是"动作"而非"筛选" */
@@ -873,6 +874,17 @@ function handleBookInfo(book: Book | SearchBook) {
   scrollbar-width: thin;
 }
 
+/* 避开悬浮底栏 */
+:global(.app-main.with-bottom-nav.flush-bottom .content-panel) {
+  padding-bottom: calc(88px + var(--safe-area-bottom));
+}
+
+@media (min-width: 1600px) {
+  :global(.app-main.with-bottom-nav.flush-bottom .content-panel) {
+    padding-bottom: calc(104px + var(--safe-area-bottom));
+  }
+}
+
 .books-grid-wrapper {
   margin-bottom: var(--space-4);
 }
@@ -912,6 +924,17 @@ function handleBookInfo(book: Book | SearchBook) {
 /* ── 窄窗口 / 移动端 ──
    窗口被拉窄时（用户把桌面窗口缩小，或移动端），分类栏改为顶部的横向
    滚动条，把纵向空间全部让给书籍网格。 */
+@media (min-width: 1600px) {
+  .explore-toolbar .field {
+    height: 36px;
+  }
+
+  .source-selector {
+    flex-basis: 360px;
+    max-width: 360px;
+  }
+}
+
 @media (max-width: 900px) {
   .explore-toolbar {
     gap: var(--space-1);

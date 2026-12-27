@@ -24,12 +24,11 @@ export default defineConfig({
           if (id.includes('/src/utils/chinese.js') || id.includes('node_modules/opencc-js')) {
             return 'chinese-convert'
           }
-          // echarts 与 pdfjs 交给 Vite 按动态导入自然拆块，避免进入首屏预加载。
-          if (
-            id.includes('node_modules/echarts')
-            || id.includes('node_modules/zrender')
-            || id.includes('node_modules/pdfjs-dist')
-          ) {
+          // ECharts 单独拆包配合空闲预热；pdfjs 仍按动态导入拆块
+          if (id.includes('node_modules/echarts') || id.includes('node_modules/zrender')) {
+            return 'vendor-echarts'
+          }
+          if (id.includes('node_modules/pdfjs-dist')) {
             return undefined
           }
           if (id.includes('node_modules/vue') || id.includes('node_modules/pinia') || id.includes('node_modules/vue-router')) {

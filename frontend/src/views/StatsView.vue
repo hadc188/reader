@@ -1,42 +1,41 @@
 <template>
   <div class="stats-view">
-    <div class="stats-content">
-      <header class="stats-header">
-        <div>
-          <p class="stats-eyebrow">READING RECORD</p>
-          <h1 class="stats-title">阅读数据统计</h1>
-          <p class="stats-subtitle">持续记录每一次阅读，看看时间都去了哪里。</p>
-        </div>
-        <div class="stats-range" role="group" aria-label="统计时间范围">
-          <button
-            v-for="r in ranges"
-            :key="r.days"
-            class="range-chip"
-            :class="{ active: activeRange === r.days }"
-            @click="setRange(r.days)"
-          >
-            {{ r.label }}
-          </button>
-        </div>
-      </header>
+    <header class="stats-header">
+      <div class="stats-title-block">
+        <h1 class="stats-title">阅读数据统计</h1>
+        <p class="stats-subtitle">累计记录 {{ summary.readBooks }} 本书 · {{ summary.activeDays }} 个活跃日</p>
+      </div>
+      <div class="stats-range" role="group" aria-label="统计时间范围">
+        <button
+          v-for="r in ranges"
+          :key="r.days"
+          class="range-chip"
+          :class="{ active: activeRange === r.days }"
+          :aria-pressed="activeRange === r.days"
+          @click="setRange(r.days)"
+        >
+          {{ r.label }}
+        </button>
+      </div>
+    </header>
 
+    <div class="stats-content">
       <section class="overview-grid">
-        <div class="overview-main">
+        <div class="overview-card overview-card--accent">
           <span class="overview-label">累计阅读时长</span>
           <strong class="overview-value">{{ formatDuration(summary.totalSeconds) }}</strong>
-          <span class="overview-note">{{ summary.readBooks }} 本书记录 · {{ summary.activeDays }} 个活跃日</span>
         </div>
-        <div class="overview-mini">
-          <span>今日</span>
-          <strong>{{ formatDuration(summary.todaySeconds) }}</strong>
+        <div class="overview-card">
+          <span class="overview-label">今日阅读</span>
+          <strong class="overview-value">{{ formatDuration(summary.todaySeconds) }}</strong>
         </div>
-        <div class="overview-mini">
-          <span>本月</span>
-          <strong>{{ formatDuration(summary.monthSeconds) }}</strong>
+        <div class="overview-card">
+          <span class="overview-label">本月阅读</span>
+          <strong class="overview-value">{{ formatDuration(summary.monthSeconds) }}</strong>
         </div>
-        <div class="overview-mini">
-          <span>{{ activeRangeLabel }}</span>
-          <strong>{{ formatDuration(rangeSummary.totalSeconds) }}</strong>
+        <div class="overview-card">
+          <span class="overview-label">{{ activeRangeLabel }}阅读</span>
+          <strong class="overview-value">{{ formatDuration(rangeSummary.totalSeconds) }}</strong>
         </div>
       </section>
 
@@ -260,37 +259,56 @@ function renderChart(daily: DailyReadingStats[], start: string, end: string) {
   const last = new Date(`${end}T00:00:00`)
   while (cursor <= last) {
     const key = localDateKey(cursor)
-    dates.push(key.slice(5))
+    const [, month, day] = key.split('-')
+    dates.push(`${Number(month)}/${Number(day)}`)
     minutes.push(Math.round((byDate.get(key) || 0) / 60))
     cursor.setDate(cursor.getDate() + 1)
   }
 
   const styles = getComputedStyle(document.documentElement)
   const primary = styles.getPropertyValue('--color-primary').trim()
+  const textColor = styles.getPropertyValue('--color-text').trim()
+  const textSecondary = styles.getPropertyValue('--color-text-secondary').trim()
   const textTertiary = styles.getPropertyValue('--color-text-tertiary').trim()
+  const bgElevated = styles.getPropertyValue('--color-bg-elevated').trim()
+  const borderColor = styles.getPropertyValue('--color-border').trim()
+  const borderLight = styles.getPropertyValue('--color-border-light').trim()
   const divider = styles.getPropertyValue('--color-divider').trim()
 
   chart.setOption({
-    grid: { left: 8, right: 8, top: 18, bottom: 8, containLabel: true },
-    tooltip: { trigger: 'axis', valueFormatter: (value: number) => `${value} 分钟` },
+    animationDuration: 350,
+    grid: { left: 4, right: 12, top: 20, bottom: 4, containLabel: true },
+    tooltip: {
+      trigger: 'axis',
+      backgroundColor: bgElevated,
+      borderColor,
+      borderWidth: 1,
+      padding: [8, 12],
+      textStyle: { color: textColor, fontSize: 12 },
+      valueFormatter: (value: number) => `${value} 分钟`,
+      axisPointer: { type: 'shadow', shadowStyle: { color: 'rgba(128, 128, 128, 0.06)' } },
+    },
     xAxis: {
       type: 'category',
       data: dates,
-      axisLabel: { fontSize: 10, color: textTertiary },
-      axisLine: { lineStyle: { color: divider } },
+      axisTick: { show: false },
+      axisLabel: { fontSize: 11, color: textTertiary, hideOverlap: true, margin: 12 },
+      axisLine: { lineStyle: { color: borderLight } },
     },
     yAxis: {
       type: 'value',
-      axisLabel: { fontSize: 10, color: textTertiary },
+      splitNumber: 4,
+      axisLine: { show: false },
+      axisLabel: { fontSize: 11, color: textSecondary },
       splitLine: { lineStyle: { color: divider } },
     },
     series: [{
       type: 'bar',
       data: minutes,
-      itemStyle: { color: primary, borderRadius: [3, 3, 0, 0] },
-      barMaxWidth: 18,
+      itemStyle: { color: primary, borderRadius: [4, 4, 0, 0] },
+      barMaxWidth: activeRange.value <= 7 ? 32 : activeRange.value <= 30 ? 18 : 9,
     }],
-  })
+  }, true)
 }
 
 function setRange(days: number) {
@@ -323,144 +341,165 @@ watch(() => appStore.theme, () => {
   height: 100%;
   min-height: 0;
   overflow: hidden;
-}
-
-.stats-content {
-  height: 100%;
-  max-width: var(--content-max-width);
-  margin: 0 auto;
-  padding: 0 var(--space-6);
   display: flex;
   flex-direction: column;
-  min-height: 0;
-  overflow: auto;
+  background: var(--color-bg);
 }
 
+/* 标题栏固定顶部，左右与顶栏对齐 */
 .stats-header {
-  padding: var(--space-6) 0 var(--space-2);
+  flex-shrink: 0;
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   justify-content: space-between;
   gap: var(--space-4);
-  flex-shrink: 0;
-}
-
-.stats-eyebrow {
-  margin: 0 0 6px;
-  color: var(--color-primary);
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.14em;
+  padding: var(--space-4) var(--space-6) var(--space-3);
 }
 
 .stats-title {
   margin: 0;
-  font-size: var(--text-2xl);
+  font-size: var(--text-xl);
   font-weight: 700;
+  color: var(--color-text);
   letter-spacing: 0;
 }
 
 .stats-subtitle {
-  margin: 8px 0 0;
+  margin: 4px 0 0;
   color: var(--color-text-tertiary);
-  font-size: 13px;
+  font-size: 12.5px;
 }
 
+/* 分段选择器 */
 .stats-range {
-  display: flex;
-  gap: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border-light);
+  background: var(--color-bg-elevated);
   flex-shrink: 0;
 }
 
 .range-chip {
-  padding: 7px 12px;
-  border: 1px solid var(--color-border-light);
-  border-radius: var(--radius-full);
-  background: var(--color-bg-elevated);
+  height: 28px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
   color: var(--color-text-secondary);
-  font-size: 12px;
-  transition: all var(--duration-fast) var(--ease-out);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background var(--duration-fast), color var(--duration-fast);
+}
+
+.range-chip:hover:not(.active) {
+  color: var(--color-text);
+  background: var(--color-bg-hover);
 }
 
 .range-chip.active {
-  border-color: var(--color-primary);
-  background: var(--color-primary-bg);
-  color: var(--color-primary);
+  background: var(--color-primary-soft-bg);
+  color: var(--color-primary-soft-text);
+  font-weight: 600;
 }
 
+/* 通栏滚动容器，滚动条贴窗口右侧 */
+.stats-content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px var(--space-6) var(--space-8);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  scrollbar-width: thin;
+}
+
+/* 避开悬浮底栏 */
+:global(.app-main.with-bottom-nav.flush-bottom .stats-content) {
+  padding-bottom: calc(88px + var(--safe-area-bottom));
+}
+
+@media (min-width: 1600px) {
+  :global(.app-main.with-bottom-nav.flush-bottom .stats-content) {
+    padding-bottom: calc(104px + var(--safe-area-bottom));
+  }
+}
+
+/* 概览卡 */
 .overview-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.7fr) repeat(3, minmax(0, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
   flex-shrink: 0;
 }
 
-.overview-main,
-.overview-mini,
-.panel {
+.overview-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 10px;
+  padding: 18px 20px;
   border: 1px solid var(--color-border-light);
   border-radius: var(--radius-lg);
   background: var(--color-bg-elevated);
 }
 
-.overview-main {
-  padding: 22px;
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  background: linear-gradient(135deg, var(--color-primary-bg), var(--color-bg-elevated) 72%);
+.overview-card--accent {
+  background: linear-gradient(135deg, rgba(var(--color-primary-rgb), 0.09), var(--color-bg-elevated) 75%);
+  border-color: rgba(var(--color-primary-rgb), 0.2);
 }
 
-.overview-label,
-.overview-mini span {
-  color: var(--color-text-tertiary);
-  font-size: 12px;
+.overview-label {
+  color: var(--color-text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.overview-card--accent .overview-label {
+  color: var(--color-primary-soft-text);
 }
 
 .overview-value {
-  color: var(--color-primary);
-  font-size: 30px;
-  line-height: 1.15;
-  font-variant-numeric: tabular-nums;
-}
-
-.overview-note {
-  color: var(--color-text-secondary);
-  font-size: 12px;
-}
-
-.overview-mini {
-  padding: 16px;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 7px;
-}
-
-.overview-mini strong {
   color: var(--color-text);
-  font-size: 18px;
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
+.overview-card--accent .overview-value {
+  color: var(--color-primary);
+}
+
+/* ── 面板通用 ── */
 .panel {
-  padding: 18px;
+  padding: 18px 20px;
+  border: 1px solid var(--color-border-light);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-elevated);
   flex-shrink: 0;
 }
 
 .panel-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
 }
 
 .panel-head h2 {
   margin: 0;
   color: var(--color-text);
   font-size: 15px;
-  font-weight: 650;
+  font-weight: 600;
 }
 
 .panel-head p {
@@ -470,25 +509,26 @@ watch(() => appStore.theme, () => {
 }
 
 .book-total {
-  padding: 4px 9px;
-  border-radius: var(--radius-md);
-  background: var(--color-primary-bg);
-  color: var(--color-primary);
-  font-size: 11px;
-  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: var(--radius-full);
+  background: rgba(var(--color-primary-rgb), 0.1);
+  color: var(--color-primary-soft-text);
+  font-size: 12px;
+  font-weight: 500;
   white-space: nowrap;
 }
 
 .chart {
-  height: 220px;
+  height: 224px;
   width: 100%;
 }
 
+/* 底部两栏明细 */
 .detail-grid {
   display: grid;
-  grid-template-columns: minmax(0, 0.82fr) minmax(0, 1.18fr);
-  gap: 16px;
-  flex-shrink: 0;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+  gap: 14px;
+  align-items: start;
 }
 
 .daily-list,
@@ -499,10 +539,10 @@ watch(() => appStore.theme, () => {
 
 .daily-row {
   display: grid;
-  grid-template-columns: 70px minmax(0, 1fr) 86px;
+  grid-template-columns: 104px minmax(0, 1fr) 90px;
   align-items: center;
-  gap: 10px;
-  min-height: 46px;
+  gap: 14px;
+  min-height: 41px;
   border-bottom: 1px solid var(--color-divider);
 }
 
@@ -513,36 +553,42 @@ watch(() => appStore.theme, () => {
 
 .daily-date {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: baseline;
+  gap: 8px;
+  white-space: nowrap;
 }
 
 .daily-date strong {
-  font-size: 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text);
+  font-variant-numeric: tabular-nums;
 }
 
-.daily-date span,
-.daily-value {
+.daily-date span {
   color: var(--color-text-tertiary);
-  font-size: 11px;
+  font-size: 11.5px;
 }
 
 .daily-bar {
-  height: 5px;
+  height: 6px;
   overflow: hidden;
   border-radius: var(--radius-full);
-  background: var(--color-bg-sunken);
+  background: color-mix(in srgb, var(--color-text) 8%, transparent);
 }
 
 .daily-bar span {
   display: block;
   height: 100%;
   border-radius: inherit;
-  background: var(--color-primary);
+  background: rgba(var(--color-primary-rgb), 0.75);
 }
 
 .daily-value {
   color: var(--color-text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
   text-align: right;
   white-space: nowrap;
 }
@@ -551,27 +597,29 @@ watch(() => appStore.theme, () => {
   display: grid;
   grid-template-columns: 26px minmax(0, 1fr) auto;
   align-items: center;
-  gap: 10px;
-  min-height: 66px;
+  gap: 12px;
+  min-height: 58px;
   padding: 8px 0;
   border-bottom: 1px solid var(--color-divider);
 }
 
 .book-rank {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: var(--radius-md);
-  background: var(--color-bg-sunken);
+  border-radius: 7px;
+  background: var(--color-bg-hover);
   color: var(--color-text-tertiary);
-  font-size: 11px;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .book-stat-row:first-child .book-rank {
-  color: var(--color-primary);
-  background: var(--color-primary-bg);
+  color: var(--color-primary-soft-text);
+  background: rgba(var(--color-primary-rgb), 0.14);
 }
 
 .book-stat-main {
@@ -582,13 +630,13 @@ watch(() => appStore.theme, () => {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
 }
 
 .book-stat-meta strong {
   overflow: hidden;
   color: var(--color-text);
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -597,22 +645,23 @@ watch(() => appStore.theme, () => {
 .book-stat-meta small {
   flex-shrink: 0;
   color: var(--color-text-tertiary);
-  font-size: 10px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
 }
 
 .book-progress {
-  height: 4px;
-  margin-top: 8px;
+  height: 5px;
+  margin-top: 7px;
   overflow: hidden;
   border-radius: var(--radius-full);
-  background: var(--color-bg-sunken);
+  background: color-mix(in srgb, var(--color-text) 8%, transparent);
 }
 
 .book-progress span {
   display: block;
   height: 100%;
   border-radius: inherit;
-  background: var(--color-primary);
+  background: rgba(var(--color-primary-rgb), 0.72);
 }
 
 .book-stat-value {
@@ -620,35 +669,67 @@ watch(() => appStore.theme, () => {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 2px;
+  gap: 3px;
 }
 
 .book-stat-value strong {
   color: var(--color-text);
-  font-size: 12px;
+  font-size: 13px;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
 .book-stat-value small {
   color: var(--color-text-tertiary);
-  font-size: 10px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 
 .empty-state {
-  padding: 34px 12px;
+  padding: 36px 12px;
   color: var(--color-text-tertiary);
-  font-size: 12px;
+  font-size: 12.5px;
   text-align: center;
 }
 
-@media (max-width: 900px) {
-  .overview-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+@media (min-width: 1600px) {
+  .stats-header {
+    padding-top: var(--space-5);
+    padding-bottom: var(--space-3);
   }
 
-  .overview-main {
-    grid-column: 1 / -1;
+  .stats-title {
+    font-size: var(--text-2xl);
+  }
+
+  .range-chip {
+    height: 32px;
+    padding: 0 18px;
+    font-size: 13.5px;
+  }
+
+  .overview-card {
+    padding: 22px 24px;
+    gap: 12px;
+  }
+
+  .overview-value {
+    font-size: 30px;
+  }
+
+  .panel {
+    padding: 20px 24px;
+  }
+
+  .chart {
+    height: 246px;
+  }
+}
+
+@media (max-width: 1100px) {
+  .overview-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .detail-grid {
@@ -658,24 +739,50 @@ watch(() => appStore.theme, () => {
 
 @media (max-width: 640px) {
   .stats-header {
-    align-items: flex-start;
-    flex-direction: column;
+    padding: var(--space-3) var(--space-4) var(--space-2);
+    gap: 10px;
+  }
+
+  .stats-title {
+    font-size: var(--text-lg);
+  }
+
+  .stats-subtitle {
+    font-size: 11.5px;
+  }
+
+  .range-chip {
+    height: 26px;
+    padding: 0 10px;
+    font-size: 12px;
   }
 
   .overview-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
   }
 
-  .overview-main {
-    grid-column: auto;
+  .overview-card {
+    padding: 14px 16px;
+    gap: 6px;
+  }
+
+  .overview-value {
+    font-size: 20px;
   }
 
   .stats-content {
     padding-inline: var(--space-4);
+    gap: 12px;
+  }
+
+  .panel {
+    padding: 14px;
   }
 
   .daily-row {
-    grid-template-columns: 58px minmax(0, 1fr) 74px;
+    grid-template-columns: 90px minmax(0, 1fr) 78px;
+    gap: 8px;
   }
 }
 </style>

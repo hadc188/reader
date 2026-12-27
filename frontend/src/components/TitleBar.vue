@@ -289,6 +289,11 @@ onBeforeUnmount(() => cleanup())
   padding-left: 14px;
 }
 
+/* 与下方顶栏 logo 对齐 */
+.titlebar:not(.reader-titlebar) .titlebar-drag {
+  padding-left: var(--space-6, 24px);
+}
+
 .titlebar-title {
   font-size: 11px;
   color: inherit;

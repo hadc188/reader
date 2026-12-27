@@ -12,7 +12,6 @@
       <div class="shelf-header">
         <h1 class="shelf-title">
           书架
-          <span class="book-count">{{ visibleShelfBooks.length }}</span>
         </h1>
         <div class="shelf-actions">
           <template v-if="shelfStore.editMode">
@@ -460,7 +459,17 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, watch } from 'vue'
+import {
+  ref,
+  computed,
+  defineAsyncComponent,
+  nextTick,
+  onActivated,
+  onBeforeUnmount,
+  onDeactivated,
+  onMounted,
+  watch,
+} from 'vue'
 import { useRouter } from 'vue-router'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { useBookshelfStore } from '../stores/bookshelf'
@@ -683,6 +692,22 @@ const groupEditTargets = computed(() => {
   return shelfStore.books.filter((b) => shelfStore.selectedBookUrls.has(b.bookUrl))
 })
 
+function refreshShelfInBackground() {
+  // 只静默刷新本地数据，不重新联网补目录。
+  void shelfStore.fetchBooks({ prefetch: false, silent: true }).catch(() => undefined)
+  void shelfStore.fetchGroups({ preserveOnError: true }).catch(() => undefined)
+}
+
+let initialActivationSeen = false
+onActivated(() => {
+  if (!initialActivationSeen) {
+    initialActivationSeen = true
+    return
+  }
+  refreshShelfInBackground()
+  observeGroupTabs()
+})
+
 onMounted(async () => {
   let skipOfflineRestore = false
   try {
@@ -698,9 +723,7 @@ onMounted(async () => {
       shelfStore.fetchGroups().catch(() => undefined),
     ])
   } else {
-    // 切回书架只后台静默本地刷新，不重复触发联网补目录
-    void shelfStore.fetchBooks({ prefetch: false, silent: true }).catch(() => undefined)
-    void shelfStore.fetchGroups({ preserveOnError: true }).catch(() => undefined)
+    refreshShelfInBackground()
     return
   }
   if (!skipOfflineRestore && !appStore.isOnline) {
@@ -1386,7 +1409,8 @@ watch(sortMenuOpen, (open) => {
   }
 })
 
-onBeforeUnmount(() => {
+function releaseShelfResources() {
+  sortMenuOpen.value = false
   groupTabsResizeObserver?.disconnect()
   groupTabsResizeObserver = null
   if (groupTabsScrollTimer !== null) {
@@ -1395,7 +1419,10 @@ onBeforeUnmount(() => {
   }
   window.removeEventListener('click', onSortMenuOutsideClick, true)
   window.removeEventListener('keydown', onSortMenuKeydown)
-})
+}
+
+onDeactivated(releaseShelfResources)
+onBeforeUnmount(releaseShelfResources)
 
 </script>
 
@@ -1733,27 +1760,9 @@ onBeforeUnmount(() => {
 }
 
 .shelf-title {
-  display: flex;
-  align-items: center;
-  gap: 10px;
   font-size: var(--text-xl);
   font-weight: 700;
   letter-spacing: 0;
-}
-
-.book-count {
-  min-width: 24px;
-  height: 20px;
-  padding: 0 7px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: var(--radius-full);
-  background: var(--color-bg-hover);
-  font-size: var(--text-xs);
-  font-weight: 500;
-  color: var(--color-text-tertiary);
-  font-variant-numeric: tabular-nums;
 }
 
 .shelf-actions {
@@ -2418,12 +2427,6 @@ onBeforeUnmount(() => {
 @media (min-width: 1600px) {
   .shelf-title {
     font-size: var(--text-2xl);
-  }
-
-  .book-count {
-    min-width: 28px;
-    height: 23px;
-    font-size: 12.5px;
   }
 
   .shelf-btn {

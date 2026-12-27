@@ -209,6 +209,8 @@ onBeforeUnmount(() => cleanup())
 
 .titlebar.reader-titlebar {
   border-bottom-color: transparent;
+  /* 与外壳阅读背景同帧切换，避免残留上一页底色。 */
+  transition: none;
 }
 
 /* 标题栏背景图：与正文区使用同一张图、同一个图片透明度。

@@ -35,7 +35,7 @@
           'flush-bottom': isFlushBottomMain,
         }"
       >
-        <router-view />
+        <AppRouterView />
       </main>
       <AppBottomNav v-if="showBottomNav" />
     </div>
@@ -101,6 +101,7 @@ import ConfirmDialog from './components/ConfirmDialog.vue'
 import UpdateProgressDialog from './components/UpdateProgressDialog.vue'
 import ContextMenu from './components/ContextMenu.vue'
 import TitleBar from './components/TitleBar.vue'
+import AppRouterView from './components/AppRouterView.vue'
 import { resolveWindowClose } from './utils/windowClose'
 import { resolveShellBackgroundImage } from './utils/readerColor'
 import { hexColorToRgba } from './utils/readerBackground'

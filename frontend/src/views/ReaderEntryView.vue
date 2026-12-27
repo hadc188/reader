@@ -1,7 +1,11 @@
 <template>
   <MangaReaderView v-if="ready && imageBook" />
   <ReaderView v-else-if="ready" />
-  <div v-else class="reader-entry-loading">正在识别书籍类型…</div>
+  <div
+    v-else
+    class="reader-entry-loading"
+    :style="{ color: readerStore.readerTheme.fontColor }"
+  >正在识别书籍类型…</div>
 </template>
 
 <script setup lang="ts">
@@ -38,5 +42,12 @@ onMounted(async () => {
 </script>
 
 <style scoped>
-.reader-entry-loading { display: grid; place-items: center; min-height: 100vh; background: #111; color: #aaa; }
+.reader-entry-loading {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  /* 透出外壳的阅读背景，避免加载期间与标题栏分层。 */
+  background: transparent;
+  opacity: 0.72;
+}
 </style>

@@ -367,6 +367,11 @@ fn collect_matches_from_element<'a>(
 }
 
 fn select_css<'a>(doc: &'a Html, css_selector: &str) -> Vec<ElementRef<'a>> {
+    if selector_has_nonterminal_jsoup_pseudo(css_selector) {
+        if let Some(matches) = select_css_staged(Some(doc), None, css_selector) {
+            return matches;
+        }
+    }
     match split_jsoup_pseudos(css_selector) {
         Some((base, filters)) => {
             let mut matches = select_css_plain(doc, &base);
@@ -378,6 +383,11 @@ fn select_css<'a>(doc: &'a Html, css_selector: &str) -> Vec<ElementRef<'a>> {
 }
 
 fn select_css_from_element<'a>(el: ElementRef<'a>, css_selector: &str) -> Vec<ElementRef<'a>> {
+    if selector_has_nonterminal_jsoup_pseudo(css_selector) {
+        if let Some(matches) = select_css_staged(None, Some(el), css_selector) {
+            return matches;
+        }
+    }
     let (base, filters) = match split_jsoup_pseudos(css_selector) {
         Some((base, filters)) => (base, Some(filters)),
         None => (css_selector.to_string(), None),
@@ -405,6 +415,237 @@ fn select_css_from_element<'a>(el: ElementRef<'a>, css_selector: &str) -> Vec<El
 fn select_css_plain<'a>(doc: &'a Html, css_selector: &str) -> Vec<ElementRef<'a>> {
     let Some(sel) = parse_css_selector(css_selector) else { return vec![] };
     doc.select(&sel).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CssCombinator {
+    Descendant,
+    Child,
+    AdjacentSibling,
+    GeneralSibling,
+}
+
+/// JSoup 伪类位于组合器之前时需分段求值，避免把过滤条件延后到最终结果。
+/// 末尾伪类仍走原有快路径。
+fn selector_has_nonterminal_jsoup_pseudo(selector: &str) -> bool {
+    for complex in split_top_level(selector, &[","]).parts {
+        let Some((compounds, _)) = parse_css_complex_selector(&complex) else {
+            return false;
+        };
+        if compounds
+            .iter()
+            .take(compounds.len().saturating_sub(1))
+            .any(|compound| split_jsoup_pseudos(compound).is_some())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn select_css_staged<'a>(
+    doc: Option<&'a Html>,
+    scope: Option<ElementRef<'a>>,
+    selector: &str,
+) -> Option<Vec<ElementRef<'a>>> {
+    static ALL: OnceLock<Option<Selector>> = OnceLock::new();
+    let all: Vec<ElementRef<'a>> = if let Some(root) = scope {
+        std::iter::once(root)
+            .chain(root.descendent_elements())
+            .collect()
+    } else {
+        let all_selector = ALL.get_or_init(|| Selector::parse("*").ok()).as_ref()?;
+        doc?.select(all_selector).collect()
+    };
+    let mut combined = Vec::new();
+
+    for complex in split_top_level(selector, &[","]).parts {
+        let complex = complex.trim();
+        if complex.is_empty() {
+            return None;
+        }
+        let (compounds, combinators) = parse_css_complex_selector(complex)?;
+        let mut current = filter_css_compound(all.clone(), &compounds[0])?;
+
+        for (combinator, compound) in combinators.iter().zip(compounds.iter().skip(1)) {
+            let mut related = css_related_elements(&current, *combinator);
+            if let Some(root) = scope {
+                related.retain(|candidate| element_is_in_scope(*candidate, root));
+            }
+            current = filter_css_compound(related, compound)?;
+        }
+        combined.extend(current);
+    }
+
+    let mut order = std::collections::HashMap::new();
+    for (index, element) in all.iter().enumerate() {
+        order.insert(element.id(), index);
+    }
+    combined.sort_by_key(|element| order.get(&element.id()).copied().unwrap_or(usize::MAX));
+    let mut seen = HashSet::new();
+    combined.retain(|element| seen.insert(element.id()));
+    Some(combined)
+}
+
+fn filter_css_compound<'a>(
+    mut candidates: Vec<ElementRef<'a>>,
+    compound: &str,
+) -> Option<Vec<ElementRef<'a>>> {
+    let (base, filters) = split_jsoup_pseudos(compound)
+        .map(|(base, filters)| (base, Some(filters)))
+        .unwrap_or_else(|| (compound.to_string(), None));
+    let base = base.trim();
+    let base = if base.is_empty() { "*" } else { base };
+    let selector = parse_css_selector(base)?;
+    let mut seen = HashSet::new();
+    candidates.retain(|element| seen.insert(element.id()) && selector.matches(element));
+    if let Some(filters) = filters {
+        apply_jsoup_filters(&mut candidates, &filters);
+    }
+    Some(candidates)
+}
+
+fn css_related_elements<'a>(
+    current: &[ElementRef<'a>],
+    combinator: CssCombinator,
+) -> Vec<ElementRef<'a>> {
+    let mut related = Vec::new();
+    for element in current {
+        match combinator {
+            CssCombinator::Descendant => {
+                related.extend(element.descendent_elements());
+            }
+            CssCombinator::Child => {
+                related.extend(element.child_elements());
+            }
+            CssCombinator::AdjacentSibling => {
+                if let Some(sibling) = element.next_siblings().find_map(ElementRef::wrap) {
+                    related.push(sibling);
+                }
+            }
+            CssCombinator::GeneralSibling => {
+                related.extend(element.next_siblings().filter_map(ElementRef::wrap));
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    related.retain(|element| seen.insert(element.id()));
+    related
+}
+
+fn element_is_in_scope(element: ElementRef<'_>, scope: ElementRef<'_>) -> bool {
+    element.id() == scope.id()
+        || element
+            .ancestors()
+            .any(|ancestor| ancestor.id() == scope.id())
+}
+
+fn parse_css_complex_selector(selector: &str) -> Option<(Vec<String>, Vec<CssCombinator>)> {
+    let mut compounds = Vec::new();
+    let mut combinators = Vec::new();
+    let mut current = String::new();
+    let mut square_depth = 0i32;
+    let mut paren_depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut chars = selector.char_indices().peekable();
+
+    while let Some((_index, ch)) = chars.next() {
+        if let Some(active_quote) = quote {
+            current.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == active_quote {
+                quote = None;
+            }
+            continue;
+        }
+
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                current.push(ch);
+                continue;
+            }
+            '\\' => {
+                current.push(ch);
+                if let Some((_, next)) = chars.next() {
+                    current.push(next);
+                }
+                continue;
+            }
+            '[' => {
+                square_depth += 1;
+                current.push(ch);
+                continue;
+            }
+            ']' => {
+                square_depth -= 1;
+                current.push(ch);
+                continue;
+            }
+            '(' => {
+                paren_depth += 1;
+                current.push(ch);
+                continue;
+            }
+            ')' => {
+                paren_depth -= 1;
+                current.push(ch);
+                continue;
+            }
+            _ => {}
+        }
+
+        if square_depth != 0 || paren_depth != 0 {
+            current.push(ch);
+            continue;
+        }
+
+        if ch.is_whitespace() {
+            while chars.peek().is_some_and(|(_, next)| next.is_whitespace()) {
+                chars.next();
+            }
+            let next = chars.peek().map(|(_, next)| *next);
+            if !current.trim().is_empty() && !matches!(next, None | Some('>' | '+' | '~')) {
+                compounds.push(current.trim().to_string());
+                current.clear();
+                combinators.push(CssCombinator::Descendant);
+            }
+            continue;
+        }
+
+        let combinator = match ch {
+            '>' => Some(CssCombinator::Child),
+            '+' => Some(CssCombinator::AdjacentSibling),
+            '~' => Some(CssCombinator::GeneralSibling),
+            _ => None,
+        };
+        if let Some(combinator) = combinator {
+            if current.trim().is_empty() {
+                return None;
+            }
+            compounds.push(current.trim().to_string());
+            current.clear();
+            combinators.push(combinator);
+            while chars.peek().is_some_and(|(_, next)| next.is_whitespace()) {
+                chars.next();
+            }
+            continue;
+        }
+
+        current.push(ch);
+    }
+
+    if !current.trim().is_empty() {
+        compounds.push(current.trim().to_string());
+    }
+    if compounds.is_empty() || compounds.len() != combinators.len() + 1 {
+        return None;
+    }
+    Some((compounds, combinators))
 }
 
 /// JSoup 专有伪类：`scraper` 不支持，但书源大量使用。

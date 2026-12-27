@@ -92,3 +92,39 @@ fn inline_js_block_between_selector_segments() {
     assert_eq!(chapters.len(), 5, "内联 js 段应透传选中的链接，按 URL 去重后 5 章");
     assert_eq!(chapters[0].title, "第1章");
 }
+
+/// 非末尾 JSoup 伪类应先筛选左侧节点，再沿组合器继续选择。
+#[test]
+fn jsoup_contains_before_sibling_combinator_keeps_its_position() {
+    let engine = RuleEngine::new().unwrap();
+    let source = source(json!({
+        "chapterList": "@js:var doc=org.jsoup.Jsoup.parse(String(result));doc.select(\"h3.section-title:contains(目标列表)+div.content-block .entry-list li a\");",
+        "chapterName": "text",
+        "chapterUrl": "href"
+    }));
+    let body = r#"
+        <h3 class="section-title">其他列表</h3>
+        <div class="content-block">
+            <ul class="entry-list"><li><a href="/items/wrong.html">错误条目</a></li></ul>
+        </div>
+        <h3 class="section-title">目标列表（第2页）<a href="/items/page-1.html">切换</a></h3>
+        <div class="content-block">
+            <div class="pager"><a href="/items/page-1.html">上一页</a></div>
+            <ul class="entry-list">
+                <li><a href="/items/101.html">条目101</a></li>
+                <li><a href="/items/102.html">条目102</a></li>
+            </ul>
+        </div>
+    "#;
+    let (chapters, _) = engine.chapter_list(
+        &source,
+        body,
+        "https://toc-script.test/items/page-2.html",
+        None,
+    );
+
+    assert_eq!(chapters.len(), 2);
+    assert_eq!(chapters[0].title, "条目101");
+    assert_eq!(chapters[0].url, "https://toc-script.test/items/101.html");
+    assert_eq!(chapters[1].title, "条目102");
+}

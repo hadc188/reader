@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { watch } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { normalizeKinds, useExploreStore } from './explore'
 import { useSourceStore } from './source'
@@ -843,6 +844,35 @@ describe('explore pagination', () => {
 
     expect(store.books.map((book) => book.name)).toEqual(['第一本', '第二本'])
     expect(store.hasMore).toBe(true)
+  })
+
+  it('notifies the view when a page appends new books', async () => {
+    const sourceStore = useSourceStore()
+    sourceStore.sources = [{
+      bookSourceName: '分页源',
+      bookSourceUrl: 'https://paged.example',
+      enabledExplore: true,
+      exploreUrl: JSON.stringify([{ title: '列表', url: '/list?page={{page}}' }]),
+    }]
+    const first = { name: '第一本', author: '作者', bookUrl: '/book/1', origin: 'https://paged.example' }
+    const second = { name: '第二本', author: '作者', bookUrl: '/book/2', origin: 'https://paged.example' }
+    exploreBookMock
+      .mockResolvedValueOnce([first])
+      .mockResolvedValueOnce([second])
+
+    const store = useExploreStore()
+    await store.init()
+    const observedLengths: number[] = []
+    const stop = watch(
+      () => store.books.length,
+      (length) => observedLengths.push(length),
+      { flush: 'sync' },
+    )
+
+    await store.fetchMore()
+    stop()
+
+    expect(observedLengths).toEqual([2])
   })
 
   it('requests the next page with the category page template intact', async () => {

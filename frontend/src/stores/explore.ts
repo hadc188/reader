@@ -634,7 +634,7 @@ export const useExploreStore = defineStore('explore', () => {
           return true
         })
         if (appended.length > 0) {
-          books.value.push(...appended)
+          books.value = [...books.value, ...appended]
           page.value++
         } else {
           hasMore.value = false

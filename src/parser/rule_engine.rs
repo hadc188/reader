@@ -498,31 +498,51 @@ impl RuleEngine {
         base_url: &str,
         book_url: Option<&str>,
     ) -> (Vec<BookChapter>, Vec<String>) {
+        let (mut chapters, next_urls) =
+            self.chapter_list_page(source, body, base_url, book_url);
+        self.finalize_chapter_list(source, &mut chapters, base_url);
+        (chapters, next_urls)
+    }
+
+    pub fn chapter_list_page(
+        &self,
+        source: &BookSource,
+        body: &str,
+        base_url: &str,
+        book_url: Option<&str>,
+    ) -> (Vec<BookChapter>, Vec<String>) {
         with_source(source,|| {
             with_book_url(book_url, || {
                 let rule = source.rule_toc.clone().unwrap_or_default();
             let mut context = HashMap::new();
-            let (list_rule, reverse) =
+            let (list_rule, _) =
                 normalize_list_rule(rule.chapter_list.as_deref().unwrap_or(""));
             let prepared_body = prepare_toc_body(body, base_url, &rule);
-            let (mut chapters, next_urls) = self.parse_toc_list(
+            self.parse_toc_list(
                 &prepared_body, base_url, &rule, list_rule, &mut context,
-            );
-                // 先还原顺序再执行 formatJs，保证其 index 与最终顺序一致。
-                if reverse {
-                    chapters.reverse();
-                }
-                for (index, chapter) in chapters.iter_mut().enumerate() {
-                    chapter.index = index as i32;
-                }
-                apply_toc_format_js(&mut chapters, rule.format_js.as_deref(), base_url);
-                // formatJs 可能整表重排，重新编号。
-                for (index, chapter) in chapters.iter_mut().enumerate() {
-                    chapter.index = index as i32;
-                }
-                (chapters, next_urls)
+            )
             })
         })
+    }
+
+    pub fn finalize_chapter_list(
+        &self,
+        source: &BookSource,
+        chapters: &mut Vec<BookChapter>,
+        base_url: &str,
+    ) {
+        let rule = source.rule_toc.clone().unwrap_or_default();
+        let (_, reverse) = normalize_list_rule(rule.chapter_list.as_deref().unwrap_or(""));
+        if reverse {
+            chapters.reverse();
+        }
+        for (index, chapter) in chapters.iter_mut().enumerate() {
+            chapter.index = index as i32;
+        }
+        apply_toc_format_js(chapters, rule.format_js.as_deref(), base_url);
+        for (index, chapter) in chapters.iter_mut().enumerate() {
+            chapter.index = index as i32;
+        }
     }
 
     pub fn content(
@@ -531,6 +551,27 @@ impl RuleEngine {
         body: &str,
         base_url: &str,
         book_url: Option<&str>,
+    ) -> String {
+        self.content_inner(source, body, base_url, book_url, true)
+    }
+
+    pub fn content_page(
+        &self,
+        source: &BookSource,
+        body: &str,
+        base_url: &str,
+        book_url: Option<&str>,
+    ) -> String {
+        self.content_inner(source, body, base_url, book_url, false)
+    }
+
+    fn content_inner(
+        &self,
+        source: &BookSource,
+        body: &str,
+        base_url: &str,
+        book_url: Option<&str>,
+        apply_replace_regex: bool,
     ) -> String {
         with_source(source,|| {
             with_book_url(book_url, || {
@@ -596,14 +637,13 @@ impl RuleEngine {
                     }
                 }
 
-                if let Some(replace) = rule.replace_regex.as_deref() {
-                    if matches!(self.detect_mode(replace, &content), ParseMode::Js) {
-                        match eval_js(self.strip_mode_prefix(replace), &content, base_url) {
-                            Ok(result) => content = result,
-                            Err(err) => push_js_log(format!("[正文替换] {err}")),
-                        }
-                    } else {
-                        content = apply_legado_regex(&content, replace);
+                if apply_replace_regex {
+                    if let Some(replace) = rule.replace_regex.as_deref() {
+                        content = self.apply_content_replace_rule(
+                            replace,
+                            html::format_content_text(&content),
+                            base_url,
+                        );
                     }
                 }
 
@@ -613,6 +653,42 @@ impl RuleEngine {
             String::new()
             })
         })
+    }
+
+    pub fn finalize_content(
+        &self,
+        source: &BookSource,
+        content: &str,
+        base_url: &str,
+        book_url: Option<&str>,
+    ) -> String {
+        let Some(replace) = source
+            .rule_content
+            .as_ref()
+            .and_then(|rule| rule.replace_regex.as_deref())
+        else {
+            return content.to_string();
+        };
+        let content = html::format_content_text(content);
+        with_source(source, || {
+            with_book_url(book_url, || {
+                self.apply_content_replace_rule(replace, content, base_url)
+            })
+        })
+    }
+
+    fn apply_content_replace_rule(&self, rule: &str, content: String, base_url: &str) -> String {
+        if matches!(self.detect_mode(rule, &content), ParseMode::Js) {
+            match eval_js(self.strip_mode_prefix(rule), &content, base_url) {
+                Ok(result) => result,
+                Err(err) => {
+                    push_js_log(format!("[正文替换] {err}"));
+                    content
+                }
+            }
+        } else {
+            apply_legado_regex(&content, rule)
+        }
     }
 
     /// 用一条规则解析给定内容, 供 JS 的 `java.getString` / `java.getStringList` 使用
@@ -905,68 +981,96 @@ impl RuleEngine {
         result
     }
 
-    /// Get the next content page URL if pagination exists
+    /// Get the first next content page URL.
     pub fn next_content_url(
         &self,
         source: &BookSource,
         body: &str,
         base_url: &str,
     ) -> Option<String> {
-        let rule = source.rule_content.clone().unwrap_or_default();
-        let next_rule = rule.next_content_url.as_deref()?;
-        if next_rule.trim().is_empty() {
-            return None;
-        }
+        self.next_content_urls(source, body, base_url)
+            .into_iter()
+            .next()
+    }
 
-        // `nextContentUrl` 和正文规则一样支持 `选择器@js:脚本` 组合
-        // (`#linkNext@href@js:/_/.test(result) ? result : null`)。整条当 CSS
-        // 选择器解析的话，分页链接永远取不到，多页正文只剩第一页。
-        let mode = self.detect_mode(next_rule, body);
-        let next_url = match mode {
+    pub fn next_content_urls(
+        &self,
+        source: &BookSource,
+        body: &str,
+        base_url: &str,
+    ) -> Vec<String> {
+        let rule = source.rule_content.clone().unwrap_or_default();
+        let Some(next_rule) = rule
+            .next_content_url
+            .as_deref()
+            .filter(|rule| !rule.trim().is_empty())
+        else {
+            return Vec::new();
+        };
+
+        let mut values: Vec<String> = match self.detect_mode(next_rule, body) {
             ParseMode::JsonPath => serde_json::from_str::<Value>(body)
                 .ok()
-                .and_then(|v| jsonpath::jsonpath_first_string(&v, self.strip_mode_prefix(next_rule))),
-            ParseMode::XPath => html::select_xpath(body, self.strip_mode_prefix(next_rule))
-                .into_iter()
-                .find(|value| !value.trim().is_empty()),
-            ParseMode::Js | ParseMode::Regex => RuleEngine::eval_rule_on(next_rule, body, base_url, false)
-                .into_iter()
-                .find(|value| !value.trim().is_empty()),
+                .map(|value| {
+                    jsonpath::jsonpath_query(&value, self.strip_mode_prefix(next_rule))
+                        .into_iter()
+                        .filter_map(|item| jsonpath::value_to_string(&item))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            ParseMode::XPath => {
+                html::select_xpath(body, self.strip_mode_prefix(next_rule))
+            }
+            ParseMode::Js | ParseMode::Regex => {
+                RuleEngine::eval_rule_on(next_rule, body, base_url, true)
+            }
             ParseMode::WebJs => crate::parser::js::eval_web_js(
                 strip_web_js_prefix(next_rule).unwrap_or_default(),
                 body,
                 base_url,
             )
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty()),
+            .map(|value| value.lines().map(str::to_string).collect())
+            .unwrap_or_default(),
             ParseMode::Css => {
-                // 组合规则(`@href@js:…`)先按 `@js:` 切分：前半段是选择器,
-                // 后半段以取到的值为 `result` 求值。
                 let (pure, script) = extract_js(next_rule);
                 let doc = html::parse_document(body);
-                let extracted = if pure.trim().is_empty() {
-                    String::new()
-                } else {
-                    html::select_text(&doc, self.strip_mode_prefix(pure)).unwrap_or_default()
-                };
-                match script {
-                    Some(script) if !script.trim().is_empty() => match eval_js(script, &extracted, base_url) {
-                        Ok(value) => Some(value),
-                        Err(error) => {
-                            push_js_log(format!("[nextContentUrl JS] {error}"));
-                            None
-                        }
-                    },
-                    _ => Some(extracted),
+                let extracted = html::select_text_list(&doc, self.strip_mode_prefix(pure));
+                match script.filter(|script| !script.trim().is_empty()) {
+                    Some(script) => extracted
+                        .into_iter()
+                        .filter_map(|value| match eval_js(script, &value, base_url) {
+                            Ok(result) => Some(result),
+                            Err(error) => {
+                                push_js_log(format!("[nextContentUrl JS] {error}"));
+                                None
+                            }
+                        })
+                        .flat_map(|value| {
+                            value
+                                .lines()
+                                .map(str::trim)
+                                .filter(|line| !line.is_empty())
+                                .map(str::to_string)
+                                .collect::<Vec<_>>()
+                        })
+                        .collect(),
+                    None => extracted,
                 }
             }
         };
 
-        let next_url = next_url
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty() && value != "null" && value != "undefined")?;
-        Some(resolve_url(base_url, &next_url))
+        let mut seen = std::collections::HashSet::new();
+        values.retain(|value| {
+            let value = value.trim();
+            !value.is_empty()
+                && value != "null"
+                && value != "undefined"
+                && seen.insert(value.to_string())
+        });
+        values
+            .into_iter()
+            .map(|value| resolve_url(base_url, value.trim()))
+            .collect()
     }
 
     fn search_detail_fallback(
@@ -1988,6 +2092,7 @@ fn dedup_chapters_keep_last(chapters: &mut Vec<BookChapter>) {
 fn chapters_from_raw(raw_chapters: Vec<RawChapter>, base_url: &str) -> Vec<BookChapter> {
     let mut out: Vec<BookChapter> = raw_chapters
         .into_iter()
+        .filter(|raw| !raw.title.trim().is_empty())
         .enumerate()
         .map(|(index, raw)| {
             let url = finalize_chapter_url(

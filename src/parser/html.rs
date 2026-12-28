@@ -1382,49 +1382,115 @@ fn collect_block_text(el: ElementRef, out: &mut String) {
             out.push('\n');
             continue;
         }
-        let block = matches!(
-            tag,
-            "p" | "div"
-                | "section"
-                | "article"
-                | "header"
-                | "footer"
-                | "main"
-                | "aside"
-                | "nav"
-                | "blockquote"
-                | "pre"
-                | "h1"
-                | "h2"
-                | "h3"
-                | "h4"
-                | "h5"
-                | "h6"
-                | "ul"
-                | "ol"
-                | "li"
-                | "table"
-                | "thead"
-                | "tbody"
-                | "tfoot"
-                | "tr"
-                | "td"
-                | "th"
-                | "dl"
-                | "dt"
-                | "dd"
-                | "figure"
-                | "figcaption"
-                | "form"
-                | "fieldset"
-                | "address"
-                | "hr"
-                | "center"
-        );
+        let block = is_content_block_tag(tag);
         if block {
             out.push('\n');
         }
         collect_block_text(child, out);
+        if block {
+            out.push('\n');
+        }
+    }
+}
+
+fn is_content_block_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "p" | "div"
+            | "section"
+            | "article"
+            | "header"
+            | "footer"
+            | "main"
+            | "aside"
+            | "nav"
+            | "blockquote"
+            | "pre"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "ul"
+            | "ol"
+            | "li"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "td"
+            | "th"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "figure"
+            | "figcaption"
+            | "form"
+            | "fieldset"
+            | "address"
+            | "hr"
+            | "center"
+    )
+}
+
+/// 把正文 HTML 格式化为按行分隔的文本，同时保留图片标签。
+pub fn format_content_text(content: &str) -> String {
+    let doc = parse_document(content);
+    static BODY: OnceLock<Option<Selector>> = OnceLock::new();
+    let Some(body_selector) = BODY.get_or_init(|| Selector::parse("body").ok()).as_ref() else {
+        return String::new();
+    };
+    let Some(body) = doc.select(body_selector).next() else {
+        return String::new();
+    };
+    let mut raw = String::new();
+    collect_formatted_content(body, &mut raw);
+    raw.split('\n')
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn collect_formatted_content(el: ElementRef<'_>, out: &mut String) {
+    for node in el.children() {
+        if let Some(text_node) = node.value().as_text() {
+            out.push_str(&text_node.text);
+            continue;
+        }
+        let Some(child) = ElementRef::wrap(node) else {
+            continue;
+        };
+        let tag = child.value().name();
+        if matches!(
+            tag,
+            "script"
+                | "style"
+                | "noscript"
+                | "iframe"
+                | "template"
+                | "svg"
+                | "audio"
+                | "video"
+                | "canvas"
+        ) {
+            continue;
+        }
+        if tag == "img" {
+            out.push_str(&child.html());
+            continue;
+        }
+        if tag == "br" || tag == "hr" {
+            out.push('\n');
+            continue;
+        }
+        let block = is_content_block_tag(tag);
+        if block {
+            out.push('\n');
+        }
+        collect_formatted_content(child, out);
         if block {
             out.push('\n');
         }

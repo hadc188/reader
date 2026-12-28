@@ -447,6 +447,228 @@ async fn content_pagination_stops_before_next_chapter_url() {
     assert_eq!(next_chapter_hits.load(Ordering::SeqCst), 0);
 }
 
+async fn raw_content_page_one() -> Html<&'static str> {
+    Html(
+        r#"<div id="content">第一页开头<br>第一页中段<br>本章未完，点击下一页继续阅读</div><a class="next" href="/chapters/raw-1-2.html">下一页</a>"#,
+    )
+}
+
+async fn raw_content_page_two() -> Html<&'static str> {
+    Html(r#"<div id="content">第二页结尾</div>"#)
+}
+
+#[tokio::test]
+async fn content_replace_runs_after_pagination_and_html_formatting() {
+    let app = Router::new()
+        .route("/chapters/raw-1.html", get(raw_content_page_one))
+        .route("/chapters/raw-1-2.html", get(raw_content_page_two));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let storage_dir =
+        std::env::temp_dir().join(format!("reader-rust-content-replace-{}", Uuid::new_v4()));
+    let service = BookService::new(
+        HttpClient::new(5, None).unwrap(),
+        RuleEngine::new().unwrap(),
+        FileCache::new(storage_dir.join("cache")),
+        storage_dir.to_str().unwrap(),
+    );
+    let source = BookSource {
+        book_source_name: "Content replace".to_string(),
+        book_source_url: format!("http://{}", addr),
+        rule_content: Some(ContentRule {
+            content: Some("#content@html".to_string()),
+            next_content_url: Some("a.next@href".to_string()),
+            replace_regex: Some(r"##\s*.*点击下一页.*\s*".to_string()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let content = service
+        .get_content(
+            "default",
+            &format!("http://{}/books/1", addr),
+            &source,
+            &format!("http://{}/chapters/raw-1.html", addr),
+        )
+        .await
+        .unwrap();
+
+    server.abort();
+    let _ = tokio::fs::remove_dir_all(&storage_dir).await;
+
+    assert!(content.contains("第一页开头"));
+    assert!(content.contains("第一页中段"));
+    assert!(content.contains("第二页结尾"));
+    assert!(!content.contains("点击下一页"));
+}
+
+async fn multi_content_page_one() -> Html<&'static str> {
+    Html(
+        r#"<div id="content">第一页</div><div class="pages"><a href="/chapters/multi-2.html">2</a><a href="/chapters/multi-3.html">3</a></div>"#,
+    )
+}
+
+async fn multi_content_page_two() -> Html<&'static str> {
+    Html(r#"<div id="content">第二页</div>"#)
+}
+
+async fn multi_content_page_three() -> Html<&'static str> {
+    Html(r#"<div id="content">第三页</div>"#)
+}
+
+#[tokio::test]
+async fn content_pagination_follows_all_next_page_urls() {
+    let app = Router::new()
+        .route("/chapters/multi.html", get(multi_content_page_one))
+        .route("/chapters/multi-2.html", get(multi_content_page_two))
+        .route("/chapters/multi-3.html", get(multi_content_page_three));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let storage_dir =
+        std::env::temp_dir().join(format!("reader-rust-content-multi-{}", Uuid::new_v4()));
+    let service = BookService::new(
+        HttpClient::new(5, None).unwrap(),
+        RuleEngine::new().unwrap(),
+        FileCache::new(storage_dir.join("cache")),
+        storage_dir.to_str().unwrap(),
+    );
+    let source = BookSource {
+        book_source_name: "Content multi pages".to_string(),
+        book_source_url: format!("http://{}", addr),
+        rule_content: Some(ContentRule {
+            content: Some("#content@html".to_string()),
+            next_content_url: Some(".pages a@href".to_string()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let content = service
+        .get_content(
+            "default",
+            &format!("http://{}/books/1", addr),
+            &source,
+            &format!("http://{}/chapters/multi.html", addr),
+        )
+        .await
+        .unwrap();
+
+    server.abort();
+    let _ = tokio::fs::remove_dir_all(&storage_dir).await;
+
+    assert!(content.contains("第一页"));
+    assert!(content.contains("第二页"));
+    assert!(content.contains("第三页"));
+}
+
+async fn toc_page_one() -> Html<&'static str> {
+    Html(
+        r#"<ul class="lb"><li><a href="/chapters/1.html">A</a></li><li><a href="/chapters/2.html">B</a></li></ul><a class="next" href="/toc-2.html">下一页</a>"#,
+    )
+}
+
+async fn toc_page_two() -> Html<&'static str> {
+    Html(
+        r#"<ul class="lb"><li><a href="/chapters/3.html">C</a></li><li><a href="/chapters/4.html">D</a></li></ul>"#,
+    )
+}
+
+#[tokio::test]
+async fn toc_format_js_runs_once_after_pagination_with_global_indexes() {
+    let app = Router::new()
+        .route("/toc.html", get(toc_page_one))
+        .route("/toc-2.html", get(toc_page_two));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let storage_dir =
+        std::env::temp_dir().join(format!("reader-rust-toc-format-{}", Uuid::new_v4()));
+    let service = BookService::new(
+        HttpClient::new(5, None).unwrap(),
+        RuleEngine::new().unwrap(),
+        FileCache::new(storage_dir.join("cache")),
+        storage_dir.to_str().unwrap(),
+    );
+    let source = BookSource {
+        book_source_name: "TOC format".to_string(),
+        book_source_url: format!("http://{}", addr),
+        rule_toc: Some(TocRule {
+            chapter_list: Some(".lb li a".to_string()),
+            chapter_name: Some("text".to_string()),
+            chapter_url: Some("href".to_string()),
+            format_js: Some("`${index}-${title}`".to_string()),
+            next_toc_url: Some("a.next@href".to_string()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let (chapters, pagination) = service
+        .get_chapter_list_first_page(
+            "default",
+            &source,
+            &format!("http://{}/toc.html", addr),
+        )
+        .await
+        .unwrap();
+
+    server.abort();
+    let _ = tokio::fs::remove_dir_all(&storage_dir).await;
+
+    let titles: Vec<&str> = chapters.iter().map(|chapter| chapter.title.as_str()).collect();
+    assert_eq!(titles, ["1-A", "2-B", "3-C", "4-D"]);
+    assert_eq!(
+        chapters.iter().map(|chapter| chapter.index).collect::<Vec<_>>(),
+        [0, 1, 2, 3]
+    );
+    assert!(pagination.pending_urls.is_empty());
+}
+
+#[test]
+fn toc_drops_entries_when_title_becomes_empty() {
+    let source = BookSource {
+        book_source_name: "TOC empty title".to_string(),
+        book_source_url: "https://toc-empty.example".to_string(),
+        rule_toc: Some(TocRule {
+            chapter_list: Some(".lb li a".to_string()),
+            chapter_name: Some("text##.*章节列表.*".to_string()),
+            chapter_url: Some("href".to_string()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let body = r#"
+        <ul class="lb">
+            <li><a href="/chapters/1.html">第一章</a></li>
+            <li><a class="last">本页章节列表结束！</a></li>
+        </ul>
+    "#;
+    let (chapters, _) = RuleEngine::new().unwrap().chapter_list(
+        &source,
+        body,
+        "https://toc-empty.example/toc/",
+        None,
+    );
+    assert_eq!(chapters.len(), 1);
+    assert_eq!(chapters[0].title, "第一章");
+    assert_eq!(
+        chapters[0].url,
+        "https://toc-empty.example/chapters/1.html"
+    );
+}
+
 #[test]
 fn explore_kinds_support_text_and_js_rules() {
     let service = BookService::new(

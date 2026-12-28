@@ -1098,75 +1098,16 @@ pub async fn get_chapter_list_core_with_browser(
         }
     }
 
-    // Get first page of chapters
-    let (chapters, pagination) = state
+    let chapters = state
         .book_service
-        .get_chapter_list_first_page_with_browser(
+        .get_chapter_list_with_cache_and_browser(
             &user_ns,
             &source,
             &toc_url,
-            browser.clone(),
+            do_refresh,
+            browser,
         )
         .await?;
-    tracing::info!(
-        "get_chapter_list first page: toc_url={} chapters={} pending_urls={}",
-        toc_url,
-        chapters.len(),
-        pagination.pending_urls.len()
-    );
-
-    // Save first page to cache immediately
-    let _ = state
-        .book_service
-        .save_chapter_list_cache(&user_ns, &toc_url, &chapters)
-        .await;
-
-    // If there are more pages to fetch, do it in background
-    if !pagination.pending_urls.is_empty() {
-        let state_clone = state.clone();
-        let user_ns_clone = user_ns;
-        let toc_url_clone = toc_url.clone();
-        // 后台分页只允许隐藏后台网页，不能中途弹验证窗口。
-        let background_browser = browser
-            .as_ref()
-            .map(|handler| handler.background_only());
-
-        tokio::spawn(async move {
-            tracing::debug!("starting background chapter fetch");
-            match state_clone
-                .book_service
-                .fetch_remaining_chapters_with_browser(pagination, background_browser)
-                .await
-            {
-                Ok(remaining) => {
-                    if !remaining.is_empty() {
-                        // Append to cache
-                        match state_clone
-                            .book_service
-                            .append_chapter_list_cache(&user_ns_clone, &toc_url_clone, &remaining)
-                            .await
-                        {
-                            Ok(all_chapters) => {
-                                tracing::debug!(
-                                    "background chapter fetch complete: {}",
-                                    all_chapters.len()
-                                );
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    "failed to append background chapters to cache: {:?}",
-                                    e
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("background chapter fetch failed: {:?}", e);
-                }
-            }
-        });
-    }
 
     Ok(ApiResponse::ok(
         serde_json::to_value(chapters).unwrap_or_default(),

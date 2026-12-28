@@ -397,7 +397,8 @@ fn build_client_builder(timeout_secs: u64, proxy: Option<&str>) -> anyhow::Resul
 fn build_source_builder(timeout_secs: u64, proxy: Option<&str>) -> anyhow::Result<reqwest::ClientBuilder> {
     Ok(build_builder_base(timeout_secs, proxy)?
         .http1_title_case_headers()
-        .http1_only())
+        .http1_only()
+        .http1_ignore_invalid_headers_in_responses(true))
 }
 
 /// legado 的读超时。OkHttp 里 `readTimeout = 60s`、`callTimeout = 60s`

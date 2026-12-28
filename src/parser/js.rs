@@ -1730,37 +1730,36 @@ const JS_PRELUDE: &str = r#"(function (g) {
   };
 
   function symmetric(t, k, iv) {
-    // key/iv/待解密数据都可能是**字节数组**（`hexDecodeToByteArray` /
-    // `base64DecodeToByteArray` / `.slice()` 的结果），也可能是普通字符串。
-    //
-    // 两者在宿主侧都表现为 JS 字符串，必须用额外的标记位把「字节序列」与
-    // 「普通文本」区分开：前者按 latin1 逐字节还原（≥0x80 的字节不能被 UTF-8
-    // 重新编码），后者保持 UTF-8 语义（`café` 这类文本 key 不受影响）。
+    // key、iv、载荷可为文本或字节数组；字节按 latin1 还原，文本按 UTF-8 编码。
     t = S(t);
     var keyIsBytes = J.__isByteSequence(k), ivIsBytes = J.__isByteSequence(iv);
     k = J.__bytesArg(k); iv = J.__bytesArg(iv);
+    var asByteArray = function (value) {
+      if (Array.isArray(value)) return value;
+      if (typeof value !== 'string') return value;
+      var bytes = [];
+      for (var i = 0; i < value.length; i++) bytes.push(value.charCodeAt(i) & 0xff);
+      return bytes;
+    };
     var run = function (op, d, fmt, rawOut) {
       var isBytes = J.__isByteSequence(d) && typeof d.length === 'number';
       var payload = isBytes ? J.__bytesArg(d) : S(d);
       // flags: 1=key 是字节序列, 2=iv 是字节序列, 4=载荷是字节序列。
       var flags = (keyIsBytes ? 1 : 0) | (ivIsBytes ? 2 : 0) | (isBytes ? 4 : 0);
-      // 图片解密: legado 的 `decrypt` 返回 ByteArray(hutool), 不是文本。
-      // 置 8 让宿主把明文按 latin1 逐字节交回, 避免 UTF-8 转换毁掉图片数据。
-      // `decryptStr` 在 legado 里明确返回 String, 因此不走这条分支。
-      if (rawOut && op === 'dec' && g.__byteMode === true) flags |= 8;
-      // 打成 JSON 传：宿主侧 `Func::new` 的元组上限是 7 个参数，而这里需要
-      // 7 个业务参数 **加** ctx（抛异常必需）。字段名保持短，减少序列化开销。
+      // 解密结果按原始字节交回。
+      if (rawOut && op === 'dec') flags |= 8;
+      // 打包参数，避免宿主函数的参数数量上限。
       return g.__sym(JSON.stringify({
-        op: op, t: t, k: k, iv: iv, d: payload, fmt: isBytes ? 'raw' : fmt, flags: flags
+        op: op, t: t, k: k, iv: iv, d: payload, fmt: fmt, flags: flags
       }));
     };
     return {
-      encrypt: function (d) { return run('enc', d, 'base64', false); },
+      encrypt: function (d) { return asByteArray(run('enc', d, 'raw', false)); },
       encryptBase64: function (d) { return run('enc', d, 'base64', false); },
       encryptHex: function (d) { return run('enc', d, 'hex', false); },
-      decrypt: function (d) { return run('dec', d, 'auto', true); },
+      decrypt: function (d) { return asByteArray(run('dec', d, 'auto', true)); },
       decryptStr: function (d) { return run('dec', d, 'auto', false); },
-      setIv: function (v) { iv = S(v); return this; }
+      setIv: function (v) { iv = v; return this; }
     };
   }
   J.createSymmetricCrypto = symmetric;
@@ -4793,10 +4792,7 @@ fn symmetric_codec(
 
 /// 带字节标记的 `__sym` 实现。
 ///
-/// `flags` 是 JS 侧 `symmetric()` 传来的位标记: 1=key、2=iv、4=载荷是**字节序列**,
-/// 8=解密结果按**原始字节**返回(图片解密, 见 `coverDecodeJs`)。
-/// 置位的入参按 latin1 逐字节取字节（每个 char 就是一个字节）；未置位的是普通
-/// 文本，按 UTF-8 编码 —— 后者保证 `café` 这类文本 key 不被改写。
+/// `flags`：1=key、2=iv、4=载荷为字节；8=解密结果按原始字节返回。
 fn symmetric_codec_with_flags(
     op: &str,
     transformation: &str,
@@ -4822,26 +4818,28 @@ fn symmetric_codec_with_flags(
         )?;
         return Ok(if format == "hex" {
             hex::encode(out)
+        } else if format == "raw" {
+            latin1_string(&out)
         } else {
             engine.encode(out)
         });
     }
-    // `raw` 表示调用方已按字节序列还原（每 char 一个字节），直接用；
-    // 其余格式（base64/hex/auto）都是文本编码，仍按文本处理。
+    // 字节载荷直接使用；文本载荷按 hex/base64 解码。
     let trimmed = data.trim();
     let is_hex = !trimmed.is_empty()
         && trimmed.len() % 2 == 0
         && trimmed.chars().all(|c| c.is_ascii_hexdigit());
-    let bytes = match format {
-        "raw" => latin1_bytes(data),
-        "hex" => hex::decode(trimmed)?,
-        "auto" if is_hex => hex::decode(trimmed)?,
-        _ => decode_base64_lenient(trimmed)?,
+    let bytes = if flags & 4 != 0 || format == "raw" {
+        latin1_bytes(data)
+    } else {
+        match format {
+            "hex" => hex::decode(trimmed)?,
+            "auto" if is_hex => hex::decode(trimmed)?,
+            _ => decode_base64_lenient(trimmed)?,
+        }
     };
     let out = symmetric_crypt(false, transformation, &key_bytes, &iv_bytes, &bytes)?;
-    // flags 位 8: 返回**原始字节**(latin1 承载), 供 `coverDecodeJs`/`imageDecode`
-    // 这类图片解密使用 —— legado 的 `SymmetricCrypto.decrypt` 返回 `ByteArray`,
-    // 图片数据不能过 UTF-8(否则 ≥0x80 的字节全被替换成 U+FFFD, 图片花掉)。
+    // 原始字节用 latin1 承载，避免 UTF-8 转换损坏二进制数据。
     if flags & 8 != 0 {
         return Ok(latin1_string(&out));
     }
@@ -7949,15 +7947,15 @@ mod tests {
         assert_eq!(out, expected);
     }
 
-    /// 没有封面解密上下文时，`decrypt` 仍按文本输出（不能影响正文/目录规则）。
+    /// `encrypt` / `decrypt` 返回字节数组，`decryptStr` 返回文本。
     #[test]
-    fn decrypt_stays_text_outside_cover_context() {        let source = BookSource {
+    fn symmetric_crypto_byte_methods_return_byte_arrays() {
+        let source = BookSource {
             book_source_name: "文本解密".to_string(),
             book_source_url: "https://text.example".to_string(),
             ..Default::default()
         };
         let out = with_source(&source, || {
-            // 用同一 key 加密 "测试文本"，普通求值下应当能拿回原字符串。
             let encrypted = eval_js(
                 r#"java.createSymmetricCrypto("AES/CBC/PKCS5Padding", "0123456789abcdef", "abcdef0123456789").encryptBase64("测试文本")"#,
                 "",
@@ -7966,15 +7964,28 @@ mod tests {
             .unwrap();
             eval_js(
                 &format!(
-                    r#"String(java.createSymmetricCrypto("AES/CBC/PKCS5Padding", "0123456789abcdef", "abcdef0123456789").decrypt("{}"))"#,
-                    encrypted
+                    r#"
+var c = java.createSymmetricCrypto("AES/CBC/PKCS5Padding", "0123456789abcdef", "abcdef0123456789");
+var encrypted = c.encrypt("测试文本");
+var decrypted = c.decrypt(encrypted);
+var decryptedText = c.decrypt("{}");
+[
+  Array.isArray(encrypted),
+  encrypted.length,
+  Array.isArray(decrypted),
+  decrypted.length,
+  java.bytesToStr(decrypted),
+  java.bytesToStr(decryptedText),
+  c.decryptStr(encrypted)
+].join("|")"#,
+            encrypted
                 ),
                 "",
                 "",
             )
             .unwrap()
         });
-        assert_eq!(out, "测试文本");
+        assert_eq!(out, "true|16|true|12|测试文本|测试文本|测试文本");
     }
 
     /// legado 文档里另一种封面解密写法：`result` 当 `InputStream` 用。

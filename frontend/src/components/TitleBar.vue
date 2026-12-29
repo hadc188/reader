@@ -10,6 +10,7 @@
       'settings-surface-open': surface === 'settings',
       'reader-surface-open': surface === 'reader-panel',
       'manga-titlebar': isMangaReader,
+      'audio-titlebar': isAudioReader,
     }"
     :style="titlebarStyle"
   >
@@ -59,7 +60,7 @@ import { useReaderStore } from '../stores/reader'
 import { useSourceStore } from '../stores/source'
 import { useAppStore } from '../stores/app'
 import { isTauriRuntime } from '../api/transport'
-import { isImageBook } from '../utils/bookType'
+import { isAudioBook, isImageBook } from '../utils/bookType'
 
 const { surface = null } = defineProps<{
   surface?: 'settings' | 'reader-panel' | null
@@ -78,6 +79,10 @@ const currentSource = computed(() => sourceStore.sources.find((source) => (
     === (readerStore.book?.origin || '').replace(/\/+$/, '')
 )))
 const isMangaReader = computed(() => isReader.value && isImageBook(
+  readerStore.book,
+  currentSource.value?.bookSourceType,
+))
+const isAudioReader = computed(() => isReader.value && isAudioBook(
   readerStore.book,
   currentSource.value?.bookSourceType,
 ))
@@ -107,6 +112,13 @@ const titlebarStyle = computed(() => {
     : 'var(--color-bg-elevated)'
 
   if (isReader.value) {
+    if (isAudioReader.value) {
+      return {
+        '--titlebar-surface-background': 'var(--color-bg)',
+        background: 'var(--color-bg)',
+        color: 'var(--color-text)',
+      }
+    }
     if (isMangaReader.value) {
       return {
         '--titlebar-surface-background': '#17191d',
@@ -255,14 +267,16 @@ onBeforeUnmount(() => cleanup())
   -webkit-backdrop-filter: blur(16px) saturate(130%);
 }
 
-.titlebar.reader-titlebar.manga-titlebar {
+.titlebar.reader-titlebar.manga-titlebar,
+.titlebar.reader-titlebar.audio-titlebar {
   border-bottom-color: transparent;
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
   text-shadow: none;
 }
 
-.titlebar.manga-titlebar .titlebar-title {
+.titlebar.manga-titlebar .titlebar-title,
+.titlebar.audio-titlebar .titlebar-title {
   opacity: 0;
 }
 

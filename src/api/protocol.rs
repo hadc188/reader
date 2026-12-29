@@ -60,6 +60,7 @@ async fn route(
         "/sourcePanel" => source_panel_route(state, query, &request).await,
         "/cover" => cover_route(state, query).await,
         "/chapterImage" => chapter_image_route(state, query).await,
+        "/audio" => audio_route(state, query, request.method(), request.headers()).await,
         "/epub" => epub_route(state, query).await,
         "/pdf" => pdf_route(state, query).await,
         "/files" => files_route(state, query).await,
@@ -1009,6 +1010,243 @@ pub async fn chapter_image_route(
     bytes = decode_chapter_image(&source, &context, url, bytes).await;
     let content_type = chapter_image_content_type(&content_type, &bytes);
     bytes_response(bytes, &content_type, Some("86400"))
+}
+
+const AUDIO_PROXY_CHUNK_BYTES: u64 = 512 * 1024;
+
+fn audio_proxy_target_allowed(target: &Url) -> bool {
+    if !matches!(target.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = target.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return false;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => !(ip.is_private()
+            || ip.is_loopback()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || ip.is_broadcast()),
+        Ok(std::net::IpAddr::V6(ip)) => !(ip.is_loopback()
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || ip.is_unique_local()
+            || ip.is_unicast_link_local()),
+        Err(_) => true,
+    }
+}
+
+fn capped_audio_range(raw: &str) -> String {
+    let raw = raw.trim();
+    let Some(spec) = raw.strip_prefix("bytes=") else {
+        return raw.to_string();
+    };
+    if spec.contains(',') {
+        return raw.to_string();
+    }
+    let Some((start, requested_end)) = spec.split_once('-') else {
+        return raw.to_string();
+    };
+    if start.trim().is_empty() {
+        return raw.to_string();
+    }
+    let Ok(start) = start.trim().parse::<u64>() else {
+        return raw.to_string();
+    };
+    let requested_end = if requested_end.trim().is_empty() {
+        u64::MAX
+    } else {
+        match requested_end.trim().parse::<u64>() {
+            Ok(end) if end >= start => end,
+            _ => return raw.to_string(),
+        }
+    };
+    let max_end = start.saturating_add(AUDIO_PROXY_CHUNK_BYTES - 1);
+    format!("bytes={start}-{}", requested_end.min(max_end))
+}
+
+pub async fn audio_route(
+    state: &AppState,
+    query: &str,
+    method: &http::Method,
+    request_headers: &http::HeaderMap,
+) -> tauri::http::Response<Vec<u8>> {
+    let params: HashMap<String, String> =
+        serde_urlencoded::from_str(query).unwrap_or_default();
+    let raw_url = params.get("url").map(String::as_str).unwrap_or_default();
+    let source_url = params
+        .get("source")
+        .map(String::as_str)
+        .unwrap_or_default();
+    let target = match Url::parse(raw_url) {
+        Ok(target) if audio_proxy_target_allowed(&target) => target,
+        _ => {
+            return http::Response::builder()
+                .status(400)
+                .body(Vec::new())
+                .unwrap_or_default()
+        }
+    };
+    if source_url.trim().is_empty() {
+        return http::Response::builder()
+            .status(400)
+            .body(Vec::new())
+            .unwrap_or_default();
+    }
+
+    let context = match crate::parser::js::source_http_context(source_url) {
+        Ok(context) => context,
+        Err(_) => {
+            return http::Response::builder()
+                .status(500)
+                .body(Vec::new())
+                .unwrap_or_default()
+        }
+    };
+    let source = state
+        .book_source_service
+        .get("default", source_url)
+        .await
+        .ok()
+        .flatten();
+    let prepared_headers = if let Some(source) = source {
+        let header_context = context.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::parser::js::with_http_context(header_context, || {
+                crate::parser::js::with_source(&source, || {
+                    crate::crawler::url_analyzer::source_header_spec(&source)
+                })
+            })
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+    } else {
+        crate::crawler::url_analyzer::HeaderSpec::default()
+    };
+    let client = match prepared_headers.proxy.as_deref() {
+        Some(proxy) => crate::crawler::http_client::build_source_client(
+            context.timeout_secs,
+            Some(proxy),
+            context.session.cookies.clone(),
+        ),
+        None => Ok(context.client.clone()),
+    };
+    let client = match client {
+        Ok(client) => client,
+        Err(_) => {
+            return http::Response::builder()
+                .status(500)
+                .body(Vec::new())
+                .unwrap_or_default()
+        }
+    };
+
+    let mut forwarded = reqwest::header::HeaderMap::new();
+    for (name, value) in prepared_headers.headers {
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host" | "content-length" | "transfer-encoding" | "connection" | "range"
+        ) {
+            continue;
+        }
+        let Ok(name) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) else {
+            continue;
+        };
+        let Ok(value) = reqwest::header::HeaderValue::from_str(&value) else {
+            continue;
+        };
+        forwarded.insert(name, value);
+    }
+    let incoming_range = request_headers
+        .get(http::header::RANGE)
+        .and_then(|value| value.to_str().ok());
+    if let Some(range) = incoming_range {
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(&capped_audio_range(range)) {
+            forwarded.insert(reqwest::header::RANGE, value);
+        }
+    }
+    let request = if method == http::Method::HEAD {
+        client.head(target).headers(forwarded)
+    } else {
+        client.get(target).headers(forwarded)
+    };
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(_) => {
+            return http::Response::builder()
+                .status(502)
+                .body(Vec::new())
+                .unwrap_or_default()
+        }
+    };
+    let status = response.status();
+    if !status.is_success() {
+        return http::Response::builder()
+            .status(status.as_u16())
+            .body(Vec::new())
+            .unwrap_or_default();
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let content_range = response
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let upstream_length = response
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok());
+    let bytes = if method == http::Method::HEAD {
+        Vec::new()
+    } else {
+        match response.bytes().await {
+            Ok(bytes) => bytes.to_vec(),
+            Err(_) => {
+                return http::Response::builder()
+                    .status(502)
+                    .body(Vec::new())
+                    .unwrap_or_default()
+            }
+        }
+    };
+    let mut builder = http::Response::builder().status(status.as_u16());
+    if let Ok(value) = http::HeaderValue::from_str(&content_type) {
+        builder = builder.header(http::header::CONTENT_TYPE, value);
+    }
+    builder = builder
+        .header(http::header::ACCEPT_RANGES, "bytes")
+        .header(http::header::CACHE_CONTROL, "private, max-age=3600")
+        .header(http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+    if let Some(content_range) = content_range {
+        if let Ok(value) = http::HeaderValue::from_str(&content_range) {
+            builder = builder.header(http::header::CONTENT_RANGE, value);
+        }
+    }
+    let content_length = if method == http::Method::HEAD {
+        upstream_length.unwrap_or(0)
+    } else {
+        bytes.len()
+    };
+    builder = builder.header(http::header::CONTENT_LENGTH, content_length);
+    builder.body(bytes).unwrap_or_default()
 }
 
 /// 合并图片选项里的逐图请求头；单项无效时保留书源请求头。
@@ -3452,6 +3690,31 @@ mod tests {
         assert_eq!(headers.get("referer").unwrap(), "https://m.example/");
         assert_eq!(headers.get("x-token").unwrap(), "abc");
         assert!(!headers.contains_key("bad header"));
+    }
+
+    #[test]
+    fn audio_range_requests_are_split_into_small_chunks() {
+        assert_eq!(capped_audio_range("bytes=0-"), "bytes=0-524287");
+        assert_eq!(
+            capped_audio_range("bytes=1048576-2000000"),
+            "bytes=1048576-1572863"
+        );
+        assert_eq!(capped_audio_range("bytes=0-1023"), "bytes=0-1023");
+        assert_eq!(capped_audio_range("bytes=-1024"), "bytes=-1024");
+        assert_eq!(
+            capped_audio_range("bytes=0-10,20-30"),
+            "bytes=0-10,20-30"
+        );
+    }
+
+    #[test]
+    fn audio_proxy_rejects_local_and_private_targets() {
+        let allowed = |url: &str| audio_proxy_target_allowed(&Url::parse(url).unwrap());
+        assert!(allowed("https://cdn.example/stream/audio.mp3"));
+        assert!(!allowed("http://127.0.0.1/audio.mp3"));
+        assert!(!allowed("http://192.168.1.2/audio.mp3"));
+        assert!(!allowed("http://localhost/audio.mp3"));
+        assert!(!allowed("file:///tmp/audio.mp3"));
     }
 
     #[test]

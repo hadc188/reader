@@ -129,6 +129,7 @@ pub fn build(state: AppState, _options: WebOptions, static_source: Option<Static
         // ─── 资源 ───
         .route("/cover", get(cover))
         .route("/chapterImage", get(chapter_image))
+        .route("/audio", get(audio))
         .route("/pdf", get(pdf))
         .route("/epub", get(epub))
         .route("/files", get(files))
@@ -580,6 +581,15 @@ async fn cover(State(state): State<AppState>, uri: Uri) -> Response {
 async fn chapter_image(State(state): State<AppState>, uri: Uri) -> Response {
     from_tauri_response(
         crate::api::protocol::chapter_image_route(&state, &query_string(&uri)).await,
+    )
+}
+
+async fn audio(State(state): State<AppState>, request: axum::extract::Request) -> Response {
+    let query = query_string(request.uri());
+    let method = request.method().clone();
+    let headers = request.headers().clone();
+    from_tauri_response(
+        crate::api::protocol::audio_route(&state, &query, &method, &headers).await,
     )
 }
 

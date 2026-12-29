@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { isImageBook } from './bookType'
+import { isAudioBook, isImageBook } from './bookType'
 
 describe('isImageBook', () => {
   it('优先识别 Legado Book.type 的图片位', () => {
@@ -19,5 +19,20 @@ describe('isImageBook', () => {
 
   it('识别 Legado 数据库迁移前的图片类型 2', () => {
     expect(isImageBook({ type: 2 })).toBe(true)
+  })
+})
+
+describe('isAudioBook', () => {
+  it('uses the audio media bit', () => {
+    expect(isAudioBook({ type: 32 }, 0)).toBe(true)
+    expect(isAudioBook({ type: 32 | 256 }, 0)).toBe(true)
+    expect(isAudioBook({ type: 8 }, 1)).toBe(false)
+  })
+
+  it('falls back to the source type only when the book type is unknown', () => {
+    expect(isAudioBook({ type: 0 }, 1)).toBe(true)
+    expect(isAudioBook(undefined, 1)).toBe(true)
+    expect(isAudioBook({ type: 64 }, 1)).toBe(false)
+    expect(isAudioBook({ type: 0 }, 0)).toBe(false)
   })
 })

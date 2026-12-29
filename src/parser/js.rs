@@ -3294,6 +3294,45 @@ const JS_PRELUDE: &str = r#"(function (g) {
       var enabled = config().useReplaceRule;
       return enabled == null ? true : !!enabled;
     };
+    function bookTypes(args) {
+      var value = 0;
+      for (var i = 0; i < args.length; i++) value |= Number(args[i]) || 0;
+      return value;
+    }
+    book.setType = function () {
+      book.type = bookTypes(arguments);
+      return book.type;
+    };
+    book.addType = function () {
+      book.type = (Number(book.type) || 0) | bookTypes(arguments);
+      return book.type;
+    };
+    book.removeType = function () {
+      book.type = (Number(book.type) || 0) & ~bookTypes(arguments);
+      return book.type;
+    };
+    book.removeAllBookType = function () {
+      book.type = (Number(book.type) || 0) & ~(4 | 8 | 32 | 64 | 128);
+      return book.type;
+    };
+    book.clearType = function () {
+      book.type = 0;
+      return book.type;
+    };
+    book.isType = function (type) {
+      return ((Number(book.type) || 0) & (Number(type) || 0)) > 0;
+    };
+    book.upType = function () {
+      if ((Number(book.type) || 0) < 8) {
+        var sourceType = Number(book.type) || 0;
+        book.type = sourceType === 1 ? 32
+          : sourceType === 2 ? 64
+          : sourceType === 3 ? 128
+          : sourceType === 4 ? 4
+          : 8;
+      }
+      return book.type;
+    };
     return book;
   }
   var bc = JSON.parse(g.__book_ctx());

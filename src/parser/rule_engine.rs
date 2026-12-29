@@ -3848,7 +3848,11 @@ fn eval_field_json_single_with_ctx(
         put_rule_variable(&key, &val, base_url);
     }
     let rule = stripped.as_str();
-    let interpolated_rule = interpolate_json_templates(rule, v, base_url, ctx);
+    let mut interpolated_rule = interpolate_json_templates(rule, v, base_url, ctx);
+    if interpolated_rule.contains("{$.") {
+        interpolated_rule =
+            jsonpath::jsonpath_first_string(v, &interpolated_rule).unwrap_or(interpolated_rule);
+    }
     let had_templates = interpolated_rule != rule;
     let (pure_rule, regex_part) = split_legado_regex(&interpolated_rule);
     let (pure, js) = extract_js(&pure_rule);

@@ -139,6 +139,18 @@
           </div>
 
           <div class="player-actions">
+            <button
+              v-if="canAddToShelf"
+              type="button"
+              class="text-button shelf-button"
+              :disabled="addingToShelf"
+              @click="addCurrentBookToShelf"
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+              {{ addingToShelf ? '正在加入…' : '加入书架' }}
+            </button>
             <div class="rate-control" :class="{ expanded: showRatePicker }">
               <button
                 type="button"
@@ -232,13 +244,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { getBookContent } from '../api/bookshelf'
+import { getBookContent, getBookInfo } from '../api/bookshelf'
 import { assetUrl } from '../api/scheme'
 import BookCover from '../components/BookCover.vue'
 import { useAppStore } from '../stores/app'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useReaderStore } from '../stores/reader'
 import { useSourceStore } from '../stores/source'
+import type { Book } from '../types'
 import {
   AUDIO_MAX_PLAYBACK_RATE,
   AUDIO_MIN_PLAYBACK_RATE,
@@ -249,6 +262,8 @@ import {
   normalizeAudioPlaybackRate,
   resolveAudioPlaybackUrl,
 } from '../utils/audioPlayback'
+import { isLocalBook } from '../utils/localBook'
+import { canAddCurrentBookToShelf, resolveShelfMembership } from '../utils/readerShelf'
 import { resolveReaderReturnPath } from '../utils/readerReturn'
 
 interface SeekTarget {
@@ -272,6 +287,7 @@ const duration = ref(0)
 const playbackError = ref('')
 const showCatalog = ref(false)
 const showRatePicker = ref(false)
+const addingToShelf = ref(false)
 const playbackRate = ref(loadPlaybackRate())
 const catalogScroller = ref<HTMLElement | null>(null)
 const catalogScrollTop = ref(0)
@@ -311,6 +327,14 @@ const visibleCatalogChapters = computed(() => {
     + CATALOG_OVERSCAN * 2
   return store.chapters.slice(catalogStart.value, catalogStart.value + visibleRows)
 })
+const shelfMembership = computed(() => resolveShelfMembership(book.value, {
+  books: shelfStore.books,
+  loaded: shelfStore.loaded,
+  loading: shelfStore.loading,
+}))
+const canAddToShelf = computed(() => canAddCurrentBookToShelf(shelfMembership.value, {
+  readonly: appStore.isWebMode || isLocalBook(book.value),
+}))
 
 function loadPlaybackRate(): number {
   const saved = localStorage.getItem('audio-playback-rate')
@@ -640,6 +664,27 @@ function setPlaybackRate(value: unknown) {
 
 function setPlaybackRateFromInput(event: Event) {
   setPlaybackRate((event.target as HTMLInputElement).value)
+}
+
+async function addCurrentBookToShelf() {
+  const currentBook = book.value
+  if (!currentBook || addingToShelf.value || !canAddToShelf.value) return
+  addingToShelf.value = true
+  try {
+    const latest = await getBookInfo(currentBook.bookUrl, currentBook.origin).catch(() => null)
+    const merged: Book = latest ? { ...currentBook, ...latest } : { ...currentBook }
+    await shelfStore.addBook({
+      ...merged,
+      durChapterIndex: store.currentIndex,
+      durChapterTitle: store.currentChapter?.title || merged.durChapterTitle,
+      durChapterTime: Date.now(),
+    })
+    appStore.showToast(`已将《${currentBook.name}》加入书架`, 'success')
+  } catch (error) {
+    appStore.showToast((error as Error).message || '加入书架失败', 'error')
+  } finally {
+    addingToShelf.value = false
+  }
 }
 
 function onCatalogScroll(event: Event) {
@@ -1029,6 +1074,26 @@ onBeforeUnmount(() => {
 }
 .text-button:hover:not(:disabled) { color: var(--audio-text); background: var(--color-bg-hover); }
 .text-button:disabled { cursor: default; opacity: .45; }
+.shelf-button {
+  gap: 5px;
+  border-color: var(--color-primary-border);
+  background: var(--color-primary-bg);
+  color: var(--color-primary-soft-text);
+  font-weight: 600;
+}
+.shelf-button:hover:not(:disabled) {
+  border-color: var(--color-primary);
+  background: var(--color-primary-soft-bg-hover);
+  color: var(--color-primary);
+}
+.shelf-button svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
 .rate-control {
   height: 32px;
   display: flex;

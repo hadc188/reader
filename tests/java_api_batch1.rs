@@ -28,6 +28,23 @@ fn with_book(script: &str) -> String {
     .expect("脚本应执行成功")
 }
 
+#[test]
+fn book_type_helpers_match_legado() {
+    let out = with_book(
+        "book.setType(32);\
+         var set = book.isType(32);\
+         book.addType(8);\
+         var both = book.type;\
+         book.removeType(32);\
+         var removed = book.type;\
+         book.clearType();\
+         var cleared = book.type;\
+         book.type = 1; book.upType();\
+         set + '|' + both + '|' + removed + '|' + cleared + '|' + book.type",
+    );
+    assert_eq!(out, "true|40|8|0|32");
+}
+
 /// `java.strToBytes` / `java.bytesToStr`: UTF-8 往返与字节值。
 #[test]
 fn str_bytes_roundtrip_utf8() {

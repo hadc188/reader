@@ -570,6 +570,54 @@ async fn content_pagination_follows_all_next_page_urls() {
     assert!(content.contains("第三页"));
 }
 
+async fn content_with_sub_content() -> Html<&'static str> {
+    Html(r#"<div id="content">正文</div><div id="extra">副文</div>"#)
+}
+
+#[tokio::test]
+async fn content_appends_sub_content_after_main_content() {
+    let app = Router::new().route("/chapters/sub.html", get(content_with_sub_content));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let storage_dir =
+        std::env::temp_dir().join(format!("reader-rust-content-sub-{}", Uuid::new_v4()));
+    let service = BookService::new(
+        HttpClient::new(5, None).unwrap(),
+        RuleEngine::new().unwrap(),
+        FileCache::new(storage_dir.join("cache")),
+        storage_dir.to_str().unwrap(),
+    );
+    let source = BookSource {
+        book_source_name: "Content sub".to_string(),
+        book_source_url: format!("http://{}", addr),
+        rule_content: Some(ContentRule {
+            content: Some("#content@text".to_string()),
+            sub_content: Some("#extra@text".to_string()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let content = service
+        .get_content(
+            "default",
+            &format!("http://{}/books/1", addr),
+            &source,
+            &format!("http://{}/chapters/sub.html", addr),
+        )
+        .await
+        .unwrap();
+
+    server.abort();
+    let _ = tokio::fs::remove_dir_all(&storage_dir).await;
+
+    assert_eq!(content, "正文\n副文");
+}
+
 async fn toc_page_one() -> Html<&'static str> {
     Html(
         r#"<ul class="lb"><li><a href="/chapters/1.html">A</a></li><li><a href="/chapters/2.html">B</a></li></ul><a class="next" href="/toc-2.html">下一页</a>"#,
@@ -580,6 +628,16 @@ async fn toc_page_two() -> Html<&'static str> {
     Html(
         r#"<ul class="lb"><li><a href="/chapters/3.html">C</a></li><li><a href="/chapters/4.html">D</a></li></ul>"#,
     )
+}
+
+async fn pre_update_toc_page_one() -> Html<&'static str> {
+    Html(
+        r#"<ul class="lb"><li><a href="/pre/1.html">A</a></li></ul><a class="next" href="/pre-toc-2.html">下一页</a>"#,
+    )
+}
+
+async fn pre_update_toc_page_two() -> Html<&'static str> {
+    Html(r#"<ul class="lb"><li><a href="/pre/2.html">B</a></li></ul>"#)
 }
 
 #[tokio::test]
@@ -634,6 +692,54 @@ async fn toc_format_js_runs_once_after_pagination_with_global_indexes() {
         [0, 1, 2, 3]
     );
     assert!(pagination.pending_urls.is_empty());
+}
+
+#[tokio::test]
+async fn toc_pre_update_js_runs_once_before_pagination() {
+    let app = Router::new()
+        .route("/pre-toc.html", get(pre_update_toc_page_one))
+        .route("/pre-toc-2.html", get(pre_update_toc_page_two));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let storage_dir =
+        std::env::temp_dir().join(format!("reader-rust-toc-pre-{}", Uuid::new_v4()));
+    let service = BookService::new(
+        HttpClient::new(5, None).unwrap(),
+        RuleEngine::new().unwrap(),
+        FileCache::new(storage_dir.join("cache")),
+        storage_dir.to_str().unwrap(),
+    );
+    let source = BookSource {
+        book_source_name: "TOC pre update".to_string(),
+        book_source_url: format!("http://{}", addr),
+        rule_toc: Some(TocRule {
+            pre_update_js: Some(
+                "var n = parseInt(java.get('pre_update_count') || '0'); java.put('pre_update_count', String(n + 1))"
+                    .to_string(),
+            ),
+            chapter_list: Some(".lb li a".to_string()),
+            chapter_name: Some("@js:java.get('pre_update_count')".to_string()),
+            chapter_url: Some("href".to_string()),
+            next_toc_url: Some("a.next@href".to_string()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let chapters = service
+        .get_chapter_list(
+            "default",
+            &source,
+            &format!("http://{}/pre-toc.html", addr),
+        )
+        .await
+        .unwrap();
+    server.abort();
+    let _ = tokio::fs::remove_dir_all(&storage_dir).await;
+    assert_eq!(chapters.len(), 2);
+    assert!(chapters.iter().all(|chapter| chapter.title == "1"));
 }
 
 #[test]

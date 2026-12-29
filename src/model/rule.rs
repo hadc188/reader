@@ -70,6 +70,7 @@ pub struct TocRule {
 #[serde(default, rename_all = "camelCase")]
 pub struct ContentRule {
     pub content: Option<String>,
+    pub sub_content: Option<String>,
     pub title: Option<String>,
     pub next_content_url: Option<String>,
     pub web_js: Option<String>,

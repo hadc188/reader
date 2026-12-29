@@ -517,9 +517,8 @@ impl RuleEngine {
             let mut context = HashMap::new();
             let (list_rule, _) =
                 normalize_list_rule(rule.chapter_list.as_deref().unwrap_or(""));
-            let prepared_body = prepare_toc_body(body, base_url, &rule);
             self.parse_toc_list(
-                &prepared_body, base_url, &rule, list_rule, &mut context,
+                body, base_url, &rule, list_rule, &mut context,
             )
             })
         })
@@ -675,6 +674,46 @@ impl RuleEngine {
                 self.apply_content_replace_rule(replace, content, base_url)
             })
         })
+    }
+
+    pub fn sub_content(
+        &self,
+        source: &BookSource,
+        body: &str,
+        base_url: &str,
+        book_url: Option<&str>,
+    ) -> String {
+        let Some(rule) = source
+            .rule_content
+            .as_ref()
+            .and_then(|rule| rule.sub_content.as_deref())
+            .map(str::trim)
+            .filter(|rule| !rule.is_empty())
+        else {
+            return String::new();
+        };
+        with_source(source, || {
+            with_book_url(book_url, || {
+                self.extract_content(rule, body, base_url).trim().to_string()
+            })
+        })
+    }
+
+    pub fn run_toc_pre_update_js(&self, source: &BookSource, base_url: &str) {
+        let Some(script) = source
+            .rule_toc
+            .as_ref()
+            .and_then(|rule| rule.pre_update_js.as_deref())
+            .map(strip_js_rule)
+            .filter(|script| !script.trim().is_empty())
+        else {
+            return;
+        };
+        with_source(source, || {
+            if let Err(error) = eval_js(script, "", base_url) {
+                push_js_log(format!("[preUpdateJs] {error}"));
+            }
+        });
     }
 
     fn apply_content_replace_rule(&self, rule: &str, content: String, base_url: &str) -> String {
@@ -4183,20 +4222,6 @@ fn strip_js_rule(rule: &str) -> &str {
         return rest;
     }
     rule
-}
-
-fn prepare_toc_body(body: &str, base_url: &str, rule: &TocRule) -> String {
-    let Some(script) = rule
-        .pre_update_js
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    else {
-        return body.to_string();
-    };
-    match eval_js(strip_js_rule(script), body, base_url) {
-        Ok(result) if !result.trim().is_empty() => result,
-        _ => body.to_string(),
-    }
 }
 
 fn script_references_chapters(script: &str) -> bool {

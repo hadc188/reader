@@ -1291,6 +1291,29 @@ impl BookService {
         }).await
     }
 
+    async fn run_toc_pre_update_js(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        toc_url: &str,
+    ) -> Result<(), AppError> {
+        if source
+            .rule_toc
+            .as_ref()
+            .and_then(|rule| rule.pre_update_js.as_deref())
+            .is_none_or(|script| script.trim().is_empty())
+        {
+            return Ok(());
+        }
+        let base_url = toc_url.to_string();
+        self.run_source_task(user_ns, source, move |source| {
+            RuleEngine::new()
+                .unwrap()
+                .run_toc_pre_update_js(source, &base_url)
+        })
+        .await
+    }
+
     async fn parse_info_page(
         &self,
         user_ns: &str,
@@ -2982,6 +3005,7 @@ impl BookService {
                 if toc_url.is_empty() {
                     return Err(AppError::BadRequest("请输入目录链接".to_string()));
                 }
+                self.run_toc_pre_update_js(user_ns, source, toc_url).await?;
                 let res = self
                     .fetch_source_url(user_ns, source, toc_url, &source.book_source_url, "")
                     .await?;
@@ -3164,6 +3188,7 @@ impl BookService {
             };
             return Ok((chapters, pagination));
         }
+        self.run_toc_pre_update_js(user_ns, source, toc_url).await?;
         let res = self
             .fetch_source_url_with_browser(
                 user_ns,
@@ -3390,6 +3415,7 @@ impl BookService {
         toc_url: &str,
         browser: Option<crate::service::source_browser::BrowserHandler>,
     ) -> Result<(Vec<BookChapter>, Vec<String>), AppError> {
+        self.run_toc_pre_update_js(user_ns, source, toc_url).await?;
         let mut all_chapters = Vec::new();
         let mut visited_page_urls = std::collections::HashSet::new();
         let mut seen_chapter_urls = std::collections::HashSet::new();
@@ -3788,6 +3814,8 @@ impl BookService {
         let mut all_content = String::new();
         let mut visited_urls = std::collections::HashSet::new();
         let mut pending_urls = std::collections::VecDeque::from([chapter_url.to_string()]);
+        let mut first_page_body: Option<String> = None;
+        let mut first_page_url: Option<String> = None;
         let book_ctx = self.js_book_context(user_ns, book_url, chapter_url).await;
 
         // Follow pagination to get all content pages
@@ -3816,6 +3844,10 @@ impl BookService {
                 // 请求失败就是失败, 没有可兜底的内容。
                 Err(e) => return Err(e),
             };
+            if first_page_body.is_none() {
+                first_page_body = Some(res.body.clone());
+                first_page_url = Some(res.url.clone());
+            }
             tracing::debug!("get_content fetch done, body len={}", res.body.len());
             // 正文规则里往往会触发书源脚本与段评请求, 这是最耗时的一步
             notify(ContentLoadStage::Parsing);
@@ -3853,6 +3885,35 @@ impl BookService {
                     pending_urls.push_back(next_url);
                 } else {
                     tracing::debug!("get_content ignored next chapter url: {}", next_url);
+                }
+            }
+        }
+
+        if let (Some(body), Some(url)) = (&first_page_body, &first_page_url) {
+            let sub_content = self.source_scope(user_ns, source, || {
+                self.parser
+                    .sub_content(source, body, url, Some(book_url))
+            })?;
+            if !sub_content.is_empty() {
+                let sub_content = if sub_content.to_ascii_lowercase().starts_with("http") {
+                    self.fetch_source_url_with_browser(
+                        user_ns,
+                        source,
+                        &sub_content,
+                        &source.book_source_url,
+                        "",
+                        browser.clone(),
+                    )
+                    .await?
+                    .body
+                } else {
+                    sub_content
+                };
+                if !sub_content.trim().is_empty() {
+                    if !all_content.is_empty() {
+                        all_content.push('\n');
+                    }
+                    all_content.push_str(&sub_content);
                 }
             }
         }

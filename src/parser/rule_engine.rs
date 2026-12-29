@@ -1469,6 +1469,9 @@ impl RuleEngine {
 
         for item in items {
             let name = eval_field_xpath(rule.name.as_deref().unwrap_or(""), item, base_url);
+            if name.as_deref().is_none_or(|value| value.trim().is_empty()) {
+                continue;
+            }
             let author = eval_field_xpath(rule.author.as_deref().unwrap_or(""), item, base_url);
             let book_url = eval_field_xpath(rule.book_url.as_deref().unwrap_or(""), item, base_url);
             let cover_url =
@@ -1516,6 +1519,9 @@ impl RuleEngine {
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             let name = eval_field_json(rule.name.as_deref().unwrap_or(""), &item, base_url);
+            if name.as_deref().is_none_or(|value| value.trim().is_empty()) {
+                continue;
+            }
             let author = eval_field_json(rule.author.as_deref().unwrap_or(""), &item, base_url);
             let book_url = eval_field_json(rule.book_url.as_deref().unwrap_or(""), &item, base_url);
             let cover_url =
@@ -2658,6 +2664,8 @@ fn element_snapshot(element: &scraper::ElementRef) -> Value {
         // 只向上展开一层就够：书源拿父节点去做文本/属性读取，极少再往上爬；
         // 展开整条祖先链会让每个元素快照都带上整棵文档，序列化开销爆炸。
         "parent": element.parent().and_then(scraper::ElementRef::wrap).map(parent_snapshot),
+        "prev": element.prev_siblings().find_map(scraper::ElementRef::wrap).map(sibling_snapshot),
+        "next": element.next_siblings().find_map(scraper::ElementRef::wrap).map(sibling_snapshot),
     })
 }
 
@@ -2689,6 +2697,24 @@ fn parent_snapshot(element: scraper::ElementRef) -> Value {
         "outerHtml": "",
         "attrs": attrs,
         "parent": Value::Null,
+    })
+}
+
+fn sibling_snapshot(element: scraper::ElementRef) -> Value {
+    let mut attrs = serde_json::Map::new();
+    for (name, value) in element.value().attrs() {
+        attrs.insert(name.to_string(), Value::String(value.to_string()));
+    }
+    json!({
+        "tag": element.value().name(),
+        "text": html::extract_text(&element, "text").unwrap_or_default(),
+        "ownText": html::extract_text(&element, "ownText").unwrap_or_default(),
+        "innerHtml": element.inner_html(),
+        "outerHtml": element.html(),
+        "attrs": attrs,
+        "parent": Value::Null,
+        "prev": Value::Null,
+        "next": Value::Null,
     })
 }
 

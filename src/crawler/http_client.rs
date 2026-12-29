@@ -395,9 +395,13 @@ fn build_client_builder(timeout_secs: u64, proxy: Option<&str>) -> anyhow::Resul
 /// `http1_title_case_headers` 只影响 HTTP/1.x(h2 要求小写, hyper 会自行处理),
 /// 显式 `Host` 由 [`crate::crawler::fetcher`] 注入到请求首位。
 fn build_source_builder(timeout_secs: u64, proxy: Option<&str>) -> anyhow::Result<reqwest::ClientBuilder> {
-    Ok(build_builder_base(timeout_secs, proxy)?
+    let builder = build_builder_base(timeout_secs, proxy)?;
+    #[cfg(target_os = "windows")]
+    let builder = builder.use_native_tls();
+    Ok(builder
         .http1_title_case_headers()
         .http1_only()
+        .max_tls_version(reqwest::tls::Version::TLS_1_2)
         .http1_ignore_invalid_headers_in_responses(true))
 }
 

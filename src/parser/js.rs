@@ -1710,10 +1710,11 @@ const JS_PRELUDE: &str = r#"(function (g) {
   /// `not a function`，用户以为清不掉。
   ///
   /// 语义对齐 `java.removeCookie`（宿主侧同一个 `clear_url`）：按 eTLD+1
-  /// 清掉该域下所有 cookie，返回是否成功。保留 `removeCookie` 是因为已有书源
+  /// 清掉该域下所有 cookie。保留 `removeCookie` 是因为已有书源
   /// 在用；两个名字指向同一个实现。
   J.clearCookie = function (url) {
-    return !!g.cookie.removeCookie(S(url));
+    g.cookie.removeCookie(S(url));
+    return true;
   };
   J.getCookie = function (tag, key) {
     var raw = S(g.cookie.getCookie(S(tag)));
@@ -2155,6 +2156,16 @@ const JS_PRELUDE: &str = r#"(function (g) {
         if (!inner) return elementsApi([]);
         return elementsApi(wrapElements(g.__rule_get(S(rule), inner, 'elements'), el));
       },
+      is: function (rule) {
+        if (!s.outerHtml) return false;
+        try {
+          var matches = JSON.parse(S(g.__rule_get(S(rule), S(s.outerHtml), 'elements')));
+          for (var i = 0; i < matches.length; i++) {
+            if (S(matches[i].outerHtml) === S(s.outerHtml)) return true;
+          }
+        } catch (_e) {}
+        return false;
+      },
       children: function () {
         return elementsApi(wrapElements(s.children === undefined ? '[]' : s.children, el));
       },
@@ -2179,11 +2190,12 @@ const JS_PRELUDE: &str = r#"(function (g) {
       parent: function () {
         return el.parentNode();
       },
-      // `nextElementSibling()` / `previousElementSibling()`: 兄弟元素。
-      // 部分书源用它们把「书名 <p> + 作者 <p>」这类相邻段落串起来读。
-      // 快照里没有兄弟链，返回 null 让脚本的安全写法（判空）继续跑。
-      nextElementSibling: function () { return null; },
-      previousElementSibling: function () { return null; },
+      nextElementSibling: function () {
+        return s.next && typeof s.next === 'object' ? wrapElement(s.next, null) : null;
+      },
+      previousElementSibling: function () {
+        return s.prev && typeof s.prev === 'object' ? wrapElement(s.prev, null) : null;
+      },
       // `clone()`: JSoup 返回独立副本(不挂在原文档上), 后续删除只影响副本。
       clone: function () {
         return wrapElement(cloneSnapshot(s), null);
@@ -2261,6 +2273,15 @@ const JS_PRELUDE: &str = r#"(function (g) {
     for (var i = 0; i < list.length; i++) out.push(wrapElement(list[i], null));
     return elementsApi(out);
   };
+  function elementsNot(list, selector) {
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+      if (!(list[i] && typeof list[i].is === 'function' && list[i].is(selector))) {
+        out.push(list[i]);
+      }
+    }
+    return elementsApi(out);
+  }
   // legado 的 `java.getElements` 返回 `Elements`(JSoup), 书源按 Java 方法调用:
   // `list.size()` / `list.get(i)` / `list.isEmpty()`。只返回普通数组时这些
   // 调用会抛 "not a function", 整条 chapterList 脚本报错 → 目录 0 章。
@@ -2366,6 +2387,7 @@ const JS_PRELUDE: &str = r#"(function (g) {
     def('eq', function (index) {
       return list[index] === undefined ? elementsApi([]) : elementsApi([list[index]]);
     });
+    def('not', function (selector) { return elementsNot(list, selector); });
     def('parents', function () {
       var out = [];
       for (var i = 0; i < list.length; i++) {
@@ -2680,6 +2702,7 @@ const JS_PRELUDE: &str = r#"(function (g) {
     list.html = function () { return list.length ? list[0].html() : ''; };
     list.outerHtml = function () { return list.length ? list[0].outerHtml() : ''; };
     list.select = function (rule) { return jsoupElementsFromElements(list, rule); };
+    list.not = function (selector) { return elementsNot(list, selector); };
     list.toString = function () { return list.map(function (el) { return el.outerHtml(); }).join(''); };
     // `Elements.toArray()`：书源用它逐条过滤后再拼回 HTML（见 `elementsApi`
     // 里同名方法的注释）。`jsoupElements` 与 `elementsApi` 是两套包装，方法要
@@ -3621,13 +3644,21 @@ fn eval_js_inner_with_source(
         let cookie_http = source_info.http.clone();
         cookie_obj.set(
             "removeCookie",
-            Func::new(move |url: String| -> bool {
-                cookie_http.as_ref().and_then(|http| cookie_tag_url(&url).map(|url| http.session.cookies.clear_url(&url).is_ok())).unwrap_or(false)
+            Func::new(move |url: String| {
+                if let Some(http) = cookie_http.as_ref() {
+                    if let Some(url) = cookie_tag_url(&url) {
+                        let _ = http.session.cookies.clear_url(&url);
+                    }
+                }
             }),
         )?;
         let cookie_http = source_info.http.clone();
-        cookie_obj.set("setCookie", Func::new(move |url: String, value: String| -> bool {
-            cookie_http.as_ref().and_then(|http| cookie_tag_url(&url).map(|url| http.session.cookies.set(&url, &value).is_ok())).unwrap_or(false)
+        cookie_obj.set("setCookie", Func::new(move |url: String, value: String| {
+            if let Some(http) = cookie_http.as_ref() {
+                if let Some(url) = cookie_tag_url(&url) {
+                    let _ = http.session.cookies.set(&url, &value);
+                }
+            }
         }))?;
         globals.set("cookie", cookie_obj)?;
         globals.set("__source_header_script", source_info.header_script.as_deref().unwrap_or_default())?;

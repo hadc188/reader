@@ -285,3 +285,19 @@ fn detail_page_fields_apply_legado_regex_suffix() {
     assert_eq!(info.author, "示例作者");
     assert_eq!(info.kind.as_deref(), Some("示例分类"));
 }
+
+#[test]
+fn jsoup_elements_not_and_previous_sibling_are_available() {
+    let out = eval_js(
+        r#"
+var doc = org.jsoup.Jsoup.parse('<div class="cover"><img src="/cover.jpg"></div><ul class="list"><li>A</li></ul><ul class="list pagination"><li>P</li></ul>');
+var lists = doc.select('.list').not('.pagination');
+var cover = lists.first().previousElementSibling();
+JSON.stringify({count: lists.size(), cover: cover.select('img').first().attr('src')});
+"#,
+        "",
+        "https://jsoup-sibling.example",
+    )
+    .unwrap();
+    assert_eq!(out, r#"{"count":1,"cover":"/cover.jpg"}"#);
+}

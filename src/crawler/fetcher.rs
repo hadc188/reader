@@ -55,22 +55,6 @@ pub struct RequestSpec {
 
 fn default_true() -> bool { true }
 
-/// reqwest 的「跳转次数超限」错误。
-///
-/// 只能靠 `source()` 链判断：这种情况的 `ErrorKind` 是 `Redirect`，但
-/// `Display` / `{:#}` 都只打印 "error following redirect for url (...)"，
-/// 真正的 "too many redirects" 在最内层的 `source()` 上。
-fn is_too_many_redirects(err: &reqwest::Error) -> bool {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
-    while let Some(inner) = source {
-        if inner.to_string().contains("too many redirects") {
-            return true;
-        }
-        source = inner.source();
-    }
-    false
-}
-
 impl Default for RequestSpec {
     fn default() -> Self {
         Self {
@@ -271,7 +255,9 @@ async fn fetch_inner(
         // 遇到重定向循环或非 2xx 响应时，去掉注入的 Host 重发一次。
         if injected_host && req.follow_redirects {
             let retry_without_host = match &sent {
-                Err(err) => is_too_many_redirects(err),
+                // 跨域跳转后旧 Host 可能导致新域名直接断开连接；reqwest
+                // 会把这类错误归到原始 URL，因此任何发送错误都降级重试一次。
+                Err(_) => true,
                 Ok(res) => {
                     let cross_host = match (
                         host_header_value(&req.url),

@@ -3329,18 +3329,14 @@ impl BookService {
                     continue;
                 }
 
-                for ch in chapters {
+                for mut ch in chapters {
                     if seen_chapter_urls.contains(&ch.url) {
                         continue;
                     }
                     seen_chapter_urls.insert(ch.url.clone());
 
-                    all_chapters.push(BookChapter {
-                        title: ch.title,
-                        url: ch.url,
-                        index: chapter_index,
-                        ..Default::default()
-                    });
+                    ch.index = chapter_index;
+                    all_chapters.push(ch);
                     chapter_index += 1;
                 }
             }
@@ -3382,18 +3378,14 @@ impl BookService {
                     break; // Stop following pagination if we hit a duplicate page
                 }
 
-                for ch in chapters {
+                for mut ch in chapters {
                     if seen_chapter_urls.contains(&ch.url) {
                         continue;
                     }
                     seen_chapter_urls.insert(ch.url.clone());
 
-                    all_chapters.push(BookChapter {
-                        title: ch.title,
-                        url: ch.url,
-                        index: chapter_index,
-                        ..Default::default()
-                    });
+                    ch.index = chapter_index;
+                    all_chapters.push(ch);
                     chapter_index += 1;
                 }
 
@@ -3442,17 +3434,13 @@ impl BookService {
         visited_page_urls.insert(toc_url.to_string());
 
         // Add first page chapters with deduplication
-        for ch in chapters {
+        for mut ch in chapters {
             if seen_chapter_urls.contains(&ch.url) {
                 continue;
             }
             seen_chapter_urls.insert(ch.url.clone());
-            all_chapters.push(BookChapter {
-                title: ch.title,
-                url: ch.url,
-                index: chapter_index,
-                ..Default::default()
-            });
+            ch.index = chapter_index;
+            all_chapters.push(ch);
             chapter_index += 1;
         }
 
@@ -3483,17 +3471,13 @@ impl BookService {
             for page_result in page_results {
                 let (url, chapters) = page_result?;
                 visited_page_urls.insert(url);
-                for ch in chapters {
+                for mut ch in chapters {
                     if seen_chapter_urls.contains(&ch.url) {
                         continue;
                     }
                     seen_chapter_urls.insert(ch.url.clone());
-                    all_chapters.push(BookChapter {
-                        title: ch.title,
-                        url: ch.url,
-                        index: chapter_index,
-                        ..Default::default()
-                    });
+                    ch.index = chapter_index;
+                    all_chapters.push(ch);
                     chapter_index += 1;
                 }
             }
@@ -3512,17 +3496,13 @@ impl BookService {
                 let (chapters, next_urls) =
                     self.parse_toc_page(user_ns, source, &res, toc_url, None).await?;
 
-                for ch in chapters {
+                for mut ch in chapters {
                     if seen_chapter_urls.contains(&ch.url) {
                         continue;
                     }
                     seen_chapter_urls.insert(ch.url.clone());
-                    all_chapters.push(BookChapter {
-                        title: ch.title,
-                        url: ch.url,
-                        index: chapter_index,
-                        ..Default::default()
-                    });
+                    ch.index = chapter_index;
+                    all_chapters.push(ch);
                     chapter_index += 1;
                 }
 

@@ -98,6 +98,28 @@ fn request_js_option_does_not_replace_url_with_closure_value() {
     assert_eq!(spec.url, "https://js-option.test/other/", "js 返回合法地址时应覆盖 url");
 }
 
+#[test]
+fn inline_url_cookie_side_effect_leaves_no_prefix() {
+    let source = book_source_from_value(json!({
+        "bookSourceName": "inline cookie",
+        "bookSourceUrl": "https://inline.example.test",
+    }))
+    .unwrap();
+    let rule = "{{url=source.getKey();cookie.removeCookie(url)}}\n/modules/search.php?searchkey={{key}}&page={{page}}";
+    let spec = analyze_url(
+        rule,
+        "k",
+        1,
+        &source.book_source_url,
+        &source,
+    )
+    .unwrap();
+    assert_eq!(
+        spec.url,
+        "https://inline.example.test/modules/search.php?searchkey=k&page=1"
+    );
+}
+
 /// `parentNode()` 必须存在，且返回的父元素要能读标签名与**自己内部**的内容。
 ///
 /// 父快照刻意**不带父元素的整段内文**：目录规则常是整本 2000+ 章，

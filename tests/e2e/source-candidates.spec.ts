@@ -2,44 +2,44 @@ import { test, expect } from '@playwright/test'
 
 const fixture = '/tests/fixtures/source-candidates.html'
 const aggregateOrigin = 'https://aggregate.example.invalid'
-const maoyanUrl = aggregateOrigin + '/book/1?site=maoyan'
-const baiduUrl = aggregateOrigin + '/book/1?site=baidu'
+const stationAUrl = aggregateOrigin + '/book/1?site=station-a'
+const stationBUrl = aggregateOrigin + '/book/1?site=station-b'
 
 test('search and detail retain all links returned by each source', async ({ page }) => {
   await page.goto(fixture + '?mode=search')
   await expect(page.locator('.book-card')).toHaveCount(2)
   const merged = await page.evaluate(() => (window as any).__candidateHarness.searchResults())
-  const authored = merged.find((book: any) => book.author === '天蚕土豆')
+  const authored = merged.find((book: any) => book.author === '示例作者')
   expect(authored.sourceCandidates.map((book: any) => book.bookUrl)).toEqual([
-    'https://deqi.example.invalid/book/1', maoyanUrl, baiduUrl,
+    'https://source-a.example.invalid/book/1', stationAUrl, stationBUrl,
   ])
   expect(merged.find((book: any) => !book.author).sourceCandidates).toHaveLength(5)
 
-  await page.locator('.book-card').filter({ hasText: '天蚕土豆' }).click()
+  await page.locator('.book-card').filter({ hasText: '示例作者' }).click()
   await expect(page.locator('.detail-modal .source-item')).toHaveCount(8)
-  const xiaoyuan = page.locator('.detail-modal .source-item').filter({ hasText: '书源二' })
-  await expect(xiaoyuan).toHaveCount(5)
-  await xiaoyuan.nth(3).click()
-  await expect(xiaoyuan.nth(3)).toHaveClass(/selected/)
+  const sourceBRow = page.locator('.detail-modal .source-item').filter({ hasText: '书源二' })
+  await expect(sourceBRow).toHaveCount(5)
+  await sourceBRow.nth(3).click()
+  await expect(sourceBRow.nth(3)).toHaveClass(/selected/)
   await expect(page.locator('.detail-modal .chapter-title')).toHaveText('第4版 · 第一章')
 })
 
 test('detail can read another link from the currently selected aggregate source', async ({ page }) => {
   await page.goto(fixture + '?current=aggregate')
   await expect(page.locator('.detail-modal .source-item')).toHaveCount(8)
-  const baidu = page.locator('.detail-modal .source-item').filter({ hasText: '百度' })
-  await baidu.click()
-  await expect(baidu).toHaveClass(/selected/)
-  await expect(page.locator('.detail-modal .chapter-title')).toHaveText('百度 · 第一章')
+  const stationBRow = page.locator('.detail-modal .source-item').filter({ hasText: '站点二' })
+  await stationBRow.click()
+  await expect(stationBRow).toHaveClass(/selected/)
+  await expect(page.locator('.detail-modal .chapter-title')).toHaveText('站点二 · 第一章')
   await page.getByRole('button', { name: '开始阅读', exact: true }).click()
-  await expect.poll(() => page.evaluate(() => (window as any).__candidateHarness.currentBook()?.bookUrl)).toBe(baiduUrl)
+  await expect.poll(() => page.evaluate(() => (window as any).__candidateHarness.currentBook()?.bookUrl)).toBe(stationBUrl)
   const calls = await page.evaluate(() => (window as any).__candidateHarness.calls)
   expect(calls.find((call: any) => call.command === 'set_book_source').req).toMatchObject({
-    bookUrl: maoyanUrl, newUrl: baiduUrl, bookSourceUrl: aggregateOrigin,
+    bookUrl: stationAUrl, newUrl: stationBUrl, bookSourceUrl: aggregateOrigin,
   })
   await expect.poll(() => page.evaluate(() => (window as any).__candidateHarness.calls
     .filter((call: any) => call.command === 'get_book_content')
-    .map((call: any) => call.req.bookUrl))).toContain(baiduUrl)
+    .map((call: any) => call.req.bookUrl))).toContain(stationBUrl)
 })
 
 test('detail clears stale chapters and identifies the source while the new catalog loads', async ({ page }) => {
@@ -63,21 +63,21 @@ test('a source picked by the user survives later candidate batches', async ({ pa
   // 分两页到达候选: 用户在第一页选源, 第二页到达时会重新合并候选列表。
   await page.goto(fixture + '?pages=2&hold')
   await expect(page.locator('.detail-modal .source-item')).toHaveCount(6)
-  const xiaoyuan = page.locator('.detail-modal .source-item').filter({ hasText: '书源二' })
-  await xiaoyuan.nth(2).click()
-  await expect(xiaoyuan.nth(2)).toHaveClass(/selected/)
+  const sourceBRow = page.locator('.detail-modal .source-item').filter({ hasText: '书源二' })
+  await sourceBRow.nth(2).click()
+  await expect(sourceBRow.nth(2)).toHaveClass(/selected/)
   await expect(page.locator('.detail-modal .chapter-title')).toHaveText('第3版 · 第一章')
 
   // 合并新候选不能把选中项拨回本书原源: 否则目录仍是手选源的, 选中项却是原源,
   // 读正文时会用错误书源的章节号。选中态与已加载目录必须始终同源。
   await page.evaluate(() => (window as any).__candidateHarness.completePending())
   await expect(page.locator('.detail-modal .source-item')).toHaveCount(8)
-  await expect(xiaoyuan.nth(2)).toHaveClass(/selected/)
+  await expect(sourceBRow.nth(2)).toHaveClass(/selected/)
   await expect(page.locator('.detail-modal .chapter-title')).toHaveText('第3版 · 第一章')
 
   await page.getByRole('button', { name: '开始阅读', exact: true }).click()
   await expect.poll(() => page.evaluate(() => (window as any).__candidateHarness.currentBook()?.bookUrl))
-    .toBe('https://xiaoyuan.example.invalid/book/3')
+    .toBe('https://source-b.example.invalid/book/3')
 })
 
 test('candidate sources load while the initial slow catalog is pending', async ({ page }) => {
@@ -93,17 +93,17 @@ test('candidate sources load while the initial slow catalog is pending', async (
 test('reader keeps and switches to another link from its current source', async ({ page }) => {
   await page.goto(fixture + '?mode=reader')
   await expect(page.locator('.reader-source .source-item:not(.current)')).toHaveCount(7)
-  const baidu = page.locator('.reader-source .source-item:not(.current)').filter({ hasText: '最新: 百度' })
-  await baidu.click()
-  await expect(baidu).toHaveClass(/selected/)
-  await expect(page.locator('.compare-card.highlight')).toContainText('最新章节：百度')
-  await baidu.getByRole('button', { name: '切换', exact: true }).click()
+  const stationBRow = page.locator('.reader-source .source-item:not(.current)').filter({ hasText: '最新: 站点二' })
+  await stationBRow.click()
+  await expect(stationBRow).toHaveClass(/selected/)
+  await expect(page.locator('.compare-card.highlight')).toContainText('最新章节：站点二')
+  await stationBRow.getByRole('button', { name: '切换', exact: true }).click()
   await expect(page.getByText('换源完成', { exact: true })).toBeVisible()
   const calls = await page.evaluate(() => (window as any).__candidateHarness.calls)
   expect(calls.find((call: any) => call.command === 'set_book_source').req).toMatchObject({
-    bookUrl: maoyanUrl, newUrl: baiduUrl, bookSourceUrl: aggregateOrigin,
+    bookUrl: stationAUrl, newUrl: stationBUrl, bookSourceUrl: aggregateOrigin,
   })
-  expect(calls.some((call: any) => call.command === 'get_book_content' && call.req.bookUrl === baiduUrl)).toBe(true)
+  expect(calls.some((call: any) => call.command === 'get_book_content' && call.req.bookUrl === stationBUrl)).toBe(true)
 })
 
 test('detail continues from the backend cursor and caches only the complete result', async ({ page }) => {
@@ -151,7 +151,7 @@ test('detail keeps all aggregate author spellings and empty-author editions', as
   await expect(rows.filter({ hasText: '书源二' })).toHaveCount(5)
   await expect(rows.filter({ hasText: '衍生作品' })).toHaveCount(0)
   const variant = rows.filter({ hasText: '分站3' })
-  await expect(variant.locator('.source-author')).toHaveText('天蚕土豆_qd22')
+  await expect(variant.locator('.source-author')).toHaveText('示例作者_tag22')
   await variant.click()
   await expect(page.locator('.detail-modal .chapter-title')).toHaveText('分站3 · 第一章')
   await page.getByRole('button', { name: '开始阅读', exact: true }).click()
@@ -159,7 +159,7 @@ test('detail keeps all aggregate author spellings and empty-author editions', as
   await expect.poll(() => page.evaluate(() => (window as any).__candidateHarness.currentBook()?.bookUrl)).toBe(variantUrl)
   const calls = await page.evaluate(() => (window as any).__candidateHarness.calls)
   expect(calls.find((call: any) => call.command === 'set_book_source').req).toMatchObject({
-    bookUrl: maoyanUrl, newUrl: variantUrl, bookSourceUrl: aggregateOrigin,
+    bookUrl: stationAUrl, newUrl: variantUrl, bookSourceUrl: aggregateOrigin,
   })
 })
 
@@ -169,14 +169,14 @@ test('reader keeps author variants and excludes other titles in saved candidates
   await expect(rows).toHaveCount(16)
   await expect(rows.filter({ hasText: '聚合源' })).toHaveCount(9)
   await expect(rows.filter({ hasText: '书源二' })).toHaveCount(5)
-  await expect(rows.filter({ hasText: '斗破苍穹之无上之境' })).toHaveCount(0)
+  await expect(rows.filter({ hasText: '示例小说外传' })).toHaveCount(0)
   const variant = rows.filter({ hasText: '最新: 分站4' })
-  await expect(variant.locator('.source-author')).toHaveText('作者： 天蚕土豆著')
+  await expect(variant.locator('.source-author')).toHaveText('作者： 示例作者著')
   await variant.getByRole('button', { name: '切换', exact: true }).click()
   await expect(page.getByText('换源完成', { exact: true })).toBeVisible()
   const calls = await page.evaluate(() => (window as any).__candidateHarness.calls)
   expect(calls.find((call: any) => call.command === 'set_book_source').req).toMatchObject({
-    bookUrl: maoyanUrl,
+    bookUrl: stationAUrl,
     newUrl: aggregateOrigin + '/book/1?site=variant-1',
     bookSourceUrl: aggregateOrigin,
   })
@@ -210,8 +210,8 @@ test('reader preserves successful candidates when a source fails and can retry',
   const rows = page.locator('.reader-source .source-item:not(.current)')
   await expect(rows).toHaveCount(6)
   await expect(page.getByText('部分书源访问失败，可重试。', { exact: true })).toBeVisible()
-  await rows.filter({ hasText: '最新: 百度' }).click()
-  await expect(page.locator('.compare-card.highlight')).toContainText('最新章节：百度')
+  await rows.filter({ hasText: '最新: 站点二' }).click()
+  await expect(page.locator('.compare-card.highlight')).toContainText('最新章节：站点二')
   await page.getByRole('button', { name: '重试', exact: true }).click()
   await expect(rows).toHaveCount(7)
   await expect(page.getByText('部分书源访问失败，可重试。', { exact: true })).toHaveCount(0)

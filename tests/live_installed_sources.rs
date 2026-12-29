@@ -9,13 +9,13 @@
 //!
 //! ```powershell
 //! $env:READER_DB = "E:\Desktop\reader\reader-rust\desktop\.dev-data\reader.db"
-//! $env:READER_SMOKE_KEYWORD = "剑来"
+//! $env:READER_SMOKE_KEYWORD = "测试"
 //! cargo test -p reader-rust --test live_installed_sources -- --ignored --nocapture
 //! ```
 //!
 //! 环境变量：
 //! - `READER_DB`：SQLite 路径，默认用开发库。
-//! - `READER_SMOKE_KEYWORD`：搜索关键词，默认「剑来」。
+//! - `READER_SMOKE_KEYWORD`：搜索关键词，默认「测试」。
 //! - `READER_SMOKE_ONLY`：只跑名字包含该子串的源（调试用）。
 //! - `READER_SMOKE_MIN_BOOKS`：判定通过的最少结果数，默认 1。
 use reader_rust::crawler::http_client::HttpClient;
@@ -52,7 +52,7 @@ async fn load_sources(path: &str) -> Vec<serde_json::Value> {
 #[ignore = "会向真实站点发请求"]
 async fn live_installed_sources_search() {
     let db = env::var("READER_DB").unwrap_or_else(|_| default_db());
-    let keyword = env::var("READER_SMOKE_KEYWORD").unwrap_or_else(|_| "剑来".to_string());
+    let keyword = env::var("READER_SMOKE_KEYWORD").unwrap_or_else(|_| "测试".to_string());
     let only = env::var("READER_SMOKE_ONLY").unwrap_or_default();
     let min_books: usize = env::var("READER_SMOKE_MIN_BOOKS")
         .ok()

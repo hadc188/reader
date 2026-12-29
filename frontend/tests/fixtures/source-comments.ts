@@ -15,9 +15,9 @@ const sourceUrl = 'https://source.example.test'
 const bookUrl = sourceUrl + '/book/1'
 const chapterUrl = sourceUrl + '/chapter/1'
 const urls = {
-  paragraph: 'https://comments.example.test/paragraph?book_id=book-1&item_id=chapter-1&source=%E7%95%AA%E8%8C%84#part-4',
+  paragraph: 'https://comments.example.test/paragraph?book_id=book-1&item_id=chapter-1&source=%E6%B5%8B%E8%AF%95#part-4',
   god: 'https://comments.example.test/god?book_id=book-1&item_id=chapter-1',
-  chapter: 'https://comments.example.test/chapter?book_id=book-1&item_id=chapter-1&source=%E7%95%AA%E8%8C%84',
+  chapter: 'https://comments.example.test/chapter?book_id=book-1&item_id=chapter-1&source=%E6%B5%8B%E8%AF%95',
 }
 const scripts = {
   paragraph: "showCmt('" + urls.paragraph + "', '源甲' ,'段评')",

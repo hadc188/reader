@@ -15,57 +15,57 @@ import '../../src/styles/global.css'
 const params = new URLSearchParams(location.search)
 const mode = params.get('mode') || 'detail'
 const sourceUrls = {
-  deqi: 'https://deqi.example.invalid',
-  xiaoyuan: 'https://xiaoyuan.example.invalid',
+  sourceA: 'https://source-a.example.invalid',
+  sourceB: 'https://source-b.example.invalid',
   aggregate: 'https://aggregate.example.invalid',
-  sudugu: 'https://sudugu.example.invalid',
+  sourceC: 'https://source-c.example.invalid',
 }
 const sources: BookSource[] = [
-  { bookSourceName: '书源一', bookSourceUrl: sourceUrls.deqi, enabled: true },
-  { bookSourceName: '书源二', bookSourceUrl: sourceUrls.xiaoyuan, enabled: true },
+  { bookSourceName: '书源一', bookSourceUrl: sourceUrls.sourceA, enabled: true },
+  { bookSourceName: '书源二', bookSourceUrl: sourceUrls.sourceB, enabled: true },
   { bookSourceName: '聚合源', bookSourceUrl: sourceUrls.aggregate, enabled: true },
-  { bookSourceName: '书源三', bookSourceUrl: sourceUrls.sudugu, enabled: true },
+  { bookSourceName: '书源三', bookSourceUrl: sourceUrls.sourceC, enabled: true },
 ]
-const common = { name: '斗破苍穹', author: '天蚕土豆' }
-const deqi: SearchBook = {
-  ...common, origin: sourceUrls.deqi, originName: sources[0].bookSourceName,
-  bookUrl: 'https://deqi.example.invalid/book/1', lastChapter: '最新章节',
+const common = { name: '示例小说', author: '示例作者' }
+const sourceA: SearchBook = {
+  ...common, origin: sourceUrls.sourceA, originName: sources[0].bookSourceName,
+  bookUrl: 'https://source-a.example.invalid/book/1', lastChapter: '最新章节',
 }
-const xiaoyuan: SearchBook[] = Array.from({ length: 5 }, (_, index) => ({
-  ...common, author: '', origin: sourceUrls.xiaoyuan, originName: sources[1].bookSourceName,
-  bookUrl: 'https://xiaoyuan.example.invalid/book/' + (index + 1),
+const sourceB: SearchBook[] = Array.from({ length: 5 }, (_, index) => ({
+  ...common, author: '', origin: sourceUrls.sourceB, originName: sources[1].bookSourceName,
+  bookUrl: 'https://source-b.example.invalid/book/' + (index + 1),
 }))
-const maoyan: SearchBook = {
+const stationA: SearchBook = {
   ...common, origin: sourceUrls.aggregate, originName: sources[2].bookSourceName,
-  bookUrl: 'https://aggregate.example.invalid/book/1?site=maoyan', lastChapter: '猫眼',
+  bookUrl: 'https://aggregate.example.invalid/book/1?site=station-a', lastChapter: '站点一',
 }
-const baidu: SearchBook = {
-  ...maoyan, bookUrl: 'https://aggregate.example.invalid/book/1?site=baidu', lastChapter: '百度',
+const stationB: SearchBook = {
+  ...stationA, bookUrl: 'https://aggregate.example.invalid/book/1?site=station-b', lastChapter: '站点二',
 }
 const variantAuthors = [
-  '天蚕土豆_qd22', '作者： 天蚕土豆著', '', '天蚕土豆',
-  '天蚕土豆_qd22', '作者： 天蚕土豆著', '', '天蚕土豆',
+  '示例作者_tag22', '作者： 示例作者著', '', '示例作者',
+  '示例作者_tag22', '作者： 示例作者著', '', '示例作者',
 ]
 const authorVariants: SearchBook[] = variantAuthors.map((author, index) => ({
-  ...maoyan, author, bookUrl: sourceUrls.aggregate + '/book/1?site=variant-' + index,
+  ...stationA, author, bookUrl: sourceUrls.aggregate + '/book/1?site=variant-' + index,
   lastChapter: '分站' + (index + 3),
 }))
-const sudugu: SearchBook = {
-  ...deqi, origin: sourceUrls.sudugu, originName: '书源三',
-  bookUrl: sourceUrls.sudugu + '/book/1',
+const sourceC: SearchBook = {
+  ...sourceA, origin: sourceUrls.sourceC, originName: '书源三',
+  bookUrl: sourceUrls.sourceC + '/book/1',
 }
 const hits = [
-  deqi, ...xiaoyuan, maoyan, baidu,
-  ...(params.has('authors') ? [...authorVariants, sudugu] : []),
+  sourceA, ...sourceB, stationA, stationB,
+  ...(params.has('authors') ? [...authorVariants, sourceC] : []),
 ]
 const related: SearchBook = {
-  ...maoyan, name: '斗破苍穹之无上之境',
+  ...stationA, name: '示例小说外传',
   bookUrl: sourceUrls.aggregate + '/book/related', lastChapter: '衍生作品',
 }
 const rawHits = params.has('authors') ? [...hits, related] : hits
 const calls: Array<{ command: string; req: Record<string, unknown> }> = []
 const toBook = (hit: SearchBook): Book => ({ ...hit, latestChapterTitle: hit.lastChapter })
-const initial = toBook(mode === 'reader' || params.get('current') === 'aggregate' ? maoyan : deqi)
+const initial = toBook(mode === 'reader' || params.get('current') === 'aggregate' ? stationA : sourceA)
 let shelfBooks = [initial]
 let completePending: (() => void) | undefined
 let chapterPending: (() => void) | undefined
@@ -87,7 +87,7 @@ mockIPC((command, payload) => {
     case 'search_book_multi_sse':
       queueMicrotask(() => {
         args.onEvent?.onmessage({ event: 'data', data: hits.slice(0, 7) })
-        args.onEvent?.onmessage({ event: 'data', data: [baidu, maoyan] })
+        args.onEvent?.onmessage({ event: 'data', data: [stationB, stationA] })
         args.onEvent?.onmessage({ event: 'end', hasMore: false })
       })
       return
@@ -98,7 +98,7 @@ mockIPC((command, payload) => {
         const sendPage = () => {
           const data = paged ? (firstPage ? rawHits.slice(0, 6) : rawHits.slice(6)) : rawHits
           const hasErrors = params.has('errors') && firstPage && req.refresh !== 1
-          const available = hasErrors ? data.filter((hit) => hit.bookUrl !== xiaoyuan[4].bookUrl) : data
+          const available = hasErrors ? data.filter((hit) => hit.bookUrl !== sourceB[4].bookUrl) : data
           args.onEvent?.onmessage({ event: 'data', data: available })
           args.onEvent?.onmessage({
             event: 'end',
@@ -119,12 +119,12 @@ mockIPC((command, payload) => {
       const hit = findHit(req.bookUrl, req.bookSourceUrl)
       const label = hit.lastChapter || '第' + hit.bookUrl.split('/').at(-1) + '版'
       const chapters = [{ index: 0, title: label + ' · 第一章', url: hit.bookUrl + '#chapter=1' }]
-      if (params.has('delay-initial-chapters') && req.bookSourceUrl === sourceUrls.deqi) {
+      if (params.has('delay-initial-chapters') && req.bookSourceUrl === sourceUrls.sourceA) {
         return new Promise((resolve) => {
           chapterPending = () => resolve(ok(chapters))
         })
       }
-      if (params.has('delay-chapters') && req.bookSourceUrl === sourceUrls.xiaoyuan) {
+      if (params.has('delay-chapters') && req.bookSourceUrl === sourceUrls.sourceB) {
         return new Promise((resolve) => {
           chapterPending = () => resolve(ok(chapters))
         })

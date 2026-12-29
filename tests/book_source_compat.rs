@@ -142,7 +142,7 @@ fn url_analyzer_supports_inline_js_page_choices_headers_and_response_type() {
 fn url_analyzer_encodes_get_query_with_declared_charset() {
     let source = BookSource {
         book_source_name: "GBK query".to_string(),
-        book_source_url: "https://b.faloo.com".to_string(),
+        book_source_url: "https://gbk.example.test".to_string(),
         ..Default::default()
     };
 

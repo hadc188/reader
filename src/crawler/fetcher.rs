@@ -526,11 +526,11 @@ mod tests {
 
     #[test]
     fn decode_body_detects_html_meta_charset() {
-        let bytes = b"<meta http-equiv=\"content-type\" content=\"text/html;charset=gb2312\"><title>\xb7\xc9\xc2\xac\xd0\xa1\xcb\xb5</title>";
+        let bytes = b"<meta http-equiv=\"content-type\" content=\"text/html;charset=gb2312\"><title>\xb2\xe2\xca\xd4\xd0\xa1\xcb\xb5</title>";
 
         let text = decode_body(bytes, None, None);
 
-        assert!(text.contains("飞卢小说"));
+        assert!(text.contains("测试小说"));
     }
 
     /// 带 BOM 的 JSON 必须剥掉，否则 `serde_json` 直接报 "expected value"，

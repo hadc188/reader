@@ -37,12 +37,16 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAppStore } from '../stores/app'
+import { useBookshelfStore } from '../stores/bookshelf'
+import { useSourceStore } from '../stores/source'
 
 type NavKey = 'home' | 'explore' | 'recent' | 'rss'
 
 const router = useRouter()
 const route = useRoute()
 const appStore = useAppStore()
+const shelfStore = useBookshelfStore()
+const sourceStore = useSourceStore()
 
 const allItems: Array<{ key: NavKey; label: string; path: string; paths: string[] }> = [
   {
@@ -118,9 +122,15 @@ function syncIndicatorToActive() {
 }
 
 function go(path: string) {
-  if (route.path !== path) {
-    router.push(path)
+  if (route.path === path) {
+    // 搜索页与书架共用 `/`，再点「书架」时退出搜索。
+    if (path === '/' && shelfStore.isSearchMode) {
+      shelfStore.clearSearch()
+      sourceStore.clearSources()
+    }
+    return
   }
+  router.push(path)
 }
 
 function nearestKey(clientX: number): NavKey {
@@ -209,10 +219,9 @@ function finishPointerDrag() {
   dragging.value = false
   suppressClickUntil = performance.now() + 350
   const path = items.value.find((item) => item.key === key)?.path || '/'
+  go(path)
   if (route.path === path) {
     nextTick(syncIndicatorToActive)
-  } else {
-    go(path)
   }
 }
 

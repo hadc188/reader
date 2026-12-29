@@ -53,23 +53,23 @@ fn toc_page_with_paging(rows: &str, current_index: u32, tail_index: u32) -> Stri
 fn xpath_toc_selects_every_chapter_link() {
     let rows = r##"
 <p><a href="#bottom" style="color:Red;">↓直达页面底部</a></p>
-<p><a href='/0_199/5795660.html'>第一章 秦羽</a></p>
-<p><a href='/0_199/5795663.html'>第二章 决心</a></p>
-<p><a href='/0_199/5795666.html'>第三章 夜谈</a></p>"##;
+<p><a href='/0_199/5795660.html'>第一章 开端</a></p>
+<p><a href='/0_199/5795663.html'>第二章 转折</a></p>
+<p><a href='/0_199/5795666.html'>第三章 结局</a></p>"##;
     let (chapters, _) = RuleEngine::new().unwrap().chapter_list(
         &toc_source(),
         &toc_page(rows),
-        "https://m.shubiquge.com/0_199/index.html",
+        "https://xpath-toc.test/0_199/index.html",
         None,
     );
 
     assert_eq!(chapters.len(), 3, "目录应解析出全部章节，而不是只有一条");
-    assert_eq!(chapters[0].title, "第一章 秦羽");
+    assert_eq!(chapters[0].title, "第一章 开端");
     assert_eq!(
         chapters[0].url,
-        "https://m.shubiquge.com/0_199/5795660.html"
+        "https://xpath-toc.test/0_199/5795660.html"
     );
-    assert_eq!(chapters[2].title, "第三章 夜谈");
+    assert_eq!(chapters[2].title, "第三章 结局");
 }
 
 #[test]

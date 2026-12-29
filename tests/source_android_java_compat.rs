@@ -169,7 +169,7 @@ JSON.stringify([
 }
 
 /// 正文 `.dat` 解压后按 GB18030 解码，章节参数从 `chapter.url` 读取。
-/// 这是 8142 规则的实际数据路径，避免只验证方法存在却漏掉编码或上下文。
+/// 验证加密正文规则的实际数据路径，避免只验证方法存在却漏掉编码或上下文。
 #[test]
 fn okhttp_rule_reads_gb18030_content_from_chapter_url() {
     use flate2::write::ZlibEncoder;
@@ -189,11 +189,11 @@ fn okhttp_rule_reads_gb18030_content_from_chapter_url() {
     let ctx = JsBookContext {
         book: serde_json::json!({
             "name": "测试书",
-            "bookUrl": "https://cxb-pro.cread.com/cx/bookDetailYS?bookid=42"
+            "bookUrl": "https://book.example.test/detail?bookid=42"
         }),
         chapter: serde_json::json!({
             "title": "第一章",
-            "url": "https://book-resources.cread.com/resources/books/42/7-1.dat?bid=42&cid=7&v=3"
+            "url": "https://resource.example.test/books/42/7-1.dat?bid=42&cid=7&v=3"
         }),
     };
     let script = format!(
@@ -215,9 +215,9 @@ JSON.stringify([bid, cid, ver, text]);
 "#
     );
     let out = with_source(&source, || {
-        with_book_context(Some(ctx), || eval_js(&script, "", "https://cxb-pro.cread.com"))
+        with_book_context(Some(ctx), || eval_js(&script, "", "https://book.example.test"))
     })
-    .expect("8142 正文解压链路应可执行");
+    .expect("正文解压链路应可执行");
     let parsed: serde_json::Value = serde_json::from_str(&out).expect("JSON 输出");
     assert_eq!(parsed[0], "42");
     assert_eq!(parsed[1], "7");
@@ -252,7 +252,7 @@ JSON.stringify([
     assert_eq!(parsed[4], "function");
 }
 
-/// 8142 的密钥生成直接读取 `StandardCharsets.ISO_8859_1`，不能只提供
+/// 密钥生成直接读取 `StandardCharsets.ISO_8859_1`，不能只提供
 /// `Charset.forName`。用 0x80 以上的字节确认它仍按 latin1 无损转换成密钥文本。
 #[test]
 fn java_standard_charsets_iso_8859_1_is_available() {
@@ -287,8 +287,8 @@ JSON.stringify([
     assert_eq!(parsed[5], false);
 }
 
-/// 8142 的密钥文本是纯 ASCII，但必须仍经过 `ISO_8859_1` 的逐字节路径。
-/// 这条与真实首章的 bookId/cid/version/secret 一致，摘要值由 Java 等价算法固定。
+/// 密钥文本是纯 ASCII，但必须仍经过 `ISO_8859_1` 的逐字节路径。
+/// 摘要值由 Java 等价算法固定。
 #[test]
 fn java_standard_charsets_iso_8859_1_md5_matches_rule_key() {
     let source = source_with_lib("");
@@ -311,17 +311,17 @@ hex;
     assert_eq!(out, "19afd4d4033fe32eaa30c7059147970e");
 }
 
-/// 8142 原规则在离线 data URL 上的完整执行路径。
-/// 这里刻意保留脚本写法，避免测试只验证“类似”的拆分实现而漏掉真实调用。
+/// 加密正文规则在离线 data URL 上的完整执行路径。
+/// 保留脚本写法，避免只验证“类似”的拆分实现而漏掉实际调用。
 #[test]
-fn source_8142_original_rule_decrypts_content() {
+fn encrypted_source_rule_decrypts_content() {
     use base64::Engine as _;
     use flate2::write::ZlibEncoder;
     use md5::Digest as _;
     use std::io::Write;
 
-    let book_id = "60694717";
-    let chapter_id = "52617298";
+    let book_id = "10001";
+    let chapter_id = "20001";
     let version = "0";
     let secret = "3u5k41jj94mijuef3b8ljbo19o";
     let key_text = format!("{book_id}-{chapter_id}-{version}-{secret}");
@@ -389,12 +389,12 @@ fn source_8142_original_rule_decrypts_content() {
 "#;
     let source = source_with_lib("");
     let ctx = JsBookContext {
-        book: serde_json::json!({"bookUrl": "https://cxb-pro.cread.com/cx/bookDetailYS?bookid=60694717"}),
+        book: serde_json::json!({"bookUrl": "https://book.example.test/detail?bookid=10001"}),
         chapter: serde_json::json!({"title": "第一章", "url": chapter_url}),
     };
     let out = with_source(&source, || {
         with_book_context(Some(ctx), || {
-            eval_js(script, "", "https://cxb-pro.cread.com")
+            eval_js(script, "", "https://book.example.test")
         })
     })
     .expect("规则脚本应执行");

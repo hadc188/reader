@@ -5502,16 +5502,16 @@ mod tests {
     #[test]
     fn available_source_candidates_keep_each_aggregate_station() {
         let books: Vec<SearchBook> = (0..35).map(|index| SearchBook {
-            name: "斗破苍穹".to_string(),
-            author: if index % 2 == 0 { String::new() } else { "天蚕土豆_qd22".to_string() },
+            name: "示例小说".to_string(),
+            author: if index % 2 == 0 { String::new() } else { "示例作者_tag22".to_string() },
             origin: "聚合测试".to_string(),
             book_url: format!("data:;base64,station-{index}"),
             ..SearchBook::default()
         }).collect();
         let mut seen = HashSet::new();
-        let matches = take_available_source_sse_matches(books.clone(), "斗破 苍穹", "天蚕土豆", &mut seen, usize::MAX);
+        let matches = take_available_source_sse_matches(books.clone(), "示例 小说", "示例作者", &mut seen, usize::MAX);
         assert_eq!(matches.len(), 35);
-        assert!(take_available_source_sse_matches(books, "斗破苍穹", "天蚕土豆", &mut seen, usize::MAX).is_empty());
+        assert!(take_available_source_sse_matches(books, "示例小说", "示例作者", &mut seen, usize::MAX).is_empty());
         assert_eq!(effective_available_result_limit(None), usize::MAX);
     }
 

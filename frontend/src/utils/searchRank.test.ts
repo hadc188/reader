@@ -107,13 +107,13 @@ describe('shelfMatchKey', () => {
 
 describe('source switch title matching', () => {
   it('keeps the exact title with source-specific whitespace', () => {
-    expect(matchesSourceSwitchTitle('斗破苍穹', '斗破苍穹')).toBe(true)
-    expect(matchesSourceSwitchTitle('斗破苍穹', ' 斗破 苍穹　')).toBe(true)
+    expect(matchesSourceSwitchTitle('示例小说', '示例小说')).toBe(true)
+    expect(matchesSourceSwitchTitle('示例小说', ' 示例 小说　')).toBe(true)
   })
 
   it('rejects related books and empty titles', () => {
-    expect(matchesSourceSwitchTitle('斗破苍穹', '斗破苍穹之无上之境')).toBe(false)
-    expect(matchesSourceSwitchTitle('斗破苍穹', '斗破苍穹后传')).toBe(false)
+    expect(matchesSourceSwitchTitle('示例小说', '示例小说外传')).toBe(false)
+    expect(matchesSourceSwitchTitle('示例小说', '示例小说后传')).toBe(false)
     expect(matchesSourceSwitchTitle('', '')).toBe(false)
   })
 })
@@ -149,21 +149,21 @@ describe('merged search source candidates', () => {
 
   it('keeps every aggregate-site link under one source while counting the source once', () => {
     const first = initializeSearchResult(book({
-      name: '斗破苍穹', author: '天蚕土豆', origin: 'source-aggregate',
-      bookUrl: 'https://aggregate/book/1?site=maoyan', lastChapter: '猫眼',
+      name: '示例小说', author: '示例作者', origin: 'source-aggregate',
+      bookUrl: 'https://aggregate/book/1?site=station-a', lastChapter: '站点一',
     }))
     const merged = mergeSearchResult(first, book({
-      name: '斗破苍穹', author: '天蚕土豆', origin: 'source-aggregate',
-      bookUrl: 'https://aggregate/book/1?site=baidu', lastChapter: '百度',
+      name: '示例小说', author: '示例作者', origin: 'source-aggregate',
+      bookUrl: 'https://aggregate/book/1?site=station-b', lastChapter: '站点二',
     }))
 
     expect(merged.bookSourceUrls).toEqual(['source-aggregate'])
-    expect(merged.sourceCandidates?.map((candidate) => candidate.lastChapter)).toEqual(['猫眼', '百度'])
+    expect(merged.sourceCandidates?.map((candidate) => candidate.lastChapter)).toEqual(['站点一', '站点二'])
     expect(first.sourceCandidates).toHaveLength(1)
   })
 
   it('retains candidates already attached to an incoming merged book', () => {
-    const one = book({ name: '斗破苍穹', author: '天蚕土豆', origin: 'source-a', bookUrl: 'https://a/1' })
+    const one = book({ name: '示例小说', author: '示例作者', origin: 'source-a', bookUrl: 'https://a/1' })
     const two = book({ ...one, bookUrl: 'https://a/2' })
     const three = book({ ...one, origin: 'source-b', bookUrl: 'https://b/3' })
     const restored = initializeSearchResult({
@@ -184,11 +184,11 @@ describe('merged search source candidates', () => {
 describe('mergeSourceCandidates', () => {
   it('updates the same link and preserves known metadata when the new hit omits it', () => {
     const previous = book({
-      name: '斗破苍穹', author: '天蚕土豆', origin: 'https://source.example/',
+      name: '示例小说', author: '示例作者', origin: 'https://source.example/',
       bookUrl: 'https://books.example/1', coverUrl: 'https://books.example/cover.jpg', lastChapter: '第1章',
     })
     const updated = book({
-      name: '斗破苍穹', origin: 'https://source.example',
+      name: '示例小说', origin: 'https://source.example',
       bookUrl: previous.bookUrl, lastChapter: '第2章',
     })
     expect(mergeSourceCandidates([previous], [updated])).toEqual([
@@ -198,7 +198,7 @@ describe('mergeSourceCandidates', () => {
   })
 
   it('keeps different source rules for a shared book URL and ignores unusable hits', () => {
-    const one = book({ name: '斗破苍穹', origin: 'source-a', bookUrl: 'https://books.example/1' })
+    const one = book({ name: '示例小说', origin: 'source-a', bookUrl: 'https://books.example/1' })
     const two = book({ ...one, origin: 'source-b' })
     expect(mergeSourceCandidates([one, two], [
       book({ ...one, bookUrl: '' }),

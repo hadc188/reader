@@ -2789,6 +2789,9 @@ impl BookService {
             clear_show_browser_request();
             let value = crate::parser::js::eval_explore_action(&action, &source_key, &info_map);
             let effects = crate::parser::js::take_login_effects();
+            if effects.explore_refresh {
+                crate::parser::js::explore_kinds_cache_clear();
+            }
             let intents = crate::parser::js::take_explore_intents();
             let browser = take_show_browser_request();
             let logs = take_js_logs();

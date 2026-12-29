@@ -3201,6 +3201,7 @@ const JS_PRELUDE: &str = r#"(function (g) {
   // 早先把它等同于 reLoginView 是错的：某类书源的「🔄刷新」按钮会因此弹出
   // 登录面板，而不是刷新发现页。
   J.refreshExplore = function (flag) { g.__explore_refresh(flag === undefined ? '' : S(flag)); return true; };
+  src.refreshExplore = J.refreshExplore;
   src.put = function (k, v) { g.__store_put('sp:' + si.url + ':' + S(k), S(v)); return v; };
   src.get = function (k) { return g.__store_get('sp:' + si.url + ':' + S(k)) || ''; };
 
@@ -6377,6 +6378,15 @@ pub fn explore_kinds_cache_get(key: &str) -> Option<String> {
 
 pub fn explore_kinds_cache_put(key: &str, value: &str) {
     store_put_with_ttl(format!("explore-kinds:{key}"), value.to_string(), None);
+}
+
+pub fn explore_kinds_cache_clear() {
+    store_write(|map| {
+        map.retain(|key, _| {
+            !key.starts_with("explore-kinds:")
+                && !key.starts_with(&store_expiry_key("explore-kinds:"))
+        });
+    });
 }
 
 pub fn last_response_is_cloudflare_challenge() -> bool {

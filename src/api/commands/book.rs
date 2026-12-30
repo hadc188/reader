@@ -4144,26 +4144,20 @@ async fn resolve_book_source(
             ..BookSource::default()
         });
     }
-    if let Some(url) = &book_source_url {
-        let normalized = normalize_source_url(url);
-        if !normalized.is_empty() {
-            if let Some(src) = state.book_source_service.get(&user_ns, &normalized).await? {
-                return Ok(src);
-            }
-            // 书源地址在书源表里是**主键字符串**，而书架的 `origin` 来自备份/详情页，
-            // 两边经常只差一个尾斜杠（Legado 导出 `https://site.com/`，详情页规则
-            // 拼出来的可能是 `https://site.com`）。精确查失败后必须按同一口径比较，
-            // 否则会误报「书源不存在」——用户看到的是打开书一直转圈或换源列表空白。
-            let identity = source_identity_url(&normalized);
-            let sources = state.book_source_service.list(&user_ns).await?;
-            if let Some(src) = sources
-                .into_iter()
-                .find(|s| source_identity_url(&s.book_source_url) == identity)
-            {
-                return Ok(src);
-            }
-            return Err(AppError::NotFound("bookSource not found".to_string()));
+    let mut preferred_origin = book_source_url
+        .as_deref()
+        .map(normalize_source_url)
+        .filter(|origin| !origin.is_empty());
+    if let Some(normalized) = preferred_origin.as_deref() {
+        if let Some(src) = state.book_source_service.get(&user_ns, normalized).await? {
+            return Ok(src);
         }
+
+        let sources = state.book_source_service.list(&user_ns).await?;
+        if let Some(src) = select_matching_source(sources, normalized) {
+            return Ok(src);
+        }
+        return Err(AppError::NotFound("bookSource not found".to_string()));
     }
 
     // Try to find book_source_url from shelf book
@@ -4171,6 +4165,7 @@ async fn resolve_book_source(
         if let Ok(Some(shelf_book)) = state.book_service.get_shelf_book(&user_ns, b_url).await {
             let shelf_origin = normalize_source_url(&shelf_book.origin);
             if !shelf_origin.is_empty() {
+                preferred_origin = Some(shelf_origin.clone());
                 if let Some(src) = state
                     .book_source_service
                     .get(&user_ns, &shelf_origin)
@@ -4178,12 +4173,8 @@ async fn resolve_book_source(
                 {
                     return Ok(src);
                 }
-                let identity = source_identity_url(&shelf_origin);
                 let sources = state.book_source_service.list(&user_ns).await?;
-                if let Some(src) = sources
-                    .into_iter()
-                    .find(|s| source_identity_url(&s.book_source_url) == identity)
-                {
+                if let Some(src) = select_matching_source(sources, &shelf_origin) {
                     return Ok(src);
                 }
             }
@@ -4200,6 +4191,7 @@ async fn resolve_book_source(
             // Extract root domain for comparison (e.g., "novelx" from "m.novelx.com")
             let b_root = extract_root_domain(&b_host);
             let sources = state.book_source_service.list(&user_ns).await?;
+            let mut matches = Vec::new();
             for s in sources {
                 let normalized_source_url = normalize_source_url(&s.book_source_url);
                 if let Ok(s_url) = url::Url::parse(&normalized_source_url) {
@@ -4211,10 +4203,18 @@ async fn resolve_book_source(
                             || s_host.ends_with(&format!(".{b_host}"))
                             || (b_root == s_root && !b_root.is_empty())
                         {
-                            return Ok(s);
+                            matches.push(s);
                         }
                     }
                 }
+            }
+            if let Some(origin) = preferred_origin.as_deref() {
+                if let Some(src) = select_matching_source(matches.clone(), origin) {
+                    return Ok(src);
+                }
+            }
+            if let Some(src) = matches.into_iter().next() {
+                return Ok(src);
             }
         }
     }
@@ -4720,6 +4720,23 @@ fn source_identity_url(value: &str) -> String {
     }
 }
 
+fn select_matching_source(sources: Vec<BookSource>, origin: &str) -> Option<BookSource> {
+    let exact = normalize_source_url(origin);
+    if exact.is_empty() {
+        return None;
+    }
+    if let Some(index) = sources
+        .iter()
+        .position(|source| normalize_source_url(&source.book_source_url) == exact)
+    {
+        return sources.into_iter().nth(index);
+    }
+    let identity = source_identity_url(&exact);
+    sources
+        .into_iter()
+        .find(|source| source_identity_url(&source.book_source_url) == identity)
+}
+
 /// 请求里的可选 URL 参数：空白串一律视为"未提供"。
 ///
 /// 前端会把书架记录原样回传，而 Legado 的书架/备份里 `tocUrl` 常是 `""`
@@ -4816,6 +4833,7 @@ mod tests {
         search_source_timeout_result,
         local_book_rename_needs_stats_migration,
         source_identity_url,
+        select_matching_source,
         should_reset_chapter_cache_for_source_switch,
         take_available_source_cached_matches,
         take_available_source_sse_matches, GetAvailableBookSourceRequest,
@@ -5668,6 +5686,33 @@ mod tests {
         );
         // 非 http(s) 地址保持原样，不做斜杠裁剪（本地书标识等依赖原值）。
         assert_eq!(source_identity_url("local-txt:abc"), "local-txt:abc");
+    }
+
+    #[test]
+    fn source_match_prefers_exact_origin_before_normalized_identity() {
+        let no_slash = crate::model::book_source::BookSource {
+            book_source_name: "no-slash".to_string(),
+            book_source_url: "https://example.test".to_string(),
+            ..Default::default()
+        };
+        let with_slash = crate::model::book_source::BookSource {
+            book_source_name: "with-slash".to_string(),
+            book_source_url: "https://example.test/".to_string(),
+            ..Default::default()
+        };
+
+        for sources in [
+            vec![no_slash.clone(), with_slash.clone()],
+            vec![with_slash.clone(), no_slash.clone()],
+        ] {
+            let selected =
+                select_matching_source(sources, " https://example.test/ ").unwrap();
+            assert_eq!(selected.book_source_name, "with-slash");
+        }
+
+        let selected =
+            select_matching_source(vec![with_slash], "https://example.test").unwrap();
+        assert_eq!(selected.book_source_name, "with-slash");
     }
 
     /// 同一 bookUrl 换到另一个书源时必须清缓存；bookUrl 不同时旧缓存天然隔离。

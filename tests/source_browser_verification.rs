@@ -30,19 +30,6 @@ fn service(storage: &std::path::Path) -> BookService {
     )
 }
 
-fn successful_window_handler(verified: Arc<AtomicBool>) -> BrowserHandler {
-    BrowserHandler::interactive(move |request| {
-        let panel_id = request.await_panel_id.clone().unwrap();
-        verified.store(true, Ordering::SeqCst);
-        complete_external_window_page(
-            &panel_id,
-            &request.url,
-            "<html><body><div id=\"content\">正文</div></body></html>",
-        );
-        Ok(())
-    })
-}
-
 #[test]
 fn webview_toc_rule_keeps_referer_and_webview_options() {
     let source = book_source_from_value(json!({
@@ -244,7 +231,7 @@ async fn login_check_browser_retries_even_when_script_returns_original_response(
 }
 
 #[tokio::test]
-async fn cloudflare_challenge_without_login_check_js_retries_chapter_list() {
+async fn cloudflare_challenge_without_login_check_js_does_not_open_visible_browser() {
     let gate = ChallengeGate::default();
     let app = Router::new()
         .route("/toc", get(challenge_then_content))
@@ -271,21 +258,32 @@ async fn cloudflare_challenge_without_login_check_js_retries_chapter_list() {
     }))
     .unwrap();
     let toc_url = format!("http://{addr}/toc,{{\"retry\":0}}");
+    let window_opened = Arc::new(AtomicBool::new(false));
+    let window_opened_by_handler = Arc::clone(&window_opened);
+    let handler: BrowserHandler = BrowserHandler::interactive(move |request| {
+        window_opened_by_handler.store(true, Ordering::SeqCst);
+        complete_external_window_page(
+            request.await_panel_id.as_deref().unwrap(),
+            &request.url,
+            "<html><body><div>不应打开验证窗口</div></body></html>",
+        );
+        Ok(())
+    });
 
     let (chapters, pagination) = service
         .get_chapter_list_first_page_with_browser(
             "default",
             &source,
             &toc_url,
-            Some(successful_window_handler(gate.verified.clone())),
+            Some(handler),
         )
         .await
         .unwrap();
 
-    assert_eq!(chapters.len(), 1);
-    assert_eq!(chapters[0].title, "第一段正文");
+    assert!(chapters.is_empty());
     assert!(pagination.pending_urls.is_empty());
-    assert!(gate.hits.load(Ordering::SeqCst) >= 2);
+    assert!(!window_opened.load(Ordering::SeqCst));
+    assert_eq!(gate.hits.load(Ordering::SeqCst), 1);
     server.abort();
     let _ = tokio::fs::remove_dir_all(storage).await;
 }

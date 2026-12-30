@@ -423,6 +423,40 @@
             </div>
           </section>
 
+          <section v-if="isDesktopApp" v-show="activeSettingsTab === 'common'" class="drawer-section">
+            <h3 class="section-title">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
+                <path d="M12 3 5 6v5c0 4.5 3 8.5 7 10 4-1.5 7-5.5 7-10V6l-7-3Z" />
+                <path d="m9 12 2 2 4-4" />
+              </svg>
+              站点验证
+            </h3>
+            <div class="setting-switch-row">
+              <div class="setting-switch-copy">
+                <span>主动弹出站点验证</span>
+                <small>
+                  {{
+                    appStore.autoSourceVerification
+                      ? '搜索、发现和正文遇到验证时自动打开验证窗口'
+                      : '已关闭主动弹窗，仍可在书源登录中手动验证'
+                  }}
+                </small>
+              </div>
+              <button
+                class="switch-control"
+                :class="{ on: appStore.autoSourceVerification }"
+                type="button"
+                role="switch"
+                :aria-checked="appStore.autoSourceVerification"
+                :disabled="savingAutoSourceVerification"
+                aria-label="主动弹出站点验证"
+                @click="toggleAutoSourceVerification"
+              >
+                <span></span>
+              </button>
+            </div>
+          </section>
+
           <section v-show="activeSettingsTab === 'appearance'" class="drawer-section">
             <h3 class="section-title">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
@@ -683,11 +717,30 @@ const recordingBossKey = ref(false)
 const recordingBorderlessShortcut = ref(false)
 const recordingTitlebarShortcut = ref(false)
 const searchConcurrencyDraft = ref(String(appStore.searchConcurrency))
+const savingAutoSourceVerification = ref(false)
 
 function applySearchConcurrency(value: string) {
   const normalized = normalizeSearchConcurrency(value)
   searchConcurrencyDraft.value = String(normalized)
   appStore.setSearchConcurrency(normalized)
+}
+
+async function toggleAutoSourceVerification() {
+  if (savingAutoSourceVerification.value) return
+  savingAutoSourceVerification.value = true
+  try {
+    const enabled = await appStore.setAutoSourceVerification(
+      !appStore.autoSourceVerification,
+    )
+    appStore.showToast(
+      enabled ? '已开启主动站点验证' : '已关闭主动站点验证',
+      'success',
+    )
+  } catch (error) {
+    appStore.showToast((error as Error).message || '站点验证设置失败', 'error')
+  } finally {
+    savingAutoSourceVerification.value = false
+  }
 }
 
 /**

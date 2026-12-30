@@ -36,6 +36,7 @@ export const useAppStore = defineStore('app', () => {
   const NETWORK_PROXY_MODE_KEY = 'reader-network-proxy-mode'
   const NETWORK_PROXY_URL_KEY = 'reader-network-proxy-url'
   const SEARCH_CONCURRENCY_KEY = 'reader-search-concurrency'
+  const AUTO_SOURCE_VERIFICATION_KEY = 'reader-auto-source-verification'
   const SHOW_BOOK_COVERS_KEY = 'reader-show-book-covers'
   // ─── Theme ───
   const savedTheme = localStorage.getItem('theme') as 'light' | 'dark' | null
@@ -292,6 +293,36 @@ export const useAppStore = defineStore('app', () => {
   function setSearchConcurrency(value: number) {
     searchConcurrency.value = normalizeSearchConcurrency(value)
     localStorage.setItem(SEARCH_CONCURRENCY_KEY, String(searchConcurrency.value))
+  }
+
+  // ─── 主动弹出站点验证 ───
+  const autoSourceVerification = ref(
+    localStorage.getItem(AUTO_SOURCE_VERIFICATION_KEY) !== '0',
+  )
+
+  async function syncAutoSourceVerification() {
+    if (!isTauriRuntime()) return autoSourceVerification.value
+    try {
+      const enabled = await invokeRaw<boolean>('get_auto_source_verification')
+      autoSourceVerification.value = Boolean(enabled)
+      localStorage.setItem(AUTO_SOURCE_VERIFICATION_KEY, enabled ? '1' : '0')
+    } catch {
+      // 后端不可用时保留本地偏好；实际请求以后端持久化设置为准。
+    }
+    return autoSourceVerification.value
+  }
+
+  async function setAutoSourceVerification(value: boolean) {
+    const enabled = Boolean(value)
+    let persisted = enabled
+    if (isTauriRuntime()) {
+      persisted = Boolean(
+        await invokeRaw<boolean>('set_auto_source_verification', { enabled }),
+      )
+    }
+    autoSourceVerification.value = persisted
+    localStorage.setItem(AUTO_SOURCE_VERIFICATION_KEY, persisted ? '1' : '0')
+    return persisted
   }
 
   // ─── 书籍卡片封面 ───
@@ -802,6 +833,7 @@ export const useAppStore = defineStore('app', () => {
     setHideTitlebar, setTitlebarShortcut, resetTitlebarShortcut, toggleTitlebar,
     networkProxyMode, networkProxyUrl, networkProxyStatus, applyNetworkProxy, setNetworkProxy,
     searchConcurrency, setSearchConcurrency,
+    autoSourceVerification, syncAutoSourceVerification, setAutoSourceVerification,
     showBookCovers, setShowBookCovers,
     versionUpdate, versionUpdateLoading, desktopUpdateLoading, desktopUpdateProgress, versionUpdateChecked, canCheckVersionUpdate, hasVersionUpdateReminder,
     autoCheckUpdate, setAutoCheckUpdate, runStartupVersionCheck,

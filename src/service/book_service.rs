@@ -26,7 +26,10 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, SystemTime};
 use tokio::fs;
 use tokio::sync::{Mutex, RwLock};
@@ -443,9 +446,7 @@ fn is_cancelled(signal: Option<&CancelSignal>) -> bool {
 
 /// 判断一个书源会话目录是否「什么都没有」。
 ///
-/// `SourceSession` 只写 `cookies.json` 与 `state.json`，两者在无内容时分别是
-/// `{}` 和 `{}`（或空串）。只要其中任意一个有实质内容（登录态、`variable`、
-/// `loginInfo` 等）就判定为非空 —— 宁可多留一个目录，也不能删掉用户的登录态。
+/// 新版本只保留 `state.json`，旧版可能遗留 `cookies.json`。
 async fn source_state_dir_is_empty(dir: &std::path::Path) -> bool {
     for name in ["cookies.json", "state.json"] {
         let Ok(raw) = tokio::fs::read_to_string(dir.join(name)).await else {
@@ -925,12 +926,20 @@ pub struct BookService {
     parser: RuleEngine,
     cache: FileCache,
     storage_dir: PathBuf,
+    auto_source_verification: Arc<AtomicBool>,
+    source_settings_lock: Arc<std::sync::Mutex<()>>,
     login_sessions: Arc<RwLock<HashMap<String, SourceLoginSession>>>,
     rate_states: Arc<RwLock<HashMap<String, RateState>>>,
     bookshelf_write_lock: Arc<Mutex<()>>,
     // 缓存清单是单个 JSON 文件，读改写必须按书串行。批量任务与
     // 概览重建可能并发落到同一本书，没有这把锁时后写者会用旧快照覆盖前者。
     cache_manifest_locks: Arc<RwLock<HashMap<String, Arc<Mutex<()>>>>>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceSettings {
+    auto_source_verification: bool,
 }
 
 #[derive(Clone, Default)]
@@ -1172,11 +1181,18 @@ impl BookService {
     pub fn new(http: HttpClient, parser: RuleEngine, cache: FileCache, storage_dir: &str) -> Self {
         let storage_dir = PathBuf::from(storage_dir);
         http.set_source_storage_dir(storage_dir.join("source-state"));
+        let auto_source_verification = std::fs::read(storage_dir.join("source-settings.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<SourceSettings>(&bytes).ok())
+            .map(|settings| settings.auto_source_verification)
+            .unwrap_or(true);
         Self {
             http,
             parser,
             cache,
             storage_dir,
+            auto_source_verification: Arc::new(AtomicBool::new(auto_source_verification)),
+            source_settings_lock: Arc::new(std::sync::Mutex::new(())),
             login_sessions: Arc::new(RwLock::new(HashMap::new())),
             rate_states: Arc::new(RwLock::new(HashMap::new())),
             bookshelf_write_lock: Arc::new(Mutex::new(())),
@@ -1186,6 +1202,28 @@ impl BookService {
 
     pub fn http_client(&self) -> reqwest::Client {
         self.http.client()
+    }
+
+    pub fn auto_source_verification_enabled(&self) -> bool {
+        self.auto_source_verification.load(Ordering::Relaxed)
+    }
+
+    pub fn set_auto_source_verification(&self, enabled: bool) -> anyhow::Result<()> {
+        let _guard = self
+            .source_settings_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let settings = SourceSettings {
+            auto_source_verification: enabled,
+        };
+        let bytes = serde_json::to_vec_pretty(&settings)?;
+        crate::crawler::source_session::write_private_state(
+            &self.storage_dir.join("source-settings.json"),
+            &bytes,
+        )?;
+        self.auto_source_verification
+            .store(enabled, Ordering::Relaxed);
+        Ok(())
     }
 
     /// 裁剪空闲的书源 HTTP 客户端和过期限速记录，释放多源搜索后滞留的 TLS/连接池内存。
@@ -1404,7 +1442,7 @@ impl BookService {
             .unwrap_or("")
             .trim()
             .is_empty();
-        if !has_login_check && !is_cloudflare_challenge(&res) {
+        if !has_login_check {
             return Ok((res, Vec::new()));
         }
 
@@ -1508,107 +1546,7 @@ impl BookService {
             messages.push("站点验证已完成，已自动重试".to_string());
         }
 
-        // 无校验脚本时，仅允许可见验证路径处理挑战页；后台任务只记录状态。
-        if is_cloudflare_challenge(&checked) {
-            if let Some(handler) = browser {
-                let auto_verify_allowed = handler.allows_visible_verification()
-                    && retry_spec.as_ref().is_some_and(|spec| {
-                        matches!(spec.method, crate::crawler::fetcher::HttpMethod::GET)
-                            && spec.proxy.is_none()
-                    });
-                if !auto_verify_allowed {
-                    tracing::info!(
-                        source = %source.book_source_name,
-                        url = %checked.url,
-                        "响应是 Cloudflare 挑战页，但当前请求不允许弹出验证窗口"
-                    );
-                } else {
-                    let target = if checked.url.trim().is_empty() {
-                        retry_url.clone()
-                    } else {
-                        checked.url.clone()
-                    };
-                    let page = self
-                        .open_source_verification_window(
-                            source,
-                            handler,
-                            target.clone(),
-                            "请完成站点验证".to_string(),
-                        )
-                        .await?;
-                    let spec = match retry_spec {
-                        Some(spec) => spec,
-                        None => crate::crawler::url_analyzer::analyze_url(
-                            &target,
-                            "",
-                            1,
-                            &target,
-                            source,
-                        )?,
-                    };
-                    let retried = self.fetch_with_rate(user_ns, source, spec).await?;
-                    if !retried.is_successful || is_cloudflare_challenge(&retried) {
-                        if !page.body.trim().is_empty() {
-                            checked = fetch_response_from_browser_page(page);
-                        } else {
-                            return Err(AppError::BadRequest(
-                                "网页验证完成后站点仍拒绝请求，请重新打开验证窗口".to_string(),
-                            ));
-                        }
-                    } else {
-                        checked = retried;
-                    }
-                    messages.push("站点验证已完成，已自动重试".to_string());
-                }
-            } else {
-                tracing::info!(
-                    source = %source.book_source_name,
-                    url = %checked.url,
-                    "响应是 Cloudflare 挑战页，但当前请求不允许弹出验证窗口"
-                );
-            }
-        }
-
         Ok((checked, messages))
-    }
-
-    async fn open_source_verification_window(
-        &self,
-        source: &BookSource,
-        handler: crate::service::source_browser::BrowserHandler,
-        url: String,
-        title: String,
-    ) -> Result<crate::service::source_browser::BrowserPage, AppError> {
-        let source = source.clone();
-        let request = ShowBrowserRequest {
-            url: url.clone(),
-            title: Some(title),
-            html: None,
-            preload_js: None,
-            options: None,
-            await_result: true,
-            panel_id: None,
-            external_window: true,
-            book_source_url: Some(source.book_source_url.clone()),
-            await_panel_id: None,
-            headless: false,
-            delay_ms: 0,
-            headers: Vec::new(),
-        };
-        let opened = tokio::task::spawn_blocking(move || {
-            crate::service::source_browser::with_browser_handler(
-                &source,
-                Some(handler),
-                || crate::service::source_browser::await_external_window(request),
-            )
-        })
-        .await
-        .map_err(|error| AppError::Internal(anyhow::anyhow!("等待网页验证失败: {error}")))?;
-        match opened {
-            Ok(Ok(page)) => Ok(page),
-            Ok(Err(error)) => Err(AppError::BadRequest(error)),
-            Err(error) => Err(AppError::BadRequest(error.to_string())),
-        }
     }
 
     pub async fn create_source_login_session(&self, source_url: &str) -> String {
@@ -1674,12 +1612,14 @@ impl BookService {
     pub async fn source_session_cookies(
         &self,
         source_url: &str,
+        page_url: &str,
     ) -> Result<Vec<crate::service::webview_cookies::CookieRecord>, String> {
         let context = self
             .http
             .source_context("default", source_url, None)
             .map_err(|e| e.to_string())?;
-        Ok(context.session.cookies.snapshot())
+        let page = url::Url::parse(page_url.trim()).map_err(|e| e.to_string())?;
+        Ok(context.session.cookies.snapshot_for_url(&page))
     }
 
     pub async fn trust_source_window_host(&self, source_url: &str, page_url: &str) {
@@ -1889,19 +1829,21 @@ impl BookService {
 
     pub async fn clear_source_cookie(&self, user_ns: &str, source_url: &str) {
         if let Ok(context) = self.http.source_context(user_ns, source_url, None) {
-            let _ = context.session.cookies.clear();
+            if let Ok(url) = url::Url::parse(source_url.trim()) {
+                let _ = context.session.cookies.clear_site(&url);
+            }
+            for host in context.session.trusted_host_roots() {
+                if let Ok(url) = url::Url::parse(&format!("https://{host}/")) {
+                    let _ = context.session.cookies.clear_site(&url);
+                }
+            }
             let _ = context.session.put("loginHeader", None);
         }
         let source_url = normalize_source_url(source_url);
         self.login_sessions.write().await.retain(|_, session| session.source_url != source_url);
     }
 
-    /// 书源被删除/批量删除时，把这个书源的持久化会话目录也删掉。
-    ///
-    /// 与 `clear_source_cookie` 分开的原因：那个只清 cookie 内容，书源还在、
-    /// 之后可能重新登录，目录留着是对的。而书源删掉之后，`source-state/<md5>`
-    /// 里只剩没人会再读的空壳，必须连目录一起回收 —— 否则每次导入一批书源再
-    /// 删掉，都会在磁盘上攒一层永远不用的目录（实测某数据目录堆了 907 个）。
+    /// 删除书源对应的状态目录。
     pub async fn remove_source_state(&self, user_ns: &str, source_url: &str) {
         // 目录名与 `SourceSession::new` 必须完全一致：`md5("{ns}::{normalized}")`。
         // 两边任一处改名都会让这里静默失效，所以两边都依赖 `normalize_source_url`。
@@ -1927,14 +1869,7 @@ impl BookService {
         for url in source_urls { self.remove_source_state(user_ns, url).await; }
     }
 
-    /// 回收**空壳**的书源会话目录（`source-state/<md5>`）。
-    ///
-    /// 正常删除书源现在会连目录一起删（见 `remove_source_state`），但历史版本
-    /// 只清 cookie 内容不删目录，于是留下大量只有 `{}` 的空壳 —— 实测某数据
-    /// 目录 907 个里 870 个是空的（实际书源只有几十个）。
-    ///
-    /// 只删**内容确实为空**且**闲置够久**的：有 cookie 的目录是用户登录态，
-    /// 哪怕对应书源眼下不在库里也要留着（可能只是暂时停用或稍后重新导入）。
+    /// 清理闲置且没有状态数据的书源目录。
     pub async fn clean_empty_source_state_dirs(&self, max_age: Duration) -> usize {
         let root = self.storage_dir.join("source-state");
         let mut entries = match tokio::fs::read_dir(&root).await {
@@ -1981,10 +1916,7 @@ impl BookService {
         &self, user_ns: &str, source: &BookSource, cookie: &str, keyword: &str,
     ) -> Result<bool, AppError> {
         let candidate_http = HttpClient::new(30, self.http.active_proxy()).map_err(AppError::Internal)?;
-        // `user_ns` 以前是 `cookie-check-{uuid}`，而 `SourceSession::new` 会按
-        // `md5(user_ns::source_url)` 建目录 —— 每验证一次 cookie 就永久留下一个
-        // 空目录（实测某数据目录里堆了 907 个，实际书源只有几十个）。
-        // 这里用固定命名空间：同一书源反复验证复用同一个目录，量级降到与书源数同阶。
+        // 使用独立的内存 Cookie jar，不污染共享会话。
         let context = candidate_http.source_context("cookie-check", &source.book_source_url, None).map_err(AppError::Internal)?;
         let url = url::Url::parse(&source.book_source_url).map_err(|_| AppError::BadRequest("书源地址无效".into()))?;
         context.session.cookies.set(&url, cookie).map_err(AppError::Internal)?;
@@ -3234,12 +3166,10 @@ impl BookService {
         let pending_urls: Vec<String> = next_urls
             .into_iter()
             .filter(|u| {
-                // Filter out exact matches
                 if u == &actual_visited_url || u == toc_url {
                     return false;
                 }
-                // Filter out URLs with the same path but different domain
-                // This handles cases like m.novelx.com vs m.novelx.net
+                // 排除同路径但域名不同的分页链接。
                 if let (Ok(parsed_u), Ok(parsed_visited)) =
                     (url::Url::parse(u), url::Url::parse(&actual_visited_url))
                 {
@@ -8039,11 +7969,147 @@ mod tests {
     }
 
     #[test]
-    fn source_cookie_keys_do_not_share_same_domain_sources() {
+    fn source_cookie_jars_are_shared_per_user() {
         let http = HttpClient::new(5, None).unwrap();
         let first = http.source_context("default", "https://a.example.com", None).unwrap();
         let second = http.source_context("default", "https://b.example.com", None).unwrap();
-        assert!(!Arc::ptr_eq(&first.session.cookies, &second.session.cookies));
+        assert!(Arc::ptr_eq(&first.session.cookies, &second.session.cookies));
+
+        let other_user = http
+            .source_context("other", "https://a.example.com", None)
+            .unwrap();
+        assert!(!Arc::ptr_eq(
+            &first.session.cookies,
+            &other_user.session.cookies
+        ));
+    }
+
+    #[test]
+    fn auto_source_verification_setting_persists() {
+        let storage = std::env::temp_dir().join(format!(
+            "reader-source-verification-setting-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let service = BookService::new(
+            HttpClient::new(5, None).unwrap(),
+            RuleEngine::new().unwrap(),
+            FileCache::new(storage.join("cache")),
+            storage.to_str().unwrap(),
+        );
+        assert!(service.auto_source_verification_enabled());
+        service.set_auto_source_verification(false).unwrap();
+        assert!(!service.auto_source_verification_enabled());
+
+        let restored = BookService::new(
+            HttpClient::new(5, None).unwrap(),
+            RuleEngine::new().unwrap(),
+            FileCache::new(storage.join("cache")),
+            storage.to_str().unwrap(),
+        );
+        assert!(!restored.auto_source_verification_enabled());
+        let _ = std::fs::remove_dir_all(storage);
+    }
+
+    #[test]
+    fn shared_cookie_store_persists_across_clients() {
+        let storage = std::env::temp_dir().join(format!(
+            "reader-shared-cookie-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state_root = storage.join("source-state");
+        let url = url::Url::parse("https://shared.example.test/book").unwrap();
+        {
+            let http = HttpClient::new(5, None).unwrap();
+            http.set_source_storage_dir(state_root.clone());
+            let context = http
+                .source_context("default", "https://shared.example.test/source-a", None)
+                .unwrap();
+            context.session.cookies.set(&url, "sid=shared").unwrap();
+        }
+        {
+            let http = HttpClient::new(5, None).unwrap();
+            http.set_source_storage_dir(state_root.clone());
+            let context = http
+                .source_context("default", "https://shared.example.test/source-b", None)
+                .unwrap();
+            assert_eq!(context.session.cookies.get(&url), "sid=shared");
+        }
+        let _ = std::fs::remove_dir_all(storage);
+    }
+
+    #[test]
+    fn legacy_per_source_cookies_are_migrated_once() {
+        let storage = std::env::temp_dir().join(format!(
+            "reader-legacy-cookie-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state_root = storage.join("source-state");
+        let source_url = "https://legacy.example.test";
+        let key = format!("default::{}", normalize_source_url(source_url));
+        let legacy_dir = state_root.join(md5_hex(&key));
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let cookie_url = url::Url::parse(source_url).unwrap();
+        let legacy = crate::crawler::source_session::SourceCookieJar::new(Some(
+            legacy_dir.join("cookies.json"),
+        ));
+        legacy.set(&cookie_url, "legacy=kept").unwrap();
+
+        let http = HttpClient::new(5, None).unwrap();
+        http.set_source_storage_dir(state_root);
+        let context = http
+            .source_context("default", source_url, None)
+            .unwrap();
+        assert_eq!(context.session.cookies.get(&cookie_url), "legacy=kept");
+        assert!(!legacy_dir.join("cookies.json").exists());
+        let _ = std::fs::remove_dir_all(storage);
+    }
+
+    #[tokio::test]
+    async fn clearing_one_source_cookie_keeps_other_sites() {
+        let storage = std::env::temp_dir().join(format!(
+            "reader-clear-shared-cookie-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let service = BookService::new(
+            HttpClient::new(5, None).unwrap(),
+            RuleEngine::new().unwrap(),
+            FileCache::new(storage.join("cache")),
+            storage.to_str().unwrap(),
+        );
+        let first_url = "https://first.example.com";
+        let second_url = "https://second.example.org";
+        service
+            .set_source_cookie("default", first_url, "sid=first")
+            .await
+            .unwrap();
+        service
+            .set_source_cookie("default", second_url, "sid=second")
+            .await
+            .unwrap();
+
+        service.clear_source_cookie("default", first_url).await;
+
+        let first = service
+            .http
+            .source_context("default", first_url, None)
+            .unwrap();
+        assert!(first
+            .session
+            .cookies
+            .get(&url::Url::parse(first_url).unwrap())
+            .is_empty());
+        let second = service
+            .http
+            .source_context("default", second_url, None)
+            .unwrap();
+        assert_eq!(
+            second
+                .session
+                .cookies
+                .get(&url::Url::parse(second_url).unwrap()),
+            "sid=second"
+        );
+        let _ = std::fs::remove_dir_all(storage);
     }
 
     #[test]

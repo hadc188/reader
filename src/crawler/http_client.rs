@@ -1,10 +1,10 @@
 use reqwest::{Client, NoProxy, Proxy};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use url::Url;
-use super::source_session::{SourceHttpContext, SourceSession};
+use super::source_session::{SourceCookieJar, SourceHttpContext, SourceSession};
 
 /// 书源客户端与会话缓存上限（淘汰后仍保留磁盘 Cookie/State，按需重载）。
 const SOURCE_CLIENT_CACHE_CAP: usize = 32;
@@ -104,6 +104,7 @@ pub struct HttpClient {
     active_proxy: Arc<RwLock<Option<String>>>,
     timeout_secs: u64,
     source_sessions: Arc<RwLock<BoundedLruMap<Arc<SourceSession>>>>,
+    source_cookie_jars: Arc<RwLock<HashMap<String, Arc<SourceCookieJar>>>>,
     source_clients: Arc<RwLock<BoundedLruMap<Client>>>,
     source_storage_dir: Arc<RwLock<Option<PathBuf>>>,
 }
@@ -121,6 +122,7 @@ impl HttpClient {
             active_proxy: Arc::new(RwLock::new(configured_proxy)),
             timeout_secs,
             source_sessions: Arc::new(RwLock::new(BoundedLruMap::new(SOURCE_SESSION_CACHE_CAP))),
+            source_cookie_jars: Arc::new(RwLock::new(HashMap::new())),
             source_clients: Arc::new(RwLock::new(BoundedLruMap::new(SOURCE_CLIENT_CACHE_CAP))),
             source_storage_dir: Arc::default(),
         })
@@ -145,6 +147,9 @@ impl HttpClient {
 
     pub fn set_source_storage_dir(&self, path: PathBuf) {
         *self.source_storage_dir.write().unwrap_or_else(|e| e.into_inner()) = Some(path);
+        self.source_sessions.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.source_clients.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.source_cookie_jars.write().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     pub fn source_context(&self, user_ns: &str, source_url: &str, proxy: Option<&str>) -> anyhow::Result<SourceHttpContext> {
@@ -156,11 +161,8 @@ impl HttpClient {
         self.source_context_with_proxy(user_ns, source_url, proxy)
     }
 
-    /// 与 [`Self::source_context`] 相同, 但**强制直连**(忽略系统/手动代理)。
-    ///
-    /// 代理出口是共享 IP, 容易被站点 WAF 整个拦掉(返回几百字节的 403 拒绝页);
-    /// 同一台机器的直连出口常常正常。书源请求在这种情况下用它重试一次,
-    /// 避免像 shuhaoxs.com 那样「手机端能看、桌面端整页空白」。
+    /// 与 [`Self::source_context`] 相同，但强制直连。
+    /// 共享代理出口可能被 WAF 拦截，直连重试可避免整页被拒。
     pub fn source_context_direct(
         &self,
         user_ns: &str,
@@ -177,13 +179,23 @@ impl HttpClient {
     ) -> anyhow::Result<SourceHttpContext> {
         let source_url = crate::util::text::normalize_source_url(source_url);
         let key = format!("{user_ns}::{source_url}");
+        let root = self
+            .source_storage_dir
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let cookies = self.shared_cookie_jar(user_ns, root.as_deref());
         let session = {
             let mut sessions = self.source_sessions.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = sessions.get_cloned(&key) {
                 existing
             } else {
-                let root = self.source_storage_dir.read().unwrap_or_else(|e| e.into_inner());
-                let created = Arc::new(SourceSession::new(user_ns, &source_url, root.as_deref()));
+                let created = Arc::new(SourceSession::new(
+                    user_ns,
+                    &source_url,
+                    root.as_deref(),
+                    cookies,
+                ));
                 sessions.insert(key.clone(), created.clone());
                 created
             }
@@ -206,6 +218,25 @@ impl HttpClient {
             proxy,
             self.timeout_secs,
         ))
+    }
+
+    fn shared_cookie_jar(&self, user_ns: &str, root: Option<&Path>) -> Arc<SourceCookieJar> {
+        let root_key = root
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let key = format!("{user_ns}::{root_key}");
+        let mut jars = self
+            .source_cookie_jars
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = jars.get(&key) {
+            return Arc::clone(existing);
+        }
+        let path = root.map(|root| shared_cookie_store_path(root, user_ns));
+        let legacy_root = (user_ns == "default").then_some(root).flatten();
+        let jar = Arc::new(SourceCookieJar::new_shared(path, legacy_root));
+        jars.insert(key, Arc::clone(&jar));
+        jar
     }
 
     /// 当前是否有代理生效。
@@ -236,9 +267,7 @@ impl HttpClient {
         }
     }
 
-    /// Build a fresh client with its own cookie jar. The shared client is kept
-    /// for unrelated requests (RSS, updates, etc.), while book-source traffic
-    /// uses one client per source so sessions cannot cross-contaminate.
+    /// 为 RSS、更新等非书源请求创建独立 Cookie 客户端。
     pub fn new_client_with_proxy(&self, proxy: Option<&str>) -> anyhow::Result<Client> {
         self.refresh_system_proxy()?;
         let configured_proxy = match proxy.map(str::trim).filter(|value| !value.is_empty()) {
@@ -338,6 +367,17 @@ impl HttpClient {
             .clear();
         Ok(true)
     }
+}
+
+fn shared_cookie_store_path(source_state_root: &Path, user_ns: &str) -> PathBuf {
+    let storage_root = source_state_root
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(source_state_root);
+    storage_root
+        .join("cookie-store")
+        .join(crate::util::hash::md5_hex(user_ns))
+        .join("cookies.json")
 }
 
 fn build_client(timeout_secs: u64, proxy: Option<&str>) -> anyhow::Result<Client> {

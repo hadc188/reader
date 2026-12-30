@@ -44,7 +44,7 @@ impl BrowserHandler {
     pub fn call(&self, request: ShowBrowserRequest) -> Result<(), String> {
         if !self.allow_visible_verification && !request.headless {
             return Err(
-                "当前操作不弹出网页验证窗口，请在阅读正文或书源登录中完成验证".to_string(),
+                "当前操作不弹出网页验证窗口，可在设置中开启“主动弹出站点验证”，或在书源登录中手动完成验证".to_string(),
             );
         }
         (self.invoke)(request)

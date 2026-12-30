@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { SearchPageProgress } from './searchPageProgress'
+import {
+  SearchPageProgress,
+  shouldContinueSearchPages,
+} from './searchPageProgress'
 
 describe('SearchPageProgress', () => {
   it('treats books repeated from an earlier page as the same page', () => {
@@ -35,5 +38,14 @@ describe('SearchPageProgress', () => {
 
     expect(progress.observe({ name: '书一', author: '作者' })).toBe(false)
     expect(progress.hasNewResults).toBe(false)
+  })
+})
+
+describe('shouldContinueSearchPages', () => {
+  it('requires both backend results and unseen books before loading another page', () => {
+    expect(shouldContinueSearchPages(true, true)).toBe(true)
+    expect(shouldContinueSearchPages(false, true)).toBe(false)
+    expect(shouldContinueSearchPages(true, false)).toBe(false)
+    expect(shouldContinueSearchPages(undefined, true)).toBe(false)
   })
 })

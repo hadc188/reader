@@ -3,6 +3,13 @@ import { searchMergeKey } from './searchRank'
 
 type SearchIdentity = Pick<SearchBook, 'name' | 'author'>
 
+export function shouldContinueSearchPages(
+  backendHasMorePages: boolean | undefined,
+  hasNewResults: boolean,
+): boolean {
+  return backendHasMorePages === true && hasNewResults
+}
+
 export class SearchPageProgress {
   private seenKeys = new Set<string>()
   private newResultCount = 0

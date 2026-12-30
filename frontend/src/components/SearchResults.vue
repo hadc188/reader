@@ -141,7 +141,10 @@ import {
   searchMergeKey,
   shelfMatchKey,
 } from '../utils/searchRank'
-import { SearchPageProgress } from '../utils/searchPageProgress'
+import {
+  SearchPageProgress,
+  shouldContinueSearchPages,
+} from '../utils/searchPageProgress'
 import BookGrid from './BookGrid.vue'
 import BookDetailModal from './BookDetailModal.vue'
 import { showContextMenu } from '../composables/useContextMenu'
@@ -752,7 +755,10 @@ function streamSearch(key: string, sessionKey: string, startIndex: number, pageN
     // 同一页可能分多批扫完。只有本页出现了此前没见过的书才继续翻页；
     // 部分站点会把超出范围的页码钳回第 1 页，若只看“结果非空”就会
     // 永远重复同一页。这里停止无新增的书页，但不会丢弃任何新结果。
-    hasMorePages.value = pageProgress.hasNewResults
+    hasMorePages.value = shouldContinueSearchPages(
+      payload?.hasMorePages,
+      pageProgress.hasNewResults,
+    )
     hasMoreSources.value = payload?.hasMore === true
     // 还有更多（后端分页）时不能标 complete，否则回来不会再续。
     // 「这一页的书源已经全部扫完」就是一个可复用的完整快照；是否还有

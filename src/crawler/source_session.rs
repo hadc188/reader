@@ -3,8 +3,7 @@ use reqwest::{cookie::CookieStore as ReqwestCookieStore, header::HeaderValue};
 use std::{collections::HashMap, fs, path::{Path, PathBuf}, sync::{Arc, Mutex}};
 use url::Url;
 
-/// One source owns one cookie store, including requests made by its scripts.
-/// Cookies retain their normal domain/path/expiry rules within that source.
+/// 每用户共享的 Cookie jar，按域名、路径和属性匹配请求。
 pub struct SourceCookieJar {
     store: Mutex<CookieStore>,
     path: Option<PathBuf>,
@@ -16,6 +15,35 @@ impl SourceCookieJar {
             .and_then(|bytes| cookie_store::serde::json::load(bytes.as_slice()).ok())
             .unwrap_or_default();
         Self { store: Mutex::new(store), path }
+    }
+
+    /// 加载共享 Cookie，并迁移旧版按书源保存的 Cookie。
+    pub fn new_shared(path: Option<PathBuf>, legacy_root: Option<&Path>) -> Self {
+        let loaded = path
+            .as_ref()
+            .and_then(|path| fs::read(path).ok())
+            .and_then(|bytes| cookie_store::serde::json::load(bytes.as_slice()).ok());
+        let (store, should_persist, legacy_paths) = match loaded {
+            Some(store) => (store, false, Vec::new()),
+            None => {
+                let (merged, legacy_paths) = merge_legacy_cookie_stores(legacy_root);
+                let should_persist = path.is_some() && merged.iter_any().next().is_some();
+                (merged, should_persist, legacy_paths)
+            }
+        };
+        let jar = Self { store: Mutex::new(store), path };
+        if should_persist {
+            let store = jar.store.lock().unwrap_or_else(|e| e.into_inner());
+            match jar.persist(&store) {
+                Ok(()) => {
+                    for path in legacy_paths {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+                Err(err) => tracing::warn!("迁移共享 Cookie 失败: {err}"),
+            }
+        }
+        jar
     }
 
     fn persist(&self, store: &CookieStore) -> anyhow::Result<()> {
@@ -62,22 +90,18 @@ impl SourceCookieJar {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter_any()
-            .filter_map(|cookie| {
-                let host = match &cookie.domain {
-                    cookie_store::CookieDomain::Suffix(host) => format!(".{host}"),
-                    cookie_store::CookieDomain::HostOnly(host) => host.clone(),
-                    // `NotPresent` / `Empty` 没有可归属的域，注入窗口无从下手。
-                    _ => return None,
-                };
-                Some(crate::service::webview_cookies::CookieRecord {
-                    name: cookie.name().to_string(),
-                    value: cookie.value().to_string(),
-                    domain: host,
-                    path: cookie.path.as_ref().to_string(),
-                    secure: cookie.secure().unwrap_or(false),
-                    http_only: cookie.http_only().unwrap_or(false),
-                })
-            })
+            .filter_map(cookie_record)
+            .collect()
+    }
+
+    /// 只快照会发送给指定 URL 的 Cookie。
+    pub fn snapshot_for_url(&self, url: &Url) -> Vec<crate::service::webview_cookies::CookieRecord> {
+        self.store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_any()
+            .filter(|cookie| !cookie.is_expired() && cookie.matches(url))
+            .filter_map(cookie_record)
             .collect()
     }
 
@@ -171,6 +195,43 @@ impl SourceCookieJar {
         self.replace(url, "")
     }
 
+    /// 清除站点根域下的 Cookie。
+    pub fn clear_site(&self, url: &Url) -> anyhow::Result<()> {
+        let Some(host) = url.host_str() else {
+            return Ok(());
+        };
+        let site = crate::service::book_service::cookie_site_root(host);
+        if site.is_empty() {
+            return Ok(());
+        }
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = store.clone();
+        let keys = next
+            .iter_any()
+            .filter_map(|cookie| {
+                let cookie_host = match &cookie.domain {
+                    cookie_store::CookieDomain::Suffix(host)
+                    | cookie_store::CookieDomain::HostOnly(host) => host.as_str(),
+                    _ => return None,
+                };
+                if crate::service::book_service::cookie_site_root(cookie_host) != site {
+                    return None;
+                }
+                Some((
+                    cookie.domain.as_cow()?.into_owned(),
+                    cookie.path.as_ref().to_string(),
+                    cookie.name().to_string(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        for (domain, path, name) in keys {
+            next.remove(&domain, &path, &name);
+        }
+        self.persist(&next)?;
+        *store = next;
+        Ok(())
+    }
+
     pub fn clear(&self) -> anyhow::Result<()> {
         let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         let empty = CookieStore::default();
@@ -178,6 +239,88 @@ impl SourceCookieJar {
         *store = empty;
         Ok(())
     }
+}
+
+fn cookie_record(
+    cookie: &cookie_store::Cookie<'static>,
+) -> Option<crate::service::webview_cookies::CookieRecord> {
+    let host = match &cookie.domain {
+        cookie_store::CookieDomain::Suffix(host) => format!(".{host}"),
+        cookie_store::CookieDomain::HostOnly(host) => host.clone(),
+        // 无归属域的 Cookie 不注入窗口。
+        _ => return None,
+    };
+    Some(crate::service::webview_cookies::CookieRecord {
+        name: cookie.name().to_string(),
+        value: cookie.value().to_string(),
+        domain: host,
+        path: cookie.path.as_ref().to_string(),
+        secure: cookie.secure().unwrap_or(false),
+        http_only: cookie.http_only().unwrap_or(false),
+    })
+}
+
+fn merge_legacy_cookie_stores(legacy_root: Option<&Path>) -> (CookieStore, Vec<PathBuf>) {
+    let Some(root) = legacy_root else {
+        return (CookieStore::default(), Vec::new());
+    };
+    let Ok(entries) = fs::read_dir(root) else {
+        return (CookieStore::default(), Vec::new());
+    };
+    let mut paths = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join("cookies.json"))
+        .filter(|path| path.is_file())
+        .collect::<Vec<_>>();
+    paths.sort_by_key(|path| {
+        fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    });
+
+    let mut merged = CookieStore::default();
+    for path in &paths {
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(legacy) = cookie_store::serde::json::load(bytes.as_slice()) else {
+            continue;
+        };
+        for cookie in legacy.iter_any() {
+            if cookie.is_expired() {
+                continue;
+            }
+            let Some(host) = cookie.domain.as_cow() else {
+                continue;
+            };
+            let scheme = if cookie.secure().unwrap_or(false) {
+                "https"
+            } else {
+                "http"
+            };
+            let Ok(anchor) = Url::parse(&format!("{scheme}://{host}/")) else {
+                continue;
+            };
+            let mut builder = cookie::Cookie::build((
+                cookie.name().to_string(),
+                cookie.value().to_string(),
+            ))
+            .path(cookie.path.as_ref().to_string())
+            .secure(cookie.secure().unwrap_or(false))
+            .http_only(cookie.http_only().unwrap_or(false));
+            if let cookie_store::CookieDomain::Suffix(domain) = &cookie.domain {
+                builder = builder.domain(domain.clone());
+            }
+            if let cookie_store::CookieExpiration::AtUtc(expires) = &cookie.expires {
+                builder = builder.expires(cookie::Expiration::DateTime(*expires));
+            }
+            if let Some(same_site) = cookie.same_site() {
+                builder = builder.same_site(same_site);
+            }
+            let _ = merged.insert_raw(&builder.build(), &anchor);
+        }
+    }
+    (merged, paths)
 }
 
 fn remove_url_cookies(store: &mut CookieStore, url: &Url) {
@@ -242,7 +385,12 @@ pub struct SourceSession {
 }
 
 impl SourceSession {
-    pub fn new(user_ns: &str, source_url: &str, root: Option<&Path>) -> Self {
+    pub fn new(
+        user_ns: &str,
+        source_url: &str,
+        root: Option<&Path>,
+        cookies: Arc<SourceCookieJar>,
+    ) -> Self {
         let key = format!("{user_ns}::{source_url}");
         let dir = root.map(|root| root.join(crate::util::hash::md5_hex(&key)));
         let state_path = dir.as_ref().map(|dir| dir.join("state.json"));
@@ -251,7 +399,7 @@ impl SourceSession {
         Self {
             identity: format!("{}::{key}", root.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()),
             source_url: source_url.to_string(),
-            cookies: Arc::new(SourceCookieJar::new(dir.map(|dir| dir.join("cookies.json")))),
+            cookies,
             state: Mutex::new(state), state_path,
             request_times: tokio::sync::Mutex::new(std::collections::VecDeque::new()),
         }

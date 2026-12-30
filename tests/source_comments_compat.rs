@@ -38,7 +38,7 @@ fn java_get_cookie_accepts_domain_tags_and_named_values() {
     let other = BookSource { book_source_url: format!("https://other-comments-{}.test", uuid::Uuid::new_v4()), ..Default::default() };
     let context = http.source_context("comment-fixture", &other.book_source_url, None).unwrap();
     let cookie = with_http_context(context, || with_source(&other, || eval_js("java.getCookie('theta.example.com','sessionid')", "", ""))).unwrap();
-    assert!(cookie.is_empty());
+    assert_eq!(cookie, "fixture==");
 }
 
 #[test]

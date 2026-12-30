@@ -125,6 +125,8 @@ pub fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + '
         commands::book_source::read_source_file,
         commands::book_source::export_book_sources_to_file,
         commands::book_source::set_as_default_book_sources,
+        commands::book_source::get_auto_source_verification,
+        commands::book_source::set_auto_source_verification,
         commands::bookmark::get_bookmarks,
         commands::bookmark::save_bookmark,
         commands::bookmark::save_bookmarks,

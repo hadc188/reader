@@ -271,6 +271,7 @@ onMounted(() => {
     .then(() => appStore.applyBorderlessMode())
     .catch(() => undefined)
   void appStore.applyNetworkProxy().catch(() => undefined)
+  void appStore.syncAutoSourceVerification()
   // 恢复上次保存的整窗不透明度。先问平台是否支持，再把值推给窗口 ——
   // 不支持时设置项不会渲染，也不会发无意义的 IPC。
   void readerStore.detectWindowOpacitySupport().then(() => {

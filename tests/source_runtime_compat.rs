@@ -78,13 +78,15 @@ async fn script_and_native_requests_share_cookies_and_response_decoding() {
     assert_eq!(text,"中文");
     let other = BookSource { book_source_url:format!("{base}/other"), ..source.clone() };
     let cookie = svc.source_scope("default", &other, || eval_js("cookie.getCookie(baseUrl)", "", &base)).unwrap().unwrap();
-    assert!(cookie.is_empty());
+    assert!(cookie.contains("session=ready"));
     drop(svc);
     let restored = service(&root);
     let cookie = restored.source_scope("default", &source, || eval_js("cookie.getCookie(baseUrl)", "", &base)).unwrap().unwrap();
     assert!(cookie.contains("session=ready"));
     restored.clear_source_cookie("default", &base).await;
     let cookie = restored.source_scope("default", &source, || eval_js("cookie.getCookie(baseUrl)", "", &base)).unwrap().unwrap();
+    assert!(cookie.is_empty());
+    let cookie = restored.source_scope("default", &other, || eval_js("cookie.getCookie(baseUrl)", "", &base)).unwrap().unwrap();
     assert!(cookie.is_empty());
     server.abort();
 }

@@ -377,6 +377,8 @@ pub(crate) fn source_browser_handler(
     source_service: Arc<crate::service::book_source_service::BookSourceService>,
     allow_visible_verification: bool,
 ) -> crate::service::source_browser::BrowserHandler {
+    let allow_visible_verification =
+        allow_visible_verification && service.auto_source_verification_enabled();
     let handler = crate::service::source_browser::BrowserHandler::interactive(
         move |request: crate::service::book_service::ShowBrowserRequest| {
             let request = match normalize_awaited_browser_request(request) {
@@ -1094,7 +1096,7 @@ pub(crate) async fn open_external_window_impl(
         // 外站链接不注入书源会话；书源实际跳转过的域名允许注入。
         if service.source_window_allows_url(source_url, &url).await {
             let existing = service
-                .source_session_cookies(source_url)
+                .source_session_cookies(source_url, &url)
                 .await
                 .unwrap_or_default();
             jar_cookie_baseline = existing.clone();
@@ -1442,7 +1444,7 @@ async fn open_background_window_impl(
         service.trust_source_window_host(source_url, &requested_url).await;
         if service.source_window_allows_url(source_url, &requested_url).await {
             let jar_cookies = service
-                .source_session_cookies(source_url)
+                .source_session_cookies(source_url, &requested_url)
                 .await
                 .unwrap_or_default();
             if !jar_cookies.is_empty() {
@@ -2856,6 +2858,25 @@ pub async fn set_as_default_book_sources(
     Ok(ApiResponse::ok(
         serde_json::json!({"success": true, "count": 0}),
     ))
+}
+
+#[tauri::command]
+pub async fn get_auto_source_verification(
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, AppError> {
+    Ok(state.book_service.auto_source_verification_enabled())
+}
+
+#[tauri::command]
+pub async fn set_auto_source_verification(
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, AppError> {
+    state
+        .book_service
+        .set_auto_source_verification(enabled)
+        .map_err(|error| AppError::Internal(error))?;
+    Ok(enabled)
 }
 
 #[cfg(test)]

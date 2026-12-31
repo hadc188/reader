@@ -568,7 +568,30 @@ export function useHorizontalPaging(
     }
   }
 
-  async function rebuildHorizontalPages() {
+  let rebuildInFlight: Promise<void> | null = null
+  let rebuildQueued = false
+  let rebuildSnapshotCaptured = false
+
+  function rebuildHorizontalPages(): Promise<void> {
+    if (rebuildInFlight) {
+      // 同一轮换章的两个 watcher 共用一次重建。
+      if (rebuildSnapshotCaptured) rebuildQueued = true
+      return rebuildInFlight
+    }
+    const run = async () => {
+      do {
+        rebuildQueued = false
+        rebuildSnapshotCaptured = false
+        await rebuildHorizontalPagesInternal()
+      } while (rebuildQueued)
+    }
+    rebuildInFlight = run().finally(() => {
+      rebuildInFlight = null
+    })
+    return rebuildInFlight
+  }
+
+  async function rebuildHorizontalPagesInternal() {
     if (!isHorizontalPageMode.value) {
       horizontalPages.value = []
       pagedContentSnapshot = null
@@ -583,6 +606,7 @@ export function useHorizontalPaging(
 
     const { innerWidth, pageHeight } = getHorizontalPageMeasure(container)
     const contentSnapshot = formattedContent.value
+    rebuildSnapshotCaptured = true
     const layoutSignature = [
       innerWidth,
       pageHeight,
@@ -649,19 +673,18 @@ export function useHorizontalPaging(
 
     const pages: string[] = []
     let currentParts: string[] = [titleHtml]
+    const syncMeasurer = () => {
+      measurer.innerHTML = currentParts.join('')
+    }
+    syncMeasurer()
 
     const measureContentHeight = (parts: string[]) => {
       measurer.innerHTML = parts.join('')
-      const children = Array.from(measurer.children) as HTMLElement[]
-      if (!children.length) return 0
+      const last = measurer.lastElementChild as HTMLElement | null
+      if (!last) return 0
       const top = measurer.getBoundingClientRect().top
-      return children.reduce((bottom, child, idx) => {
-        const rect = child.getBoundingClientRect()
-        const style = window.getComputedStyle(child)
-        const isLastParagraph = idx === children.length - 1 && child.tagName.toLowerCase() === 'p'
-        const marginBottom = isLastParagraph ? 0 : parseFloat(style.marginBottom) || 0
-        return Math.max(bottom, rect.bottom - top + marginBottom)
-      }, 0)
+      // 正常流中最后一个块决定已占高度。
+      return Math.max(0, last.getBoundingClientRect().bottom - top)
     }
 
     const overflows = (parts: string[]) => {
@@ -672,6 +695,7 @@ export function useHorizontalPaging(
       if (!currentParts.length) return
       pages.push(currentParts.join(''))
       currentParts = []
+      syncMeasurer()
     }
 
     const buildSegmentStyle = (style: string, isContinuation: boolean, hasMoreText: boolean) => {
@@ -714,13 +738,20 @@ export function useHorizontalPaging(
         }
       }
 
-      if (fitCount <= 0) return null
+      if (fitCount <= 0) {
+        syncMeasurer()
+        return null
+      }
 
       fitCount = adjustFitCountForReadableStart(text, fitCount)
-      if (fitCount <= 0 || (fitCount < text.length && isPunctuationOnlyText(text.slice(0, fitCount).join('')))) return null
+      if (fitCount <= 0 || (fitCount < text.length && isPunctuationOnlyText(text.slice(0, fitCount).join('')))) {
+        syncMeasurer()
+        return null
+      }
 
       const hasMoreText = fitCount < text.length
       const fitStyle = buildSegmentStyle(style, options.isContinuation, hasMoreText)
+      syncMeasurer()
       return {
         html: parsed.slice(0, fitCount, fitStyle, segmentClassName),
         remainingHtml: hasMoreText
@@ -732,6 +763,7 @@ export function useHorizontalPaging(
     const appendOversizedParagraph = (blockHtml: string, isContinuation = false) => {
       const parsed = parseReaderParagraph(blockHtml)
       if (!parsed || parsed.tokens.length <= 1) {
+        syncMeasurer()
         pages.push(blockHtml)
         return
       }
@@ -742,6 +774,7 @@ export function useHorizontalPaging(
         const fitted = fitParagraphSegment(pending, { isContinuation: continuation })
         if (fitted) {
           currentParts = [...currentParts, fitted.html]
+          syncMeasurer()
           pending = fitted.remainingHtml
           continuation = true
           if (pending) flushPage()
@@ -753,22 +786,27 @@ export function useHorizontalPaging(
           continue
         }
 
+        syncMeasurer()
         pages.push(pending)
         pending = ''
       }
     }
 
     const appendBlock = (blockHtml: string) => {
-      const withBlock = [...currentParts, blockHtml]
-      if (!overflows(withBlock)) {
-        currentParts = withBlock
+      measurer.insertAdjacentHTML('beforeend', blockHtml)
+      const top = measurer.getBoundingClientRect().top
+      const last = measurer.lastElementChild as HTMLElement | null
+      if (last && last.getBoundingClientRect().bottom - top <= measurer.clientHeight) {
+        currentParts = [...currentParts, blockHtml]
         return
       }
+      syncMeasurer()
 
       if (currentParts.length) {
         const fitted = fitParagraphSegment(blockHtml, { isContinuation: false })
         if (fitted) {
           currentParts = [...currentParts, fitted.html]
+          syncMeasurer()
           if (fitted.remainingHtml) {
             flushPage()
             appendOversizedParagraph(fitted.remainingHtml, true)
@@ -779,6 +817,7 @@ export function useHorizontalPaging(
         flushPage()
         if (!overflows([blockHtml])) {
           currentParts = [blockHtml]
+          syncMeasurer()
           return
         }
       }

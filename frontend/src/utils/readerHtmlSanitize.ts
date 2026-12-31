@@ -49,6 +49,10 @@ const COMMON_CONFIG = {
   FORBID_ATTR: COMMON_FORBID_ATTR,
 }
 
+/** Same allow-list as DOMPurify's default, plus the internal local-book scheme. */
+const EPUB_ALLOWED_URI_REGEXP =
+  /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|local-epub):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i
+
 /**
  * 书源正文：HTML profile 会额外丢掉 SVG/MathML（书源正文不需要内联 SVG），
  * 同时禁止 `<style>` 与行内 `style`。书源排版由阅读器自己的设置接管，
@@ -72,5 +76,8 @@ export function sanitizeSourceChapterHtml(html: string): string {
  */
 export function sanitizeEpubChapterHtml(html: string): string {
   if (!html) return ''
-  return DOMPurify.sanitize(html, COMMON_CONFIG)
+  return DOMPurify.sanitize(html, {
+    ...COMMON_CONFIG,
+    ALLOWED_URI_REGEXP: EPUB_ALLOWED_URI_REGEXP,
+  })
 }

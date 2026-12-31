@@ -2155,6 +2155,9 @@ fn chapters_from_raw(raw_chapters: Vec<RawChapter>, base_url: &str) -> Vec<BookC
                 is_vip: raw.is_vip,
                 is_pay: raw.is_pay,
                 is_volume: raw.is_volume,
+                toc_level: 0,
+                hidden_from_toc: false,
+                is_structural_volume: false,
             }
         })
         .collect();
@@ -4321,6 +4324,9 @@ fn apply_toc_format_js_batch(chapters: &mut Vec<BookChapter>, script: &str, base
             is_vip: flag("isVip"),
             is_pay: flag("isPay"),
             is_volume: flag("isVolume"),
+            toc_level: obj.get("tocLevel").and_then(Value::as_i64).unwrap_or(0) as i32,
+            hidden_from_toc: false,
+            is_structural_volume: false,
         });
     }
     // 脚本异常或无有效结果时保留原目录。

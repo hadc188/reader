@@ -310,7 +310,7 @@
           <div class="chapter-title">{{ store.displayTitleOf(chapter) }}</div>
 
           <div
-            v-if="!chapter.isVolume"
+            v-if="!chapter.isVolume || chapter.isStructuralVolume === false"
             class="chapter-text"
             data-role="continuous"
             :data-chapter-index="chapter.index"
@@ -495,6 +495,7 @@ import {
 } from '../utils/sourceImageOptions'
 import { repairSourceImageHtml } from '../utils/sourceImageHtml'
 import { sanitizeEpubChapterHtml, sanitizeSourceChapterHtml } from '../utils/readerHtmlSanitize'
+import { anchorStartsReaderContent } from '../utils/readerAnchors'
 import { handleReaderFontSizeWheel } from '../utils/readerFontSize'
 import { createReaderProgressAutoSaveScheduler, createReaderProgressExitSaver } from '../utils/readerProgressAutoSave'
 import {
@@ -1488,6 +1489,85 @@ async function handleSourceImageClick(event: MouseEvent) {
   }
 }
 
+async function revealChapterTitle(
+  targetIndex: number,
+  behavior: ScrollBehavior = 'instant',
+) {
+  if (isHorizontalPageMode.value) return
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    await nextTick()
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+    if (store.currentIndex !== targetIndex) return
+
+    let title: Element | null = null
+    if (isContinuousMode.value) {
+      const section = scrollContainerRef.value?.querySelector<HTMLElement>(
+        `.continuous-chapter[data-chapter-index="${targetIndex}"]`,
+      )
+      title = section?.querySelector(':scope > .chapter-title') || null
+    } else {
+      const chapter = chapterTextRef.value?.closest('.chapter-content')
+      title = chapter?.querySelector(':scope > .chapter-title') || null
+    }
+    if (title instanceof HTMLElement) {
+      title.scrollIntoView({ block: 'start', behavior })
+      return
+    }
+  }
+}
+
+async function scrollToLocalEpubAnchor(targetIndex: number, anchorId: string) {
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    await nextTick()
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+    if (store.currentIndex !== targetIndex) continue
+    const root = isContinuousMode.value
+      ? scrollContainerRef.value?.querySelector<HTMLElement>(
+          `.chapter-text[data-chapter-index="${targetIndex}"]`,
+        )
+      : chapterTextRef.value
+    if (!root) continue
+    const anchor = Array.from(root.querySelectorAll<HTMLElement>('[id], [name]'))
+      .find((element) => (
+        element.getAttribute('id') === anchorId
+        || element.getAttribute('name') === anchorId
+      ))
+    if (anchor) {
+      if (!isHorizontalPageMode.value && anchorStartsReaderContent(root, anchor)) {
+        await revealChapterTitle(targetIndex, 'smooth')
+        return
+      }
+      anchor.scrollIntoView({ block: 'start', behavior: 'smooth' })
+      return
+    }
+  }
+}
+
+async function handleLocalEpubLinkClick(event: MouseEvent) {
+  const target = event.target as HTMLElement | null
+  const link = target?.closest?.('a[data-epub-chapter-index]') as HTMLAnchorElement | null
+  if (!link || !scrollContainerRef.value?.contains(link)) return
+
+  const targetIndex = Number(link.dataset.epubChapterIndex)
+  if (!Number.isInteger(targetIndex) || targetIndex < 0 || targetIndex >= store.chapters.length) {
+    return
+  }
+  event.preventDefault()
+  event.stopPropagation()
+  suppressNextTapUntil = Date.now() + 600
+
+  const anchorId = link.dataset.epubAnchor || ''
+  try {
+    if (targetIndex !== store.currentIndex) {
+      await jumpFromCatalog(targetIndex)
+    }
+    if (anchorId) await scrollToLocalEpubAnchor(targetIndex, anchorId)
+  } catch (error) {
+    console.warn('[epub-link] 跳转失败', error)
+    appStore.showToast('章节跳转失败', 'error')
+  }
+}
+
 /**
  * 把章节里 `/reader3/localEpubAsset?...` 形式的资源地址改写成自定义协议地址
  * (`${readerOrigin}/epub?...`)。
@@ -1889,7 +1969,7 @@ function syncHorizontalPageState() {
   serverProgressAutoSaveScheduler.schedule()
 }
 
-function pageForward() {
+async function pageForward() {
   const container = scrollContainerRef.value
   if (!container) return
   beginHorizontalPageTurnGuard()
@@ -1901,7 +1981,7 @@ function pageForward() {
     // 一屏恰好一页, 所以步进量是 1 页。
     const lastPage = horizontalLastPageStart.value
     if (horizontalPageIndex.value >= lastPage) {
-      nextChapter()
+      await nextChapter()
       return
     }
     horizontalPageIndex.value = Math.min(lastPage, horizontalPageIndex.value + 1)
@@ -1912,13 +1992,13 @@ function pageForward() {
   }
   if (container.scrollTop + container.clientHeight >= container.scrollHeight - 10) {
     clearReaderPageBottomClip(true)
-    nextChapter()
+    await nextChapter()
     return
   }
   scrollPageToDirection(container, 'forward')
 }
 
-function pageBackward() {
+async function pageBackward() {
   const container = scrollContainerRef.value
   if (!container) return
   beginHorizontalPageTurnGuard()
@@ -1932,7 +2012,7 @@ function pageBackward() {
       // scrollToTop 把索引清 0 —— 新章第 0 页是标题页, 于是往前翻看起来像没动
       // (用户反馈的正是这个: 翻上一页还是标题页), 再翻一次又进了更上一章。
       markLandOnPrevChapterLastPage()
-      prevChapter()
+      await prevChapter()
       return
     }
     horizontalPageIndex.value = Math.max(0, horizontalPageIndex.value - 1)
@@ -1943,7 +2023,7 @@ function pageBackward() {
   }
   if (container.scrollTop <= 10) {
     clearReaderPageBottomClip(true)
-    prevChapter()
+    await prevChapter()
     return
   }
   scrollPageToDirection(container, 'backward')
@@ -2265,7 +2345,12 @@ async function prevChapter() {
       // scrollToTop —— 它把索引清 0, 而新章第 0 页是标题页, 于是"往前翻"停在标题页
       // (issue #7 的问题 2), 而且刚兑现的落位会被它当场覆盖。
       // 章节没切成功(书源报错)时意图作废, 免得之后落到无关章节的末页。
-      if (store.currentIndex !== targetIndex) clearPendingPrevChapterLanding()
+      if (store.currentIndex !== targetIndex) {
+        clearPendingPrevChapterLanding()
+      } else {
+        await rebuildHorizontalPages()
+        applyPendingPrevChapterLanding()
+      }
       return
     }
     scrollToTop('instant')
@@ -2295,6 +2380,7 @@ async function nextChapter() {
     markSkipPositionRestore(targetIndex)
     await store.nextChapter()
     scrollToTop('instant')
+    if (isHorizontalPageMode.value) await rebuildHorizontalPages()
     return
   }
 
@@ -2326,16 +2412,17 @@ async function jumpFromCatalog(targetIndex: number) {
     if (!isContinuousMode.value) {
       // 先关目录再加载：否则弹层一直遮着正文，用户看不到加载阶段提示
       store.closePanel()
+      showControls.value = false
       await store.loadChapter(targetIndex)
       await nextTick()
       scrollToTop('instant')
-      return
+    } else {
+      // 连续模式同理：先关目录才能看到阶段提示
+      store.closePanel()
+      showControls.value = false
+      await rebuildContinuousAtChapter(targetIndex)
+      await nextTick()
     }
-
-    // 连续模式同理：先关目录才能看到阶段提示
-    store.closePanel()
-    await rebuildContinuousAtChapter(targetIndex)
-    await nextTick()
   } finally {
     if (skipPositionRestoreIndex === targetIndex) {
       skipPositionRestoreIndex = null
@@ -2344,6 +2431,8 @@ async function jumpFromCatalog(targetIndex: number) {
     pendingRestoreAttempts = 0
     clearRestoreStabilizers()
   }
+  // 布局完成后重新定位章节标题。
+  await revealChapterTitle(targetIndex)
 }
 
 async function rebuildContinuousAtChapter(targetIndex: number) {
@@ -4338,8 +4427,19 @@ async function waitForChapterListReady() {
 }
 
 let horizontalWheelLockUntil = 0
+let horizontalWheelChapterTurnPending = false
 /** 滚轮快捷键的节流: 一次物理滚动会产生一串 wheel 事件, 不节流会连续翻很多页。 */
 let wheelHotkeyLockUntil = 0
+
+async function finishHorizontalWheelChapterTurn() {
+  try {
+    await nextTick()
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+  } finally {
+    horizontalWheelLockUntil = Date.now() + 80
+    horizontalWheelChapterTurnPending = false
+  }
+}
 
 function handleReaderWheel(event: WheelEvent) {
   if (isPointerHotkeyBlocked(event.target)) return
@@ -4380,13 +4480,35 @@ function handleReaderWheel(event: WheelEvent) {
   if (isHorizontalPageMode.value && !event.ctrlKey) {
     event.preventDefault()
     const now = Date.now()
-    if (now < horizontalWheelLockUntil) return
+    if (now < horizontalWheelLockUntil || horizontalWheelChapterTurnPending) return
     if (event.deltaY > 0 || event.deltaX > 0) {
       horizontalWheelLockUntil = now + 180
-      pageForward()
+      const leavingChapter = horizontalPageIndex.value >= horizontalLastPageStart.value
+      if (leavingChapter) horizontalWheelChapterTurnPending = true
+      const turn = pageForward()
+      if (leavingChapter) {
+        void turn.then(
+          () => finishHorizontalWheelChapterTurn(),
+          (error) => {
+            console.warn('[reader] EPUB chapter turn failed', error)
+            return finishHorizontalWheelChapterTurn()
+          },
+        )
+      }
     } else if (event.deltaY < 0 || event.deltaX < 0) {
       horizontalWheelLockUntil = now + 180
-      pageBackward()
+      const leavingChapter = horizontalPageIndex.value <= 0
+      if (leavingChapter) horizontalWheelChapterTurnPending = true
+      const turn = pageBackward()
+      if (leavingChapter) {
+        void turn.then(
+          () => finishHorizontalWheelChapterTurn(),
+          (error) => {
+            console.warn('[reader] EPUB chapter turn failed', error)
+            return finishHorizontalWheelChapterTurn()
+          },
+        )
+      }
     }
     return
   }
@@ -4440,6 +4562,7 @@ onMounted(async () => {
   window.addEventListener('click', closeReaderContextMenu)
   // 书源图片气泡的 click 脚本(捕获阶段, 抢在翻页逻辑之前)
   document.addEventListener('click', handleSourceImageClick, true)
+  document.addEventListener('click', handleLocalEpubLinkClick, true)
   document.addEventListener('touchend', handleTouchEndSelection)
     document.addEventListener('selectionchange', handleSelectionChange)
     checkMedia()
@@ -4516,6 +4639,7 @@ onUnmounted(() => {
   window.removeEventListener('mouseup', handleReaderMouseUpForHotkey, true)
   window.removeEventListener('click', closeReaderContextMenu)
   document.removeEventListener('click', handleSourceImageClick, true)
+  document.removeEventListener('click', handleLocalEpubLinkClick, true)
   document.removeEventListener('touchend', handleTouchEndSelection)
     document.removeEventListener('selectionchange', handleSelectionChange)
     window.removeEventListener('resize', checkMedia)

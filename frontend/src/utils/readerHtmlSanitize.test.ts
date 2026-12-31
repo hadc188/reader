@@ -80,4 +80,16 @@ describe('sanitizeEpubChapterHtml', () => {
     expect(out).not.toContain('<iframe')
     expect(out).not.toContain('onclick')
   })
+
+  it('keeps internal epub chapter and anchor routing data', () => {
+    const out = sanitizeEpubChapterHtml(
+      '<a href="local-epub:abc#3" data-epub-chapter-index="3" '
+      + 'data-epub-anchor="section-2">跳转</a>',
+    )
+
+    expect(out).toContain('data-epub-chapter-index="3"')
+    expect(out).toContain('data-epub-anchor="section-2"')
+    expect(out).toContain('href="local-epub:abc#3"')
+    expect(out).toContain('>跳转</a>')
+  })
 })

@@ -112,7 +112,12 @@
         v-for="chapter in filteredChapters"
         :key="chapter.index"
         class="list-item"
-        :class="{ active: chapter.index === store.currentIndex, read: store.isChapterRead(chapter.index) }"
+        :class="{
+          active: chapter.index === store.currentIndex,
+          read: store.isChapterRead(chapter.index),
+          volume: chapter.isVolume,
+        }"
+        :style="{ '--toc-indent': tocIndent(chapter.tocLevel) }"
         @click="goToChapter(chapter.index)"
       >
         <span class="item-index">
@@ -209,12 +214,14 @@ const chapterSearch = ref('')
 
 // Filtered chapters based on search
 const filteredChapters = computed(() => {
+  const visibleChapters = store.chapters
+    .map((chapter, index) => ({ ...chapter, index }))
+    .filter((chapter) => !chapter.hiddenFromToc)
   if (!chapterSearch.value.trim()) {
-    return store.chapters.map((chapter, index) => ({ ...chapter, index }))
+    return visibleChapters
   }
   const searchTerm = chapterSearch.value.toLowerCase().trim()
-  return store.chapters
-    .map((chapter, index) => ({ ...chapter, index }))
+  return visibleChapters
     .filter(chapter => chapter.title.toLowerCase().includes(searchTerm))
 })
 
@@ -260,6 +267,10 @@ function scrollCatalogTo(position: 'top' | 'bottom') {
     top: position === 'top' ? 0 : el.scrollHeight,
     behavior: 'smooth',
   })
+}
+
+function tocIndent(level: number | undefined) {
+  return `${Math.min(Math.max(level ?? 0, 0), 6) * 16}px`
 }
 
 async function goToChapter(index: number) {
@@ -759,10 +770,14 @@ function formatDate(ts?: number) {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 12px 20px;
+  padding: 12px 20px 12px calc(20px + var(--toc-indent, 0px));
   cursor: pointer;
   transition: all 0.2s;
   border-bottom: 1px solid rgba(0,0,0,0.02);
+}
+
+.list-item.volume .item-title {
+  font-weight: 700;
 }
 
 .list-item:hover {

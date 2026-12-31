@@ -67,13 +67,16 @@ fn epub3_fixture() -> Vec<u8> {
 <script>alert(1)</script>
 <h1 onclick="bad()">第一章</h1>
 <p>第一段正文。</p>
+<p align="center"><small>保留语义标签</small><wbr/></p>
+<p><a href="ch2.xhtml#second">跳到第二章</a></p>
 <p><img src="../Images/pic.png" onerror="bad()" alt="插图"/></p>
+<p><img src="data:image/png;base64,iVBORw0KGgo=" alt="内嵌图片"/></p>
 <p><img src="../Images/unlisted.png" alt="未声明图片"/></p>
 </body></html>"#,
             ),
             (
                 "OEBPS/Text/ch2.xhtml",
-                r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><ul><li>列表项</li></ul></body></html>"#,
+                r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><h2 id="second">第二章</h2><ul><li>列表项</li></ul></body></html>"#,
             ),
         ],
         &[
@@ -260,7 +263,12 @@ async fn epub_import_saves_manifest_chapters_and_assets() {
     assert!(!content.contains("<h1>第一章</h1>"));
     assert!(content.contains("epub-chapter-content"));
     assert!(content.contains("第一段正文。"));
+    assert!(content.contains("<small>保留语义标签</small>"));
+    assert!(content.contains("align=\"center\""));
     assert!(content.contains("localEpubAsset"));
+    assert!(content.contains("data-epub-chapter-index=\"1\""));
+    assert!(content.contains("data-epub-anchor=\"second\""));
+    assert!(content.contains("data:image/png;base64,iVBORw0KGgo="));
     assert!(content.contains("<img"));
     assert!(!content.contains("unlisted.png"));
     assert!(!content.contains("<script"));
@@ -474,7 +482,7 @@ async fn legacy_manifest_without_stylesheets_is_rebuilt_on_read() {
         serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(
         manifest.get("engineVersion").and_then(|value| value.as_u64()),
-        Some(6),
+        Some(10),
     );
     // 正文按需解压: 索引里记的是 zip 路径, 逐章 HTML 不再生成, 旧的也要清掉。
     assert!(!manifest.get("chapters").unwrap()[0].get("fileName").is_some());
@@ -555,7 +563,7 @@ async fn epub_rebuild_failure_is_not_retried_for_the_same_engine_version() {
 
     // 失败哨兵记下当前引擎版本: 同一版本不再重试。
     let marker = dir.join(".rebuild-failed");
-    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "6");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "10");
 
     // 版本升级后允许重试(哨兵里的旧版本号不再匹配)。
     //
@@ -569,7 +577,7 @@ async fn epub_rebuild_failure_is_not_retried_for_the_same_engine_version() {
         .await
         .unwrap();
     assert_eq!(chapters.len(), 3);
-    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "6");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "10");
 
     let _ = std::fs::remove_dir_all(storage_dir);
 }
@@ -641,6 +649,201 @@ fn no_toc_fixture() -> Vec<u8> {
     )
 }
 
+fn nested_fragment_fixture() -> Vec<u8> {
+    make_epub(
+        &[
+            ("mimetype", "application/epub+zip"),
+            (
+                "META-INF/container.xml",
+                r#"<?xml version="1.0"?>
+<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles>
+</container>"#,
+            ),
+            (
+                "OEBPS/content.opf",
+                r#"<?xml version="1.0"?>
+<package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>锚点拆章</dc:title>
+    <dc:creator>作者乙</dc:creator>
+    <dc:description>&lt;p&gt;来自 EPUB 的&lt;b&gt;简介&lt;/b&gt;。&lt;/p&gt;</dc:description>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="volume" href="Text/volume.xhtml" media-type="application/xhtml+xml"/>
+    <item id="book" href="Text/book.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="volume"/><itemref idref="book"/></spine>
+</package>"#,
+            ),
+            (
+                "OEBPS/nav.xhtml",
+                r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body>
+  <nav epub:type="toc"><h1>目录</h1><ol>
+    <li><a href="Text/volume.xhtml#volume">第一卷</a><ol>
+      <li><a href="Text/book.xhtml#ch-one">第一章 开端</a></li>
+      <li><a href="Text/book.xhtml#ch-two">第二章 继续</a></li>
+    </ol></li>
+  </ol></nav>
+</body></html>"#,
+            ),
+            (
+                "OEBPS/Text/volume.xhtml",
+                r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><h1 id="volume">第一卷</h1><p>卷首页内容不应渲染。</p></body></html>"#,
+            ),
+            (
+                "OEBPS/Text/book.xhtml",
+                r#"<html xmlns="http://www.w3.org/1999/xhtml"><head>
+  <style>.lead { color: red; }</style>
+</head><body>
+  <div id="preamble">卷首扉页不应进入第一章</div>
+  <section id="ch-one"><h2>第一章 开端</h2><p>第一章正文。</p><div><p>第一章嵌套内容。</p></div></section>
+  <section id="ch-two"><h2>第二章 继续</h2><p>第二章正文。</p><div><p>第二章末尾。</p></div></section>
+</body></html>"#,
+            ),
+        ],
+        &[],
+    )
+}
+
+fn multi_resource_fragment_fixture() -> Vec<u8> {
+    make_epub(
+        &[
+            ("mimetype", "application/epub+zip"),
+            (
+                "META-INF/container.xml",
+                r#"<rootfiles><rootfile full-path="OPS/content.opf"/></rootfiles>"#,
+            ),
+            (
+                "OPS/content.opf",
+                r#"<package version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>跨资源章节</dc:title></metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="c1" href="Text/c1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c2" href="Text/c2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c3" href="Text/c3.xhtml" media-type="application/xhtml+xml"/>
+    <item id="extra" href="Text/extra.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="c1"/><itemref idref="c2"/><itemref idref="c3"/></spine>
+</package>"#,
+            ),
+            (
+                "OPS/nav.xhtml",
+                r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><nav epub:type="toc"><ol>
+  <li><a href="Text/c1.xhtml">第一章 合并中段</a></li>
+  <li><a href="Text/c3.xhtml#second">第二章 后半</a></li>
+</ol></nav></body></html>"#,
+            ),
+            (
+                "OPS/Text/c1.xhtml",
+                r#"<html><body><p>第一章开头。</p></body></html>"#,
+            ),
+            (
+                "OPS/Text/c2.xhtml",
+                r#"<html><body><p>未单列目录的中段。</p></body></html>"#,
+            ),
+            (
+                "OPS/Text/c3.xhtml",
+                r#"<html><body>
+<p>属于上一章的锚点前内容。</p>
+<h2 id="second">第二章 后半</h2>
+<p>第二章正文。</p>
+</body></html>"#,
+            ),
+            (
+                "OPS/Text/extra.xhtml",
+                r#"<html><body><p>未进入 spine 或目录的尾页。</p></body></html>"#,
+            ),
+        ],
+        &[],
+    )
+}
+
+fn structural_volume_fixture() -> Vec<u8> {
+    make_epub(
+        &[
+            ("mimetype", "application/epub+zip"),
+            (
+                "META-INF/container.xml",
+                r#"<rootfiles><rootfile full-path="OPS/content.opf"/></rootfiles>"#,
+            ),
+            (
+                "OPS/content.opf",
+                r#"<package version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>结构卷</dc:title></metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="book" href="book.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="book"/></spine>
+</package>"#,
+            ),
+            (
+                "OPS/nav.xhtml",
+                r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><nav epub:type="toc"><ol>
+  <li><a href="book.xhtml#opening">第一卷</a><ol>
+    <li><a href="book.xhtml#one">第一章</a></li>
+    <li><a href="book.xhtml#two">第二章</a></li>
+  </ol></li>
+</ol></nav></body></html>"#,
+            ),
+            (
+                "OPS/book.xhtml",
+                r#"<html><body>
+<p id="opening">卷首共同开头。</p>
+<section id="one"><h2>第一章</h2><p>第一章正文。</p></section>
+<section id="two"><h2>第二章</h2><p>第二章正文。</p></section>
+</body></html>"#,
+            ),
+        ],
+        &[],
+    )
+}
+
+fn out_of_order_toc_fixture() -> Vec<u8> {
+    make_epub(
+        &[
+            ("mimetype", "application/epub+zip"),
+            (
+                "META-INF/container.xml",
+                r#"<rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles>"#,
+            ),
+            (
+                "OEBPS/content.opf",
+                r#"<package version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>乱序目录</dc:title></metadata>
+  <manifest>
+    <item id="nav" href="nav/toc.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="a" href="Text/a.xhtml" media-type="application/xhtml+xml"/>
+    <item id="b" href="Text/b.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="a"/><itemref idref="b"/></spine>
+</package>"#,
+            ),
+            (
+                "OEBPS/nav/toc.xhtml",
+                r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><base href="../Text/"/></head>
+<body><nav epub:type="toc"><ol>
+  <li><a href="b.xhtml">第二章 灾难</a></li>
+  <li><a href="a.xhtml">第一章 童年</a></li>
+</ol></nav></body></html>"#,
+            ),
+            (
+                "OEBPS/Text/a.xhtml",
+                r#"<html><body><p>A 正文。</p></body></html>"#,
+            ),
+            (
+                "OEBPS/Text/b.xhtml",
+                r#"<html><body><p>B 正文。</p></body></html>"#,
+            ),
+        ],
+        &[],
+    )
+}
+
 #[tokio::test]
 async fn epub_without_toc_reads_titles_from_chapter_heads() {
     let storage_dir = std::env::temp_dir().join(format!(
@@ -669,6 +872,195 @@ async fn epub_without_toc_reads_titles_from_chapter_heads() {
     assert!(content.contains("甲章正文。"));
     // 标题与目录一致, 正文里那份要去掉。
     assert!(!content.contains("卷首 无目录之章"));
+
+    let _ = std::fs::remove_dir_all(storage_dir);
+}
+
+#[tokio::test]
+async fn epub_toc_fragments_and_nested_volumes_are_split_like_mobile() {
+    let storage_dir = std::env::temp_dir().join(format!(
+        "reader-rust-local-epub-fragment-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&storage_dir);
+    let service = LocalEpubBookService::new(&storage_dir);
+    let book = service
+        .import_epub_book("alice", "fragments.epub", &nested_fragment_fixture())
+        .await
+        .unwrap();
+    let chapters = service
+        .get_chapter_list("alice", &book.book_url)
+        .await
+        .unwrap();
+
+    assert_eq!(book.intro.as_deref(), Some("来自 EPUB 的简介。"));
+    assert_eq!(chapters.len(), 3);
+    assert!(chapters[0].is_volume);
+    assert!(!chapters[0].is_structural_volume);
+    assert_eq!(chapters[0].title, "第一卷");
+    assert_eq!(chapters[0].toc_level, 0);
+    assert!(!chapters[1].is_volume);
+    assert_eq!(chapters[1].title, "第一章 开端");
+    assert_eq!(chapters[1].toc_level, 1);
+    assert_eq!(chapters[2].title, "第二章 继续");
+
+    let first = service
+        .get_content("alice", &chapters[1].url)
+        .await
+        .unwrap();
+    assert!(first.contains("第一章正文。"));
+    assert!(first.contains("第一章嵌套内容。"));
+    assert!(
+        first.contains(".epub-chapter-content .lead{"),
+        "inline style must be scoped and preserved: {first}"
+    );
+    assert!(first.contains("color:red"));
+    assert!(!first.contains("卷首扉页"));
+    assert!(!first.contains("第二章正文。"));
+
+    let second = service
+        .get_content("alice", &chapters[2].url)
+        .await
+        .unwrap();
+    assert!(second.contains("第二章正文。"));
+    assert!(second.contains("第二章末尾。"));
+    assert!(!second.contains("第一章正文。"));
+
+    let volume = service
+        .get_content("alice", &chapters[0].url)
+        .await
+        .unwrap();
+    assert!(volume.contains("卷首页内容不应渲染。"));
+
+    let _ = std::fs::remove_dir_all(storage_dir);
+}
+
+#[tokio::test]
+async fn epub_unlisted_spine_page_stays_independent_and_hidden_from_toc() {
+    let storage_dir = std::env::temp_dir().join(format!(
+        "reader-rust-local-epub-multires-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&storage_dir);
+    let service = LocalEpubBookService::new(&storage_dir);
+    let book = service
+        .import_epub_book("alice", "multi.epub", &multi_resource_fragment_fixture())
+        .await
+        .unwrap();
+    let chapters = service
+        .get_chapter_list("alice", &book.book_url)
+        .await
+        .unwrap();
+
+    assert_eq!(chapters.len(), 3);
+    assert_eq!(chapters[0].title, "第一章 合并中段");
+    assert!(!chapters[0].hidden_from_toc);
+    assert!(chapters[1].hidden_from_toc);
+    assert_eq!(chapters[1].title, "第一章 合并中段");
+    assert_eq!(chapters[2].title, "第二章 后半");
+
+    let first = service
+        .get_content("alice", &chapters[0].url)
+        .await
+        .unwrap();
+    assert!(first.contains("第一章开头。"));
+    assert!(!first.contains("未单列目录的中段。"));
+    assert!(!first.contains("属于上一章的锚点前内容。"));
+    assert!(!first.contains("第二章正文。"));
+
+    let continuation = service
+        .get_content("alice", &chapters[1].url)
+        .await
+        .unwrap();
+    assert!(continuation.contains("未单列目录的中段。"));
+    assert!(!continuation.contains("第一章开头。"));
+
+    let second = service
+        .get_content("alice", &chapters[2].url)
+        .await
+        .unwrap();
+    assert!(second.contains("第二章正文。"));
+    assert!(!second.contains("属于上一章的锚点前内容。"));
+    assert!(!second.contains("未单列目录的中段。"));
+    assert!(!second.contains("未进入 spine 或目录的尾页。"));
+
+    let _ = std::fs::remove_dir_all(storage_dir);
+}
+
+#[tokio::test]
+async fn structural_volume_inherits_opening_range_to_first_child() {
+    let storage_dir = std::env::temp_dir().join(format!(
+        "reader-rust-local-epub-structural-volume-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&storage_dir);
+    let service = LocalEpubBookService::new(&storage_dir);
+    let book = service
+        .import_epub_book("alice", "volume.epub", &structural_volume_fixture())
+        .await
+        .unwrap();
+    let chapters = service
+        .get_chapter_list("alice", &book.book_url)
+        .await
+        .unwrap();
+
+    assert_eq!(chapters.len(), 3);
+    assert!(chapters[0].is_volume);
+    assert!(chapters[0].is_structural_volume);
+    assert!(!chapters[1].is_structural_volume);
+    assert_eq!(chapters[0].title, "第一卷");
+    assert_eq!(
+        service
+            .get_content("alice", &chapters[0].url)
+            .await
+            .unwrap(),
+        ""
+    );
+
+    let first = service
+        .get_content("alice", &chapters[1].url)
+        .await
+        .unwrap();
+    assert!(first.contains("卷首共同开头。"));
+    assert!(first.contains("第一章正文。"));
+    assert!(!first.contains("第二章正文。"));
+
+    let second = service
+        .get_content("alice", &chapters[2].url)
+        .await
+        .unwrap();
+    assert!(second.contains("第二章正文。"));
+    assert!(!second.contains("卷首共同开头。"));
+
+    let _ = std::fs::remove_dir_all(storage_dir);
+}
+
+#[tokio::test]
+async fn epub_spine_order_wins_and_nav_base_is_resolved() {
+    let storage_dir = std::env::temp_dir().join(format!(
+        "reader-rust-local-epub-spine-order-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&storage_dir);
+    let service = LocalEpubBookService::new(&storage_dir);
+    let book = service
+        .import_epub_book("alice", "order.epub", &out_of_order_toc_fixture())
+        .await
+        .unwrap();
+    let chapters = service
+        .get_chapter_list("alice", &book.book_url)
+        .await
+        .unwrap();
+
+    assert_eq!(chapters.len(), 2);
+    assert_eq!(chapters[0].title, "第一章 童年");
+    assert_eq!(chapters[1].title, "第二章 灾难");
+    let first = service
+        .get_content("alice", &chapters[0].url)
+        .await
+        .unwrap();
+    assert!(first.contains("A 正文。"));
+    assert!(!first.contains("B 正文。"));
 
     let _ = std::fs::remove_dir_all(storage_dir);
 }

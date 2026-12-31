@@ -148,6 +148,7 @@ describe('hide-read continuous mode advancement', () => {
         content: `第${index + 1}章正文`,
         html: `第${index + 1}章正文`,
         isVolume: false,
+        isStructuralVolume: false,
       }
     })
 
@@ -179,6 +180,7 @@ describe('hide-read continuous mode advancement', () => {
         content: `第${index + 1}章正文`,
         html: `第${index + 1}章正文`,
         isVolume: false,
+        isStructuralVolume: false,
       }
     })
 
@@ -225,6 +227,7 @@ describe('hide-read continuous mode advancement', () => {
         content: `第${index + 1}章正文`,
         html: `第${index + 1}章正文`,
         isVolume: false,
+        isStructuralVolume: false,
       }
     })
 

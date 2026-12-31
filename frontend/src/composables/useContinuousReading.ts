@@ -32,6 +32,7 @@ export interface ContinuousChapterItem {
    * 同一行带出来）。
    */
   isVolume: boolean
+  isStructuralVolume: boolean
 }
 
 export function useContinuousReading(
@@ -214,6 +215,7 @@ export function useContinuousReading(
       content: chapterContent,
       html: renderChapterHtml(chapterContent),
       isVolume: Boolean(chapter.isVolume),
+      isStructuralVolume: Boolean(chapter.isStructuralVolume),
     } satisfies ContinuousChapterItem
   }
 

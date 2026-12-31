@@ -3,6 +3,7 @@ use crate::model::{book::Book, book_chapter::BookChapter};
 use quick_xml::events::{attributes::Attribute, BytesStart, Event};
 use quick_xml::Reader;
 use regex::Regex;
+use scraper::{ElementRef, Html, Node};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -29,14 +30,8 @@ const MAX_EPUB_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 /// 无 `<link>` 章节使用的通用图片样式在 `styles/` 下的文件名。
 const IMAGE_BASE_FILE: &str = "__image-base.css";
 
-/// 解析产物的版本号。读取索引时版本低于它就用 `original.epub` 就地重建。
-///
-/// 只靠"`stylesheets` 是否为空"判断是不够的: 解析规则后续再有改进(例如字数
-/// 统计修正), 已经重建过一次的书不会再触发, 旧结果会被永久保留。
-/// 1 = 清洗 XHTML 但不保留原书样式; 2 = 保留作用域化 CSS、SVG 封面、修正字数;
-/// 3 = 正文改为按需解压(导入不再逐章生成 HTML); 4 = 不再保留原书 font-family,
-/// 字体交给阅读器设置; 5 = 正则标题/作者; 6 = 保留定义列表 dl/dt/dd(issue #57).
-const CURRENT_EPUB_ENGINE_VERSION: u32 = 6;
+/// 解析规则版本；旧索引会用 `original.epub` 自动重建。
+const CURRENT_EPUB_ENGINE_VERSION: u32 = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,14 +39,29 @@ struct StoredEpubChapter {
     title: String,
     url: String,
     index: i32,
-    /// 该章在 `original.epub` 里的路径(v3 起)。正文不再预先落盘, 翻到这一章时才解压。
-    ///
-    /// `default` 是为了读得进 v2 及更早的索引: 那些章节只有 `file_name`。
+    /// 章节在 EPUB 内的源路径；旧索引可能为空。
     #[serde(default)]
     path: String,
     /// v2 及更早版本落盘的章节文件名。只在没有 `path`(无法从 zip 取) 时兜底。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     file_name: Option<String>,
+    /// 起始锚点；空值表示文档开头。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_fragment: Option<String>,
+    /// 下一阅读章节的源路径。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end_path: Option<String>,
+    /// 下一阅读章节的起始锚点。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end_fragment: Option<String>,
+    #[serde(default)]
+    is_volume: bool,
+    #[serde(default)]
+    toc_level: i32,
+    #[serde(default)]
+    hidden_from_toc: bool,
+    #[serde(default)]
+    is_structural_volume: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +77,9 @@ struct StoredEpubIndex {
     book_url: String,
     name: String,
     author: String,
+    /// OPF 简介，仅保留纯文本。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    intro: Option<String>,
     file_name: String,
     byte_len: usize,
     /// 正文字数。正文改为按需解压后导入阶段不再统计, 因此通常为 0(表示未知)。
@@ -74,6 +87,9 @@ struct StoredEpubIndex {
     char_len: usize,
     cover_url: Option<String>,
     chapters: Vec<StoredEpubChapter>,
+    /// 可读取的 XHTML 顺序。
+    #[serde(default)]
+    content_paths: Vec<String>,
     assets: Vec<StoredEpubAsset>,
     /// 生成这份索引时的解析器版本; 旧索引缺少该字段时按 0 处理并触发重建。
     #[serde(default)]
@@ -91,8 +107,10 @@ struct EpubManifestItem {
 struct EpubPackage {
     title: Option<String>,
     author: Option<String>,
+    description: Option<String>,
     manifest: HashMap<String, EpubManifestItem>,
-    spine: Vec<String>,
+    manifest_order: Vec<String>,
+    spine: Vec<EpubSpineItem>,
     cover_id: Option<String>,
     nav_id: Option<String>,
     ncx_id: Option<String>,
@@ -103,9 +121,27 @@ struct EpubPackage {
     image_items: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+struct EpubSpineItem {
+    idref: String,
+    linear: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 struct NavPointState {
     label: String,
+    href: Option<String>,
+    capture_label: bool,
+    saw_label: bool,
+    children: Vec<EpubTocEntry>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct EpubTocEntry {
+    title: String,
+    path: Option<String>,
+    fragment: Option<String>,
+    children: Vec<EpubTocEntry>,
 }
 
 #[derive(Debug, Clone)]
@@ -118,31 +154,21 @@ pub struct LocalEpubAsset {
 /// 章节读取是同步解压(毫秒级), 持锁期间不 await。
 type EpubArchiveHandle = Arc<tokio::sync::Mutex<zip::ZipArchive<File>>>;
 
-/// 同时缓存的已打开 epub 数量上限; 超出后淘汰一个。
-///
-/// 被淘汰条目的文件句柄不会立刻关闭 —— 若有正在进行的章节读取仍持有 `Arc`,
-/// 要等那次读取结束、引用释放后才关。
+
 const EPUB_ARCHIVE_CACHE_LIMIT: usize = 4;
+const EPUB_RENDERED_CACHE_LIMIT: usize = 8;
 
 #[derive(Clone)]
 pub struct LocalEpubBookService {
     storage_dir: PathBuf,
-    /// 串行化"就地重建索引"。同一本旧书被并发读取时(目录 + 正文 + 封面会各自
-    /// 读一次 manifest), 没有它就会重复全量解包。
-    ///
-    /// 注意它只互斥重建者之间: 读取路径为了不阻塞并不加锁, 因此重建写入必须走
-    /// `write_file_atomic`(见该函数), 否则并发读会拿到半截 manifest。
+
     rebuild_lock: Arc<tokio::sync::Mutex<()>>,
-    /// 按 book_url 缓存的已打开 zip。正文改为按需解压后, 每次翻章都要从
-    /// `original.epub` 取一个条目; 若每次重新打开, 光解析 1800 多个条目的中央
-    /// 目录就要上百毫秒 —— 缓存句柄后单章读取回到毫秒级。
+
     archives: Arc<tokio::sync::Mutex<HashMap<String, EpubArchiveHandle>>>,
-    /// 已解析的 `manifest.json`。
-    ///
-    /// 每次翻章都要按章号查路径, 而 manifest 含全书章节 + assets 清单(上千条目,
-    /// 几百 KB JSON)。逐次读文件 + 反序列化会让本地书换章多出几十毫秒 ——
-    /// 正是"本地书翻页应该无感"被打断的那部分。import / rebuild / 删书时失效。
+
     indexes: Arc<tokio::sync::Mutex<HashMap<String, Arc<StoredEpubIndex>>>>,
+    /// 已渲染正文缓存，键为 `bookUrl#index`。
+    rendered_chapters: Arc<tokio::sync::Mutex<HashMap<String, Arc<String>>>>,
 }
 
 /// 同时缓存的本地 EPUB 目录数量上限。
@@ -167,6 +193,7 @@ impl LocalEpubBookService {
             rebuild_lock: Arc::new(tokio::sync::Mutex::new(())),
             archives: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             indexes: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            rendered_chapters: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -208,6 +235,24 @@ impl LocalEpubBookService {
         self.archives.lock().await.remove(book_url);
     }
 
+    async fn invalidate_rendered_chapters(&self, book_url: &str) {
+        let prefix = format!("{book_url}#");
+        self.rendered_chapters
+            .lock()
+            .await
+            .retain(|key, _| !key.starts_with(&prefix));
+    }
+
+    async fn cache_rendered_chapter(&self, key: String, content: String) {
+        let mut cache = self.rendered_chapters.lock().await;
+        if cache.len() >= EPUB_RENDERED_CACHE_LIMIT && !cache.contains_key(&key) {
+            if let Some(evicted) = cache.keys().next().cloned() {
+                cache.remove(&evicted);
+            }
+        }
+        cache.insert(key, Arc::new(content));
+    }
+
     /// 释放闲置的 EPUB zip 句柄与目录索引内存缓存（下次翻章按需重读）。
     pub async fn trim_caches(&self) {
         {
@@ -220,6 +265,7 @@ impl LocalEpubBookService {
             indexes.clear();
             indexes.shrink_to_fit();
         }
+        self.rendered_chapters.lock().await.clear();
     }
 
     /// 从 `original.epub` 解压一章的 XHTML。正文不预先落盘, 因此这一步是导入之后
@@ -338,6 +384,7 @@ impl LocalEpubBookService {
             // 同一本书重新导入会复用同一个 book_url, 必须先丢掉旧句柄与旧目录缓存。
             self.invalidate_archive(book_url).await;
             self.invalidate_index(user_ns, book_url).await;
+            self.invalidate_rendered_chapters(book_url).await;
             fs::remove_dir_all(book_dir)
                 .await
                 .map_err(|e| AppError::Internal(e.into()))?;
@@ -379,15 +426,22 @@ impl LocalEpubBookService {
         let EpubExtract {
             package,
             files,
-            title_map,
+            toc,
         } = extract;
 
         // 图片按需解压，索引只记录资源清单。
         let asset_paths = collect_asset_paths(&package, &files);
         let stored_assets = collect_stored_assets(&asset_paths);
+        let content_paths = epub_reading_paths(&package, &toc);
         write_stylesheets(book_dir, &files, &package, book_url, &asset_paths).await?;
 
-        let chapters = build_chapter_list(&files, &package, book_url, &title_map)?;
+        let chapters = build_chapter_list_epubcore(
+            &files,
+            &package,
+            book_url,
+            &toc,
+            &content_paths,
+        )?;
         let cover_url = resolve_cover_path(&package)
             .filter(|path| asset_paths.contains(path))
             .map(|path| build_asset_url(book_url, &path));
@@ -405,12 +459,14 @@ impl LocalEpubBookService {
             book_url: book_url.to_string(),
             name,
             author,
+            intro: package.description.clone(),
             file_name,
             byte_len,
             // 正文按需解压, 导入阶段不再统计字数(0 表示未知)。
             char_len: 0,
             cover_url,
             chapters,
+            content_paths,
             assets: stored_assets,
             engine_version: CURRENT_EPUB_ENGINE_VERSION,
         };
@@ -438,6 +494,10 @@ impl LocalEpubBookService {
                 title: chapter.title.clone(),
                 url: chapter.url.clone(),
                 index: chapter.index,
+                is_volume: chapter.is_volume,
+                toc_level: chapter.toc_level,
+                hidden_from_toc: chapter.hidden_from_toc,
+                is_structural_volume: chapter.is_structural_volume,
                 ..BookChapter::default()
             })
             .collect())
@@ -445,6 +505,10 @@ impl LocalEpubBookService {
 
     pub async fn get_content(&self, user_ns: &str, chapter_url: &str) -> Result<String, AppError> {
         let (book_url, requested_index) = parse_chapter_url(chapter_url)?;
+        let cache_key = format!("{book_url}#{requested_index}");
+        if let Some(hit) = self.rendered_chapters.lock().await.get(&cache_key) {
+            return Ok((**hit).clone());
+        }
         let index = self.read_index(user_ns, &book_url).await?;
         let chapter = index
             .chapters
@@ -456,6 +520,9 @@ impl LocalEpubBookService {
         // 返回即可。再清洗一遍会把里面已改写成绝对地址的 `<img src>` 当成非法
         // 相对路径丢掉, 插图全部消失。
         if chapter.path.is_empty() {
+            if chapter.is_volume {
+                return Ok(String::new());
+            }
             let Some(file_name) = chapter.file_name.as_deref() else {
                 return Err(AppError::BadRequest("章节不存在".to_string()));
             };
@@ -463,25 +530,54 @@ impl LocalEpubBookService {
                 .await
                 .map_err(map_local_epub_read_error);
         }
-        // 正文按需解压 + 清洗 + 注入样式: 这几步以前在导入时对每一章做一遍,
-        // 现在只对用户真正翻到的这一章做。
-        let html = self
-            .read_chapter_html(&book_url, &book_dir, &chapter.path)
-            .await?;
         let asset_paths = index
             .assets
             .iter()
             .map(|asset| asset.path.clone())
             .collect::<HashSet<_>>();
-        let sanitized = sanitize_chapter_html(&html, &chapter.path, &book_url, &asset_paths);
-        let stripped = strip_leading_duplicate_title(&sanitized.html, &chapter.title);
-        let css = load_chapter_styles(&book_dir, &sanitized.stylesheet_hrefs, &chapter.path).await;
-        if css.trim().is_empty() {
-            return Ok(stripped);
+        let link_targets = build_epub_link_targets(&index);
+        let mut body = String::new();
+        let mut stylesheet_paths = Vec::new();
+        let mut inline_css = String::new();
+        for slice in chapter_source_slices(&index, chapter) {
+            let html = self
+                .read_chapter_html(&book_url, &book_dir, &slice.path)
+                .await?;
+            let html = cut_html_fragments(
+                &html,
+                slice.start_fragment.as_deref(),
+                slice.end_fragment.as_deref(),
+            );
+            inline_css.push_str(&extract_scoped_inline_css(
+                &html,
+                &slice.path,
+                &book_url,
+                &asset_paths,
+            ));
+            let sanitized = sanitize_chapter_html(
+                &html,
+                &slice.path,
+                &book_url,
+                &asset_paths,
+                &link_targets,
+            );
+            body.push_str(&sanitized.html);
+            stylesheet_paths.extend(sanitized.stylesheet_paths);
         }
-        Ok(format!(
-            "<div class=\"{CHAPTER_SCOPE_CLASS}\"><style>{css}</style>{stripped}</div>"
-        ))
+        stylesheet_paths.sort();
+        stylesheet_paths.dedup();
+        let stripped = strip_leading_duplicate_title(&body, &chapter.title);
+        let mut css = load_chapter_styles(&book_dir, &stylesheet_paths).await;
+        css.push_str(&inline_css);
+        let output = if css.trim().is_empty() {
+            stripped
+        } else {
+            format!(
+                "<div class=\"{CHAPTER_SCOPE_CLASS}\"><style>{css}</style>{stripped}</div>"
+            )
+        };
+        self.cache_rendered_chapter(cache_key, output.clone()).await;
+        Ok(output)
     }
 
     pub async fn get_asset(
@@ -532,6 +628,7 @@ impl LocalEpubBookService {
         // 先丢缓存句柄: 否则 Windows 上目录会因文件被占用而删不掉。
         self.invalidate_archive(book_url).await;
         self.invalidate_index(user_ns, book_url).await;
+        self.invalidate_rendered_chapters(book_url).await;
         let book_dir = self.book_dir(user_ns, book_url)?;
         match fs::remove_dir_all(book_dir).await {
             Ok(()) => Ok(true),
@@ -639,6 +736,7 @@ impl LocalEpubBookService {
         // 这份索引已换代, 重新打开最省心)。清单同理: 章节路径可能变了。
         self.invalidate_archive(&rebuilt.book_url).await;
         self.invalidate_index_by_url(book_url).await;
+        self.invalidate_rendered_chapters(book_url).await;
         if let Err(err) = write_file_atomic(&marker, b"").await {
             tracing::debug!("clear epub rebuild marker failed: {err:?}");
         }
@@ -717,64 +815,559 @@ fn extract_asset_from_epub(book_dir: &Path, path: &str) -> Result<Vec<u8>, AppEr
         .ok_or_else(|| AppError::BadRequest("EPUB 资源不存在".to_string()))
 }
 
-/// 按 spine 顺序建立章节索引。
-///
-/// 这里**不生成章节正文**, 只记下每章在 `original.epub` 里的路径; 正文由
-/// `read_chapter_html` 在翻到那一章时解压。标题优先取目录(nav/ncx), 没有目录
-/// 的书用导入时读到的章节开头片段提取。
-fn build_chapter_list(
+fn title_from_html_snippet(
     files: &HashMap<String, Vec<u8>>,
-    package: &EpubPackage,
+    path: &str,
+) -> Option<String> {
+    files
+        .get(path)
+        .and_then(|raw| extract_html_title(&decode_utf8_lossy(raw)))
+}
+
+fn push_toc_chapters(
+    entries: &[EpubTocEntry],
+    level: i32,
+    files: &HashMap<String, Vec<u8>>,
+    content_paths: &[String],
     book_url: &str,
-    title_map: &HashMap<String, String>,
-) -> Result<Vec<StoredEpubChapter>, AppError> {
-    let mut chapters = Vec::new();
-    let mut seen_chapter_paths = HashSet::new();
-    for idref in &package.spine {
-        let Some(item) = package.manifest.get(idref) else {
-            continue;
-        };
-        if !is_html_media_type(&item.media_type) || !seen_chapter_paths.insert(item.path.clone()) {
-            continue;
-        }
-        let toc_title = title_map
-            .get(&item.path)
-            .map(|value| value.trim())
-            .filter(|value| is_meaningful_epub_title(value));
-        let title = toc_title
-            .map(str::to_string)
-            .or_else(|| {
-                files
-                    .get(&item.path)
-                    .and_then(|raw| extract_html_title(&decode_utf8_lossy(raw)))
-            })
-            .unwrap_or_else(|| format!("第 {} 章", chapters.len() + 1));
+    chapters: &mut Vec<StoredEpubChapter>,
+) {
+    let content_set = content_paths.iter().collect::<HashSet<_>>();
+    for entry in entries {
+        let source_path = entry
+            .path
+            .as_ref()
+            .filter(|path| content_set.contains(path));
+        let is_volume = !entry.children.is_empty() || source_path.is_none();
         let index = chapters.len();
+        let title = entry.title.trim().to_string();
+        let title = if is_meaningful_epub_title(&title) {
+            title
+        } else {
+            source_path
+                .and_then(|path| title_from_html_snippet(files, path))
+                .unwrap_or_else(|| {
+                    if is_volume {
+                        "未命名卷".to_string()
+                    } else {
+                        format!("第 {} 章", index + 1)
+                    }
+                })
+        };
         chapters.push(StoredEpubChapter {
             title,
             url: build_epub_chapter_url(book_url, index),
             index: index as i32,
-            path: item.path.clone(),
+            path: source_path.cloned().unwrap_or_default(),
             file_name: None,
+            start_fragment: source_path.and(entry.fragment.clone()),
+            end_path: None,
+            end_fragment: None,
+            is_volume,
+            toc_level: level,
+            hidden_from_toc: false,
+            is_structural_volume: false,
         });
+        if !entry.children.is_empty() {
+            push_toc_chapters(
+                &entry.children,
+                level + 1,
+                files,
+                content_paths,
+                book_url,
+                chapters,
+            );
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct EpubTocChapterCandidate {
+    spine_order: usize,
+    toc_order: usize,
+    path: Option<String>,
+    chapter: StoredEpubChapter,
+}
+
+#[derive(Debug, Clone)]
+struct EpubLogicalOwner {
+    spine_order: usize,
+    toc_order: usize,
+    title: String,
+    toc_level: i32,
+}
+
+fn is_navigation_path(package: &EpubPackage, path: &str) -> bool {
+    let configured = [package.nav_id.as_deref(), package.ncx_id.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|id| package.manifest.get(id))
+        .any(|item| item.path == path);
+    if configured {
+        return true;
+    }
+    matches!(
+        path.rsplit('/')
+            .next()
+            .unwrap_or(path)
+            .to_ascii_lowercase()
+            .as_str(),
+        "nav.xhtml" | "toc.xhtml" | "toc.html" | "toc.htm"
+    )
+}
+
+fn readable_spine_paths(package: &EpubPackage) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    for spine in &package.spine {
+        if !spine.linear {
+            continue;
+        }
+        let Some(item) = package.manifest.get(&spine.idref) else {
+            continue;
+        };
+        if !is_html_media_type(&item.media_type)
+            || is_navigation_path(package, &item.path)
+            || !seen.insert(item.path.clone())
+        {
+            continue;
+        }
+        paths.push(item.path.clone());
+    }
+    paths
+}
+
+fn epub_reading_paths(package: &EpubPackage, toc: &[EpubTocEntry]) -> Vec<String> {
+    let mut paths = readable_spine_paths(package);
+    let mut seen = paths.iter().cloned().collect::<HashSet<_>>();
+    fn append_toc_paths(
+        entries: &[EpubTocEntry],
+        package: &EpubPackage,
+        seen: &mut HashSet<String>,
+        paths: &mut Vec<String>,
+    ) {
+        for entry in entries {
+            if let Some(path) = &entry.path {
+                if package
+                    .manifest
+                    .values()
+                    .any(|item| {
+                        &item.path == path
+                            && is_html_media_type(&item.media_type)
+                            && !is_navigation_path(package, path)
+                    })
+                    && seen.insert(path.clone())
+                {
+                    paths.push(path.clone());
+                }
+            }
+            append_toc_paths(&entry.children, package, seen, paths);
+        }
+    }
+    append_toc_paths(toc, package, &mut seen, &mut paths);
+    paths
+}
+
+fn collect_epub_toc_candidates(
+    entries: &[EpubTocEntry],
+    level: i32,
+    spine_order: &HashMap<String, usize>,
+    toc_counter: &mut usize,
+    output: &mut Vec<EpubTocChapterCandidate>,
+) -> Option<usize> {
+    let mut first = None;
+    for entry in entries {
+        if let Some(order) = collect_epub_toc_candidate(
+            entry,
+            level,
+            spine_order,
+            toc_counter,
+            output,
+        ) {
+            first = Some(first.map(|known: usize| known.min(order)).unwrap_or(order));
+        }
+    }
+    first
+}
+
+fn collect_epub_toc_candidate(
+    entry: &EpubTocEntry,
+    level: i32,
+    spine_order: &HashMap<String, usize>,
+    toc_counter: &mut usize,
+    output: &mut Vec<EpubTocChapterCandidate>,
+) -> Option<usize> {
+    let mut child_first_order: Option<usize> = None;
+    let toc_order = *toc_counter;
+    *toc_counter += 1;
+    for entry in &entry.children {
+        if let Some(order) = collect_epub_toc_candidate(
+            entry,
+            level + 1,
+            spine_order,
+            toc_counter,
+            output,
+        ) {
+            child_first_order = Some(
+                child_first_order
+                    .map(|known| known.min(order))
+                    .unwrap_or(order),
+            );
+        }
     }
 
+    let href_order = entry
+        .path
+        .as_ref()
+        .and_then(|path| spine_order.get(path).copied());
+    let placement = href_order.or(child_first_order);
+    let title = entry.title.trim();
+    if let Some(spine_order) = placement {
+        if !title.is_empty() {
+            let path = href_order.and(entry.path.clone());
+            output.push(EpubTocChapterCandidate {
+                spine_order,
+                toc_order,
+                path: path.clone(),
+                chapter: StoredEpubChapter {
+                    title: title.to_string(),
+                    url: String::new(),
+                    index: 0,
+                    path: path.unwrap_or_default(),
+                    file_name: None,
+                    start_fragment: href_order.and(entry.fragment.clone()),
+                    end_path: None,
+                    end_fragment: None,
+                    is_volume: !entry.children.is_empty(),
+                    toc_level: level,
+                    hidden_from_toc: false,
+                    is_structural_volume: false,
+                },
+            });
+        }
+    }
+    placement
+}
+
+fn normalize_epub_chapters(chapters: &mut Vec<StoredEpubChapter>, book_url: &str) {
+    let count = chapters.len();
+    let mut next_raw = vec![None; count];
+    let mut next = None;
+    for index in (0..count).rev() {
+        next_raw[index] = next;
+        if !chapters[index].path.is_empty() {
+            next = Some(index);
+        }
+    }
+    let mut structural = vec![false; count];
+    for index in 0..count {
+        let Some(next_index) = next_raw[index] else {
+            continue;
+        };
+        structural[index] = chapters[index].is_volume
+            && chapters[index].path == chapters[next_index].path;
+    }
+    let mut inherited_start = HashMap::<usize, Option<String>>::new();
+    for (index, is_structural) in structural.iter().copied().enumerate() {
+        if !is_structural {
+            continue;
+        }
+        if let Some(next_index) = next_raw[index] {
+            inherited_start
+                .entry(next_index)
+                .or_insert_with(|| chapters[index].start_fragment.clone());
+        }
+    }
+    let mut next_effective = vec![None; count];
+    let mut effective = None;
+    for index in (0..count).rev() {
+        next_effective[index] = effective;
+        if !chapters[index].path.is_empty() && !structural[index] {
+            effective = Some(index);
+        }
+    }
+    for index in 0..count {
+        let is_structural = structural[index];
+        chapters[index].is_structural_volume =
+            chapters[index].is_volume && (is_structural || chapters[index].path.is_empty());
+        if is_structural {
+            chapters[index].path.clear();
+            chapters[index].start_fragment = None;
+        } else if let Some(start) = inherited_start.remove(&index) {
+            chapters[index].start_fragment = start;
+        }
+        let next_index = next_effective[index];
+        if chapters[index].path.is_empty() {
+            chapters[index].end_path = None;
+            chapters[index].end_fragment = None;
+        } else if let Some(next_index) = next_index {
+            let same_resource = chapters[index].path == chapters[next_index].path;
+            chapters[index].end_path = Some(chapters[next_index].path.clone());
+            chapters[index].end_fragment = same_resource
+                .then(|| chapters[next_index].start_fragment.clone())
+                .flatten();
+        } else {
+            chapters[index].end_path = Some(chapters[index].path.clone());
+            chapters[index].end_fragment = None;
+        }
+        chapters[index].index = index as i32;
+        chapters[index].url = build_epub_chapter_url(book_url, index);
+    }
+}
+
+/// 按新版 epubcore 规则从 spine 建章：目录只负责命名和切分，不改变物理阅读顺序。
+fn build_chapter_list_epubcore(
+    files: &HashMap<String, Vec<u8>>,
+    package: &EpubPackage,
+    book_url: &str,
+    toc: &[EpubTocEntry],
+    content_paths: &[String],
+) -> Result<Vec<StoredEpubChapter>, AppError> {
+    let spine_paths = readable_spine_paths(package);
+    if spine_paths.is_empty() {
+        let mut chapters = Vec::new();
+        push_toc_chapters(
+            toc,
+            0,
+            files,
+            content_paths,
+            book_url,
+            &mut chapters,
+        );
+        normalize_epub_chapters(&mut chapters, book_url);
+        return if chapters.is_empty() {
+            Err(AppError::BadRequest("EPUB 未找到可阅读章节".to_string()))
+        } else {
+            Ok(chapters)
+        };
+    }
+    let spine_order = spine_paths
+        .iter()
+        .enumerate()
+        .map(|(order, path)| (path.clone(), order))
+        .collect::<HashMap<_, _>>();
+    let mut toc_counter = 0usize;
+    let mut candidates = Vec::new();
+    collect_epub_toc_candidates(
+        toc,
+        0,
+        &spine_order,
+        &mut toc_counter,
+        &mut candidates,
+    );
+    candidates.sort_by_key(|entry| (entry.spine_order, entry.toc_order));
+    let owners = candidates
+        .iter()
+        .filter(|entry| entry.path.is_some())
+        .map(|entry| EpubLogicalOwner {
+            spine_order: entry.spine_order,
+            toc_order: entry.toc_order,
+            title: entry.chapter.title.clone(),
+            toc_level: entry.chapter.toc_level,
+        })
+        .collect::<Vec<_>>();
+
+    let mut chapters = Vec::new();
+    let mut added_keys = HashSet::new();
+    for (order, spine_path) in spine_paths.iter().enumerate() {
+        let entries = candidates
+            .iter()
+            .filter(|entry| entry.spine_order == order)
+            .collect::<Vec<_>>();
+        let mut has_spine_content = false;
+        for entry in entries {
+            let key = entry
+                .path
+                .as_ref()
+                .map(|path| {
+                    format!(
+                        "{}#{}",
+                        path,
+                        entry.chapter.start_fragment.as_deref().unwrap_or_default()
+                    )
+                })
+                .unwrap_or_else(|| format!("skip:{}", entry.toc_order));
+            if !added_keys.insert(key) {
+                continue;
+            }
+            if entry.path.as_deref() == Some(spine_path.as_str()) {
+                has_spine_content = true;
+            }
+            chapters.push(entry.chapter.clone());
+        }
+        if has_spine_content {
+            continue;
+        }
+        let owner = owners
+            .iter()
+            .filter(|owner| owner.spine_order <= order)
+            .max_by_key(|owner| (owner.spine_order, owner.toc_order));
+        let fallback_title =
+            title_from_html_snippet(files, spine_path).unwrap_or_else(|| {
+                format!("Chapter {}", order + 1)
+            });
+        chapters.push(StoredEpubChapter {
+            title: owner
+                .map(|owner| owner.title.clone())
+                .unwrap_or(fallback_title),
+            url: String::new(),
+            index: 0,
+            path: spine_path.clone(),
+            file_name: None,
+            start_fragment: None,
+            end_path: None,
+            end_fragment: None,
+            is_volume: false,
+            toc_level: owner.map(|owner| owner.toc_level).unwrap_or(0),
+            hidden_from_toc: owner.is_some(),
+            is_structural_volume: false,
+        });
+    }
+    normalize_epub_chapters(&mut chapters, book_url);
     if chapters.is_empty() {
         return Err(AppError::BadRequest("EPUB 未找到可阅读章节".to_string()));
     }
     Ok(chapters)
 }
 
-/// 读取本章引用到的、已落盘的作用域化样式; 没有 `<link>` 的章节退回通用图片样式。
-async fn load_chapter_styles(book_dir: &Path, hrefs: &[String], chapter_path: &str) -> String {
-    let styles_dir = book_dir.join("styles");
-    let base = parent_zip_dir(chapter_path);
-    let mut css = String::new();
-    for href in hrefs {
-        let Some(path) = join_zip_path(&base, href) else {
+#[derive(Debug)]
+struct ChapterSourceSlice {
+    path: String,
+    start_fragment: Option<String>,
+    end_fragment: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct EpubLinkTarget {
+    chapter_index: i32,
+    chapter_url: String,
+    anchor: Option<String>,
+}
+
+/// 源路径及锚点到内部章节地址的映射。
+type EpubLinkTargets = HashMap<String, EpubLinkTarget>;
+
+fn build_epub_link_targets(index: &StoredEpubIndex) -> EpubLinkTargets {
+    let mut targets = EpubLinkTargets::new();
+    for chapter in &index.chapters {
+        if chapter.path.is_empty() {
             continue;
+        }
+        let target = EpubLinkTarget {
+            chapter_index: chapter.index,
+            chapter_url: chapter.url.clone(),
+            anchor: None,
         };
-        let Ok(target) = safe_child_path(&styles_dir, &path) else {
+        targets
+            .entry(chapter.path.clone())
+            .or_insert_with(|| target.clone());
+        if let Some(fragment) = &chapter.start_fragment {
+            targets.insert(
+                format!("{}#{fragment}", chapter.path),
+                target,
+            );
+        }
+    }
+    targets
+}
+
+fn resolve_epub_link_target(
+    resource_path: &str,
+    raw_href: &str,
+    targets: &EpubLinkTargets,
+) -> Option<EpubLinkTarget> {
+    let href = raw_href.trim();
+    if href.is_empty()
+        || href.starts_with("http:")
+        || href.starts_with("https:")
+        || href.starts_with("mailto:")
+        || href.starts_with("tel:")
+        || href.starts_with("data:")
+        || href.starts_with("javascript:")
+    {
+        return None;
+    }
+    let (href_path, raw_fragment) = href.split_once('#').unwrap_or((href, ""));
+    let resource_path_without_query = href_path
+        .split('?')
+        .next()
+        .unwrap_or(href_path);
+    let target_path = if resource_path_without_query.is_empty() {
+        resource_path.to_string()
+    } else {
+        join_zip_path(&parent_zip_dir(resource_path), resource_path_without_query)?
+    };
+    let fragment = (!raw_fragment.trim().is_empty()).then(|| {
+        urlencoding::decode(raw_fragment)
+            .map(Cow::into_owned)
+            .unwrap_or_else(|_| raw_fragment.to_string())
+    });
+    if let Some(fragment) = fragment.as_deref() {
+        if let Some(exact) = targets.get(&format!("{target_path}#{fragment}")) {
+            return Some(exact.clone());
+        }
+    }
+    let mut target = targets.get(&target_path)?.clone();
+    target.anchor = fragment;
+    Some(target)
+}
+
+/// 把章节转换成要读取的 XHTML 片段；同资源按锚点切分，跨资源不拼接后续页。
+fn chapter_source_slices(
+    index: &StoredEpubIndex,
+    chapter: &StoredEpubChapter,
+) -> Vec<ChapterSourceSlice> {
+    let fallback_paths = vec![chapter.path.clone()];
+    let content_paths = if index.content_paths.is_empty() {
+        &fallback_paths
+    } else {
+        &index.content_paths
+    };
+    let start_index = content_paths
+        .iter()
+        .position(|path| path == &chapter.path)
+        .unwrap_or(0);
+    let mut slices = Vec::new();
+    for (offset, path) in content_paths[start_index..].iter().enumerate() {
+        let same_start = offset == 0;
+        let reaches_end = chapter.end_path.as_deref() == Some(path.as_str());
+        let end_fragment = reaches_end
+            .then(|| chapter.end_fragment.clone())
+            .flatten();
+        if reaches_end && end_fragment.is_none() {
+            break;
+        }
+        slices.push(ChapterSourceSlice {
+            path: path.clone(),
+            start_fragment: same_start
+                .then(|| chapter.start_fragment.clone())
+                .flatten(),
+            end_fragment,
+        });
+        if reaches_end || chapter.end_path.is_none() {
+            break;
+        }
+    }
+    if slices.is_empty() {
+        slices.push(ChapterSourceSlice {
+            path: chapter.path.clone(),
+            start_fragment: chapter.start_fragment.clone(),
+            end_fragment: chapter
+                .end_path
+                .as_deref()
+                .filter(|path| *path == chapter.path)
+                .and_then(|_| chapter.end_fragment.clone()),
+        });
+    }
+    slices
+}
+
+/// 读取本章引用到的、已落盘的作用域化样式; 没有 `<link>` 的章节退回通用图片样式。
+async fn load_chapter_styles(book_dir: &Path, stylesheet_paths: &[String]) -> String {
+    let styles_dir = book_dir.join("styles");
+    let mut css = String::new();
+    for path in stylesheet_paths {
+        let Ok(target) = safe_child_path(&styles_dir, path) else {
             continue;
         };
         if let Ok(text) = fs::read_to_string(&target).await {
@@ -855,14 +1448,16 @@ async fn rebuild_from_dir(dir: &Path, fallback: &StoredEpubIndex) -> Result<Stor
     let EpubExtract {
         package,
         files,
-        title_map,
+        toc,
     } = extract;
 
     let asset_paths = collect_asset_paths(&package, &files);
     let stored_assets = collect_stored_assets(&asset_paths);
+    let content_paths = epub_reading_paths(&package, &toc);
     write_stylesheets(dir, &files, &package, &book_url, &asset_paths).await?;
 
-    let chapters = build_chapter_list(&files, &package, &book_url, &title_map)?;
+    let chapters =
+        build_chapter_list_epubcore(&files, &package, &book_url, &toc, &content_paths)?;
     // 新索引已经建好, 旧版本的逐章 HTML 才可以清(它只由本服务生成)。放在最后
     // 是因为中途失败要回退到旧索引, 那时这些文件还得能用。
     let legacy_chapters = dir.join("chapters");
@@ -886,11 +1481,13 @@ async fn rebuild_from_dir(dir: &Path, fallback: &StoredEpubIndex) -> Result<Stor
             .author
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| fallback.author.clone()),
+        intro: package.description.or_else(|| fallback.intro.clone()),
         file_name: fallback.file_name.clone(),
         byte_len,
         char_len: 0,
         cover_url,
         chapters,
+        content_paths,
         assets: stored_assets,
         engine_version: CURRENT_EPUB_ENGINE_VERSION,
     })
@@ -941,7 +1538,7 @@ fn book_name_from_epub_file_name(file_name: &str) -> String {
 struct EpubExtract {
     package: EpubPackage,
     files: HashMap<String, Vec<u8>>,
-    title_map: HashMap<String, String>,
+    toc: Vec<EpubTocEntry>,
 }
 
 /// 同步抽取: 只解压导入必须的那几个条目。调用方放进 blocking 池执行。
@@ -977,20 +1574,21 @@ fn extract_epub(epub_path: &Path) -> Result<EpubExtract, AppError> {
         }
     }
 
-    let mut title_map = load_title_map(&files, &package);
+    let toc = load_toc(&files, &package);
+    let titled_paths = collect_toc_resource_paths(&toc);
 
     // 目录里没有标题的章节(封面页、版权页这类常被 nav/ncx 漏掉)要回退到从正文
     // 提取标题; 完全没目录的书则每章都要。两种都只读章节开头一小段, 部分解压。
     let mut head_paths: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
-    for idref in &package.spine {
-        let Some(item) = package.manifest.get(idref) else {
+    for spine in &package.spine {
+        let Some(item) = package.manifest.get(&spine.idref) else {
             continue;
         };
         if !is_html_media_type(&item.media_type) || !seen.insert(item.path.clone()) {
             continue;
         }
-        if title_map.contains_key(&item.path) || files.contains_key(&item.path) {
+        if titled_paths.contains(&item.path) || files.contains_key(&item.path) {
             continue;
         }
         head_paths.push(item.path.clone());
@@ -1000,13 +1598,10 @@ fn extract_epub(epub_path: &Path) -> Result<EpubExtract, AppError> {
             files.insert(path, head);
         }
     }
-    // 标题仍由 `build_chapter_list` 从这些片段里提取, 这里不预填 title_map。
-    title_map.shrink_to_fit();
-
     Ok(EpubExtract {
         package,
         files,
-        title_map,
+        toc,
     })
 }
 
@@ -1131,7 +1726,7 @@ fn parse_opf(xml: &str, opf_base: &str) -> Result<EpubPackage, AppError> {
             Ok(Event::Start(e)) => {
                 let tag = local_name(e.name().as_ref());
                 match tag.as_str() {
-                    "title" | "creator" => current_meta = Some(tag),
+                    "title" | "creator" | "description" => current_meta = Some(tag),
                     "item" | "itemref" | "meta" => parse_opf_element(&mut package, &e, opf_base),
                     _ => {}
                 }
@@ -1146,6 +1741,14 @@ fn parse_opf(xml: &str, opf_base: &str) -> Result<EpubPackage, AppError> {
                         match kind {
                             "title" if package.title.is_none() => package.title = Some(text),
                             "creator" if package.author.is_none() => package.author = Some(text),
+                            "description" if package.description.is_none() => {
+                                let plain = collapse_ws(&strip_html_tags_without_regex(
+                                    &html_unescape(&text),
+                                ));
+                                if !plain.is_empty() {
+                                    package.description = Some(plain);
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -1200,6 +1803,9 @@ fn parse_opf_element(package: &mut EpubPackage, e: &BytesStart<'_>, opf_base: &s
             if media_type.starts_with("image/") || is_image_path(&path) {
                 package.image_items.push(id.clone());
             }
+            if !package.manifest_order.iter().any(|known| known == &id) {
+                package.manifest_order.push(id.clone());
+            }
             package.manifest.insert(
                 id.clone(),
                 EpubManifestItem {
@@ -1211,7 +1817,11 @@ fn parse_opf_element(package: &mut EpubPackage, e: &BytesStart<'_>, opf_base: &s
         }
         "itemref" => {
             if let Some(idref) = attr_by_name(e, "idref").filter(|value| !value.is_empty()) {
-                package.spine.push(idref);
+                package.spine.push(EpubSpineItem {
+                    idref,
+                    linear: attr_by_name(e, "linear")
+                        .map_or(true, |value| !value.eq_ignore_ascii_case("no")),
+                });
             }
         }
         "meta" => {
@@ -1223,16 +1833,13 @@ fn parse_opf_element(package: &mut EpubPackage, e: &BytesStart<'_>, opf_base: &s
     }
 }
 
-fn load_title_map(
-    files: &HashMap<String, Vec<u8>>,
-    package: &EpubPackage,
-) -> HashMap<String, String> {
+fn load_toc(files: &HashMap<String, Vec<u8>>, package: &EpubPackage) -> Vec<EpubTocEntry> {
     if let Some(nav_id) = &package.nav_id {
         if let Some(item) = package.manifest.get(nav_id) {
             if let Some(data) = files.get(&item.path) {
-                let map = parse_nav_titles(&decode_utf8_lossy(data), &parent_zip_dir(&item.path));
-                if !map.is_empty() {
-                    return map;
+                let toc = parse_nav_toc(&decode_utf8_lossy(data), &item.path);
+                if !toc.is_empty() {
+                    return toc;
                 }
             }
         }
@@ -1241,61 +1848,123 @@ fn load_title_map(
     if let Some(ncx_id) = &package.ncx_id {
         if let Some(item) = package.manifest.get(ncx_id) {
             if let Some(data) = files.get(&item.path) {
-                return parse_ncx_titles(&decode_utf8_lossy(data), &parent_zip_dir(&item.path));
+                return parse_ncx_toc(&decode_utf8_lossy(data), &item.path);
             }
         }
     }
-    HashMap::new()
+    Vec::new()
 }
 
-fn parse_ncx_titles(xml: &str, base: &str) -> HashMap<String, String> {
+fn collect_toc_resource_paths(toc: &[EpubTocEntry]) -> HashSet<String> {
+    fn visit(entries: &[EpubTocEntry], paths: &mut HashSet<String>) {
+        for entry in entries {
+            if is_meaningful_epub_title(&entry.title) {
+                if let Some(path) = &entry.path {
+                    paths.insert(path.clone());
+                }
+            }
+            visit(&entry.children, paths);
+        }
+    }
+
+    let mut paths = HashSet::new();
+    visit(toc, &mut paths);
+    paths
+}
+
+fn split_toc_href(base: &str, href: &str) -> (Option<String>, Option<String>) {
+    let href = href.trim();
+    let (path_part, fragment) = href.split_once('#').unwrap_or((href, ""));
+    let path = if path_part.is_empty() {
+        None
+    } else {
+        join_zip_path(base, path_part)
+    };
+    let fragment = (!fragment.trim().is_empty()).then(|| {
+        urlencoding::decode(fragment)
+            .map(Cow::into_owned)
+            .unwrap_or_else(|_| fragment.to_string())
+    });
+    (path, fragment)
+}
+
+fn parse_ncx_toc(xml: &str, resource_path: &str) -> Vec<EpubTocEntry> {
+    let base = parent_zip_dir(resource_path);
     let mut reader = Reader::from_str(xml);
     reader.trim_text(true);
     let mut buf = Vec::new();
     let mut stack: Vec<NavPointState> = Vec::new();
-    let mut capture_text = false;
-    let mut titles: HashMap<String, String> = HashMap::new();
-    // 记录被多个 navPoint 指向的路径(标题有歧义,不可靠)
-    let mut ambiguous: HashSet<String> = HashSet::new();
+    let mut roots = Vec::new();
+
+    fn finish_nav_point(
+        state: NavPointState,
+        base: &str,
+        destination: &mut Vec<EpubTocEntry>,
+    ) {
+        let title = collapse_ws(&state.label);
+        let (path, fragment) = state
+            .href
+            .as_deref()
+            .map(|href| split_toc_href(base, href))
+            .unwrap_or((None, None));
+        if title.is_empty() && path.is_none() && state.children.is_empty() {
+            return;
+        }
+        destination.push(EpubTocEntry {
+            title,
+            path,
+            fragment,
+            children: state.children,
+        });
+    }
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match local_name(e.name().as_ref()).as_str() {
                 "navPoint" => stack.push(NavPointState::default()),
-                "text" if !stack.is_empty() => capture_text = true,
+                "navLabel" => {
+                    if let Some(state) = stack.last_mut() {
+                        state.capture_label = !state.saw_label;
+                    }
+                }
                 "content" => {
-                    if let (Some(src), Some(state)) = (attr_by_name(&e, "src"), stack.last()) {
-                        if let Some(path) = join_zip_path(base, &src) {
-                            let label = state.label.trim();
-                            if !label.is_empty() {
-                                mark_title(&mut titles, &mut ambiguous, path, label);
-                            }
+                    if let (Some(src), Some(state)) = (attr_by_name(&e, "src"), stack.last_mut()) {
+                        if state.href.is_none() {
+                            state.href = Some(src);
                         }
                     }
                 }
                 _ => {}
             },
             Ok(Event::Empty(e)) if local_name(e.name().as_ref()) == "content" => {
-                if let (Some(src), Some(state)) = (attr_by_name(&e, "src"), stack.last()) {
-                    if let Some(path) = join_zip_path(base, &src) {
-                        let label = state.label.trim();
-                        if !label.is_empty() {
-                            mark_title(&mut titles, &mut ambiguous, path, label);
-                        }
+                if let (Some(src), Some(state)) = (attr_by_name(&e, "src"), stack.last_mut()) {
+                    if state.href.is_none() {
+                        state.href = Some(src);
                     }
                 }
             }
-            Ok(Event::Text(e)) if capture_text => {
-                if let Some(state) = stack.last_mut() {
+            Ok(Event::Text(e)) => {
+                if let Some(state) = stack.last_mut().filter(|state| state.capture_label) {
                     state
                         .label
                         .push_str(e.unescape().unwrap_or_default().as_ref());
                 }
             }
             Ok(Event::End(e)) => match local_name(e.name().as_ref()).as_str() {
-                "text" => capture_text = false,
+                "navLabel" => {
+                    if let Some(state) = stack.last_mut() {
+                        state.capture_label = false;
+                        state.saw_label = true;
+                    }
+                }
                 "navPoint" => {
-                    stack.pop();
+                    if let Some(state) = stack.pop() {
+                        if let Some(parent) = stack.last_mut() {
+            finish_nav_point(state, &base, &mut parent.children);
+                        } else {
+            finish_nav_point(state, &base, &mut roots);
+                        }
+                    }
                 }
                 _ => {}
             },
@@ -1305,70 +1974,117 @@ fn parse_ncx_titles(xml: &str, base: &str) -> HashMap<String, String> {
         }
         buf.clear();
     }
-    // 移除有歧义的路径,让章节构建回退到从 HTML 提取标题
-    for path in &ambiguous {
-        titles.remove(path);
-    }
-    titles
+    roots
 }
 
-fn parse_nav_titles(xml: &str, base: &str) -> HashMap<String, String> {
-    let mut reader = Reader::from_str(xml);
-    reader.trim_text(true);
-    let mut buf = Vec::new();
-    let mut current_href: Option<String> = None;
-    let mut current_text = String::new();
-    let mut titles: HashMap<String, String> = HashMap::new();
-    let mut ambiguous: HashSet<String> = HashSet::new();
+fn element_text(element: ElementRef<'_>) -> String {
+    collapse_ws(&element.text().collect::<Vec<_>>().join(" "))
+}
 
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) if local_name(e.name().as_ref()) == "a" => {
-                current_href = attr_by_name(&e, "href");
-                current_text.clear();
-            }
-            Ok(Event::Text(e)) if current_href.is_some() => {
-                current_text.push_str(e.unescape().unwrap_or_default().as_ref());
-            }
-            Ok(Event::End(e)) if local_name(e.name().as_ref()) == "a" => {
-                if let Some(href) = current_href.take() {
-                    if let Some(path) = join_zip_path(base, &href) {
-                        let title = current_text.trim();
-                        if !title.is_empty() {
-                            mark_title(&mut titles, &mut ambiguous, path, title);
-                        }
-                    }
-                }
-                current_text.clear();
-            }
-            Ok(Event::Eof) => break,
-            Err(_) => break,
-            _ => {}
+fn parse_nav_list(list: ElementRef<'_>, base: &str) -> Vec<EpubTocEntry> {
+    let mut entries = Vec::new();
+    for item in list
+        .child_elements()
+        .filter(|element| element.value().name().eq_ignore_ascii_case("li"))
+    {
+        let anchor = item
+            .child_elements()
+            .find(|element| element.value().name().eq_ignore_ascii_case("a"));
+        let label_element = anchor.or_else(|| {
+            item.child_elements().find(|element| {
+                matches!(element.value().name(), "a" | "span" | "label")
+            })
+        });
+        let title = label_element.map(element_text).unwrap_or_default();
+        let (path, fragment) = anchor
+            .and_then(|anchor| anchor.attr("href"))
+            .map(|href| split_toc_href(base, href))
+            .unwrap_or((None, None));
+        let children = item
+            .child_elements()
+            .filter(|element| element.value().name().eq_ignore_ascii_case("ol"))
+            .flat_map(|nested| parse_nav_list(nested, base))
+            .collect::<Vec<_>>();
+        if title.is_empty() && path.is_none() && children.is_empty() {
+            continue;
         }
-        buf.clear();
+        entries.push(EpubTocEntry {
+            title,
+            path,
+            fragment,
+            children,
+        });
     }
-    for path in &ambiguous {
-        titles.remove(path);
-    }
-    titles
+    entries
 }
 
-/// 记录标题映射; 同一路径被多个 navPoint 指向时标记为有歧义。
-fn mark_title(
-    titles: &mut HashMap<String, String>,
-    ambiguous: &mut HashSet<String>,
-    path: String,
-    label: &str,
-) {
-    if ambiguous.contains(&path) {
-        return;
+fn parse_nav_toc(xml: &str, resource_path: &str) -> Vec<EpubTocEntry> {
+    let document = Html::parse_document(xml);
+    let mut base = parent_zip_dir(resource_path);
+    if let Some(declared) = document
+        .root_element()
+        .descendent_elements()
+        .find(|element| element.value().name().eq_ignore_ascii_case("base"))
+        .and_then(|element| element.attr("href"))
+        .map(str::trim)
+        .filter(|href| !href.is_empty())
+    {
+        let path = declared
+            .split(['#', '?'])
+            .next()
+            .unwrap_or(declared);
+        if let Some(resolved) = join_zip_path(&base, path) {
+            base = if path.ends_with('/') {
+                resolved
+            } else {
+                parent_zip_dir(&resolved)
+            };
+        }
     }
-    if let Some(_existing) = titles.get(&path) {
-        // 已有标题又来一个不同/相同的 -> 歧义
-        ambiguous.insert(path);
-    } else {
-        titles.insert(path, label.to_string());
+    let navs = document
+        .root_element()
+        .descendent_elements()
+        .filter(|element| element.value().name().eq_ignore_ascii_case("nav"))
+        .collect::<Vec<_>>();
+    let toc_nav = navs
+        .iter()
+        .copied()
+        .find(|nav| {
+            nav.attr("epub:type")
+                .or_else(|| nav.attr("type"))
+                .is_some_and(|value| {
+                    value
+                        .split_whitespace()
+                        .any(|token| token.eq_ignore_ascii_case("toc"))
+                })
+        })
+        .or_else(|| navs.first().copied());
+    let Some(nav) = toc_nav else {
+        return Vec::new();
+    };
+    if let Some(list) = nav
+        .descendent_elements()
+        .find(|element| element.value().name().eq_ignore_ascii_case("ol"))
+    {
+        let toc = parse_nav_list(list, &base);
+        if !toc.is_empty() {
+            return toc;
+        }
     }
+    nav.descendent_elements()
+        .filter(|element| element.value().name().eq_ignore_ascii_case("a"))
+        .filter_map(|anchor| {
+            let title = element_text(anchor);
+            let (path, fragment) =
+                split_toc_href(&base, anchor.attr("href")?);
+            (path.is_some() || !title.is_empty()).then_some(EpubTocEntry {
+                title,
+                path,
+                fragment,
+                children: Vec::new(),
+            })
+        })
+        .collect()
 }
 
 fn extract_html_title(html: &str) -> Option<String> {
@@ -1419,13 +2135,192 @@ fn is_meaningful_epub_title(value: &str) -> bool {
         )
 }
 
-/// 清洗结果: 正文片段 + 本章引用的样式表 href。
-///
-/// href 在清洗的同一次遍历里收集。此前是清洗完再单独解析一遍 XHTML 去找
-/// `<link>` —— 一本 1800 章的书要多解析 1800 次, 导入耗时接近翻倍。
+fn cut_html_fragments(
+    html: &str,
+    start_fragment: Option<&str>,
+    end_fragment: Option<&str>,
+) -> String {
+    let decode = |fragment: &str| {
+        let fragment = fragment.trim().trim_start_matches('#');
+        urlencoding::decode(fragment)
+            .map(Cow::into_owned)
+            .unwrap_or_else(|_| fragment.to_string())
+    };
+    let start_fragment = start_fragment
+        .map(decode)
+        .filter(|value| !value.is_empty());
+    let end_fragment = end_fragment
+        .map(decode)
+        .filter(|value| !value.is_empty() && Some(value.as_str()) != start_fragment.as_deref());
+    if start_fragment.is_none() && end_fragment.is_none() {
+        return html.to_string();
+    }
+
+    let mut document = Html::parse_document(html);
+    let Some(body_id) = document
+        .root_element()
+        .descendent_elements()
+        .find(|element| element.value().name().eq_ignore_ascii_case("body"))
+        .map(|body| body.id())
+    else {
+        return html.to_string();
+    };
+    let find_fragment = |fragment: &str| {
+        document
+            .tree
+            .get(body_id)?
+            .descendants()
+            .filter_map(ElementRef::wrap)
+            .find(|element| {
+                element.attr("id") == Some(fragment)
+                    || element.attr("xml:id") == Some(fragment)
+                    || element.attr("name") == Some(fragment)
+            })
+            .map(|element| element.id())
+    };
+    let start_id = start_fragment.as_deref().and_then(&find_fragment);
+    let end_id = end_fragment.as_deref().and_then(&find_fragment);
+    if (start_fragment.is_some() && start_id.is_none())
+        || (end_fragment.is_some() && end_id.is_none())
+    {
+        return html.to_string();
+    }
+    if let (Some(start_id), Some(end_id)) = (start_id, end_id) {
+        let body = document.tree.get(body_id).expect("body node exists");
+        let start_position = body
+            .descendants()
+            .position(|node| node.id() == start_id);
+        let end_position = body
+            .descendants()
+            .position(|node| node.id() == end_id);
+        if matches!(
+            (start_position, end_position),
+            (Some(start), Some(end)) if start >= end
+        ) || start_position.is_none()
+            || end_position.is_none()
+        {
+            return html.to_string();
+        }
+    }
+
+    if let Some(mut current_id) = start_id {
+        while current_id != body_id {
+            let (parent_id, remove_ids) = {
+                let current = document.tree.get(current_id).expect("current node exists");
+                let Some(parent) = current.parent() else {
+                    break;
+                };
+                let remove_ids = parent
+                    .children()
+                    .take_while(|sibling| sibling.id() != current_id)
+                    .map(|sibling| sibling.id())
+                    .collect::<Vec<_>>();
+                (parent.id(), remove_ids)
+            };
+            for remove_id in remove_ids {
+                if let Some(mut node) = document.tree.get_mut(remove_id) {
+                    node.detach();
+                }
+            }
+            current_id = parent_id;
+        }
+    }
+
+    if let Some(mut current_id) = end_id {
+        while current_id != body_id {
+            let (parent_id, remove_ids) = {
+                let current = document.tree.get(current_id).expect("current node exists");
+                let Some(parent) = current.parent() else {
+                    break;
+                };
+                let remove_ids = current
+                    .next_siblings()
+                    .map(|sibling| sibling.id())
+                    .collect::<Vec<_>>();
+                (parent.id(), remove_ids)
+            };
+            for remove_id in remove_ids {
+                if let Some(mut node) = document.tree.get_mut(remove_id) {
+                    node.detach();
+                }
+            }
+            current_id = parent_id;
+        }
+        let mut ancestor_id = document
+            .tree
+            .get(end_id.expect("end node exists"))
+            .and_then(|node| node.parent())
+            .map(|node| node.id());
+        if let Some(mut node) = document.tree.get_mut(end_id.expect("end node exists")) {
+            node.detach();
+        }
+        while let Some(ancestor) = ancestor_id.filter(|id| *id != body_id) {
+            let removable = {
+                let node = document.tree.get(ancestor).expect("ancestor exists");
+                let has_media = node
+                    .descendants()
+                    .filter_map(ElementRef::wrap)
+                    .any(|element| matches!(element.value().name(), "img" | "image" | "hr"));
+                let has_text = node
+                    .descendants()
+                    .filter_map(|node| match node.value() {
+                        Node::Text(text) => Some(text.text.as_ref()),
+                        _ => None,
+                    })
+                    .any(|text| !text.trim().is_empty());
+                !has_media && !has_text
+            };
+            if !removable {
+                break;
+            }
+            ancestor_id = document
+                .tree
+                .get(ancestor)
+                .and_then(|node| node.parent())
+                .map(|node| node.id());
+            if let Some(mut node) = document.tree.get_mut(ancestor) {
+                node.detach();
+            }
+        }
+    }
+    document.html()
+}
+
+fn extract_scoped_inline_css(
+    html: &str,
+    resource_path: &str,
+    book_url: &str,
+    asset_paths: &HashSet<String>,
+) -> String {
+    static STYLE_RE: OnceLock<Regex> = OnceLock::new();
+    let re = STYLE_RE.get_or_init(|| {
+        Regex::new(r"(?is)<style\b[^>]*>(.*?)</style\s*>").expect("inline style regex")
+    });
+    let scope = format!(".{}", CHAPTER_SCOPE_CLASS);
+    let mut out = String::new();
+    for captures in re.captures_iter(html) {
+        let raw = captures.get(1).map(|value| value.as_str()).unwrap_or_default();
+        let raw = raw
+            .trim()
+            .trim_start_matches("<![CDATA[")
+            .trim_end_matches("]]>")
+            .trim_start_matches("<!--")
+            .trim_end_matches("-->");
+        out.push_str(&scope_stylesheet(
+            raw,
+            resource_path,
+            book_url,
+            &scope,
+            asset_paths,
+        ));
+    }
+    out
+}
+
+/// 清洗后的正文及本章引用的样式表路径。
 struct SanitizedChapter {
     html: String,
-    stylesheet_hrefs: Vec<String>,
+    stylesheet_paths: Vec<String>,
 }
 
 fn sanitize_chapter_html(
@@ -1433,10 +2328,25 @@ fn sanitize_chapter_html(
     chapter_path: &str,
     book_url: &str,
     asset_paths: &HashSet<String>,
+    link_targets: &EpubLinkTargets,
 ) -> SanitizedChapter {
-    let content = sanitize_chapter_html_inner(html, chapter_path, book_url, asset_paths, true);
+    let content = sanitize_chapter_html_inner(
+        html,
+        chapter_path,
+        book_url,
+        asset_paths,
+        link_targets,
+        true,
+    );
     if content.html.trim().is_empty() {
-        sanitize_chapter_html_inner(html, chapter_path, book_url, asset_paths, false)
+        sanitize_chapter_html_inner(
+            html,
+            chapter_path,
+            book_url,
+            asset_paths,
+            link_targets,
+            false,
+        )
     } else {
         content
     }
@@ -1447,13 +2357,14 @@ fn sanitize_chapter_html_inner(
     chapter_path: &str,
     book_url: &str,
     asset_paths: &HashSet<String>,
+    link_targets: &EpubLinkTargets,
     body_only: bool,
 ) -> SanitizedChapter {
     let mut reader = Reader::from_str(html);
     reader.trim_text(false);
     let mut buf = Vec::new();
     let mut out = String::new();
-    let mut hrefs: Vec<String> = Vec::new();
+    let mut stylesheet_paths: Vec<String> = Vec::new();
     let mut in_body = !body_only;
     let mut skip_depth = 0usize;
     let base = parent_zip_dir(chapter_path);
@@ -1466,7 +2377,9 @@ fn sanitize_chapter_html_inner(
                 // 下面的 skip 分支吃掉)。
                 if tag == "link" {
                     if let Some(href) = stylesheet_href_of(&e) {
-                        hrefs.push(href);
+                        if let Some(path) = join_zip_path(&base, &href) {
+                            stylesheet_paths.push(path);
+                        }
                     }
                     buf.clear();
                     continue;
@@ -1484,7 +2397,16 @@ fn sanitize_chapter_html_inner(
                 if in_body && skip_depth == 0 && is_allowed_html_tag(&tag) {
                     out.push('<');
                     out.push_str(&tag);
-                    push_safe_attrs(&mut out, &tag, &e, &base, book_url, asset_paths);
+                    push_safe_attrs(
+                        &mut out,
+                        &tag,
+                        &e,
+                        chapter_path,
+                        &base,
+                        book_url,
+                        asset_paths,
+                        link_targets,
+                    );
                     out.push('>');
                 }
             }
@@ -1492,7 +2414,9 @@ fn sanitize_chapter_html_inner(
                 let tag = local_name(e.name().as_ref());
                 if tag == "link" {
                     if let Some(href) = stylesheet_href_of(&e) {
-                        hrefs.push(href);
+                        if let Some(path) = join_zip_path(&base, &href) {
+                            stylesheet_paths.push(path);
+                        }
                     }
                     buf.clear();
                     continue;
@@ -1500,7 +2424,16 @@ fn sanitize_chapter_html_inner(
                 if in_body && skip_depth == 0 && is_allowed_html_tag(&tag) {
                     out.push('<');
                     out.push_str(&tag);
-                    push_safe_attrs(&mut out, &tag, &e, &base, book_url, asset_paths);
+                    push_safe_attrs(
+                        &mut out,
+                        &tag,
+                        &e,
+                        chapter_path,
+                        &base,
+                        book_url,
+                        asset_paths,
+                        link_targets,
+                    );
                     out.push_str("/>");
                 }
             }
@@ -1536,7 +2469,7 @@ fn sanitize_chapter_html_inner(
             Err(_) => {
                 return SanitizedChapter {
                     html: strip_dangerous_html_fallback(html, chapter_path, book_url, asset_paths),
-                    stylesheet_hrefs: Vec::new(),
+                    stylesheet_paths: Vec::new(),
                 }
             }
             _ => {}
@@ -1545,7 +2478,7 @@ fn sanitize_chapter_html_inner(
     }
     SanitizedChapter {
         html: out,
-        stylesheet_hrefs: hrefs,
+        stylesheet_paths,
     }
 }
 
@@ -1562,9 +2495,11 @@ fn push_safe_attrs(
     out: &mut String,
     tag: &str,
     e: &BytesStart<'_>,
+    resource_path: &str,
     base: &str,
     book_url: &str,
     asset_paths: &HashSet<String>,
+    link_targets: &EpubLinkTargets,
 ) {
     for attr in e.attributes().flatten() {
         let raw_key = std::str::from_utf8(attr.key.as_ref()).unwrap_or_default();
@@ -1584,41 +2519,64 @@ fn push_safe_attrs(
         let Some(value) = attr_value(&attr) else {
             continue;
         };
+        if tag == "a" && key == "href" {
+            let Some(target) =
+                resolve_epub_link_target(resource_path, &value, link_targets)
+            else {
+                continue;
+            };
+            out.push_str(" href=\"");
+            out.push_str(&escape_attr(&target.chapter_url));
+            out.push_str("\" data-epub-chapter-index=\"");
+            out.push_str(&target.chapter_index.to_string());
+            out.push('"');
+            if let Some(anchor) = target.anchor {
+                out.push_str(" data-epub-anchor=\"");
+                out.push_str(&escape_attr(&anchor));
+                out.push('"');
+            }
+            continue;
+        }
         let safe_value = match key.as_str() {
             "src" if tag == "img" => {
-                let Some(path) = join_zip_path(base, &value) else {
-                    continue;
-                };
-                if !asset_paths.contains(&path) {
-                    continue;
+                if is_safe_inline_image_uri(&value) {
+                    value
+                } else {
+                    let Some(path) = join_zip_path(base, &value) else {
+                        continue;
+                    };
+                    if !asset_paths.contains(&path) {
+                        continue;
+                    }
+                    build_asset_url(book_url, &path)
                 }
-                build_asset_url(book_url, &path)
             }
             // 封面页常用 `<svg><image xlink:href="cover.jpg"/></svg>` 而不是 `<img>`;
             // 只认 `src` 会让整页封面变成空白。
             "xlink:href" | "href" if tag == "image" => {
-                let Some(path) = join_zip_path(base, &value) else {
-                    continue;
-                };
-                if !asset_paths.contains(&path) {
-                    continue;
-                }
-                build_asset_url(book_url, &path)
-            }
-            "src" if tag == "image" => {
-                let Some(path) = join_zip_path(base, &value) else {
-                    continue;
-                };
-                if !asset_paths.contains(&path) {
-                    continue;
-                }
-                build_asset_url(book_url, &path)
-            }
-            "href" if tag == "a" => {
-                if value.trim_start().starts_with('#') {
+                if is_safe_inline_image_uri(&value) {
                     value
                 } else {
-                    continue;
+                    let Some(path) = join_zip_path(base, &value) else {
+                        continue;
+                    };
+                    if !asset_paths.contains(&path) {
+                        continue;
+                    }
+                    build_asset_url(book_url, &path)
+                }
+            }
+            "src" if tag == "image" => {
+                if is_safe_inline_image_uri(&value) {
+                    value
+                } else {
+                    let Some(path) = join_zip_path(base, &value) else {
+                        continue;
+                    };
+                    if !asset_paths.contains(&path) {
+                        continue;
+                    }
+                    build_asset_url(book_url, &path)
                 }
             }
             // 图片与 SVG 的尺寸/对齐属性, 丢了会让插图被拉满整屏或比例错乱。
@@ -1628,7 +2586,28 @@ fn push_safe_attrs(
             {
                 value
             }
-            "alt" | "title" | "class" | "id" | "colspan" | "rowspan" => value,
+            "align"
+                if matches!(
+                    tag,
+                    "p" | "div" | "table" | "tr" | "td" | "th" | "hr" | "img" | "svg"
+                ) =>
+            {
+                value
+            }
+            "valign" | "scope" | "headers" | "abbr" | "axis"
+                if matches!(tag, "table" | "tr" | "td" | "th") =>
+            {
+                value
+            }
+            "border" | "cellpadding" | "cellspacing" if tag == "table" => value,
+            "start" | "reversed" | "type" if tag == "ol" => value,
+            "value" | "type" if tag == "li" => value,
+            "open" if tag == "details" => value,
+            "cite" if matches!(tag, "blockquote" | "q" | "del" | "ins") => value,
+            "datetime" if tag == "time" => value,
+            "alt" | "title" | "class" | "id" | "colspan" | "rowspan" | "dir" | "lang"
+            | "role" => value,
+            "name" if tag == "a" => value,
             "style" => sanitize_inline_style(&value, base, book_url, asset_paths),
             _ => continue,
         };
@@ -2126,6 +3105,7 @@ fn book_from_index(index: StoredEpubIndex) -> Book {
         cover_url: index.cover_url,
         toc_url: Some(index.book_url),
         can_update: Some(false),
+        intro: index.intro,
         dur_chapter_index: Some(0),
         dur_chapter_pos: Some(0),
         total_chapter_num: Some(index.chapters.len() as i32),
@@ -2273,8 +3253,14 @@ fn attr_value(attr: &Attribute<'_>) -> Option<String> {
 }
 
 fn is_html_media_type(media_type: &str) -> bool {
+    let media_type = media_type
+        .split(';')
+        .next()
+        .unwrap_or(media_type)
+        .trim()
+        .to_ascii_lowercase();
     matches!(
-        media_type,
+        media_type.as_str(),
         "application/xhtml+xml" | "text/html" | "application/xml" | "text/xml"
     )
 }
@@ -2287,6 +3273,30 @@ fn is_image_path(path: &str) -> bool {
             .to_ascii_lowercase()
             .as_str(),
         "jpg" | "jpeg" | "png" | "gif" | "webp" | "svg" | "bmp"
+    )
+}
+
+/// 内嵌图片只允许位图 data URL，不允许 SVG/HTML。
+fn is_safe_inline_image_uri(value: &str) -> bool {
+    let value = value.trim();
+    let Some((header, _payload)) = value.split_once(',') else {
+        return false;
+    };
+    let header = header.to_ascii_lowercase();
+    let Some(media_type) = header.strip_prefix("data:image/") else {
+        return false;
+    };
+    matches!(
+        media_type.split(';').next().unwrap_or_default().trim(),
+        "png"
+            | "jpeg"
+            | "jpg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "avif"
+            | "x-icon"
+            | "vnd.microsoft.icon"
     )
 }
 
@@ -2328,13 +3338,22 @@ fn is_allowed_html_tag(tag: &str) -> bool {
     matches!(
         tag,
         "a" | "article"
+            | "abbr"
+            | "address"
             | "aside"
             | "b"
+            | "bdi"
+            | "bdo"
             | "blockquote"
             | "br"
             | "caption"
+            | "center"
+            | "cite"
             | "code"
             | "dd"
+            | "del"
+            | "details"
+            | "dfn"
             | "div"
             | "dl"
             | "dt"
@@ -2347,22 +3366,34 @@ fn is_allowed_html_tag(tag: &str) -> bool {
             | "h4"
             | "h5"
             | "h6"
+            | "footer"
+            | "header"
             | "hr"
             | "i"
             | "img"
             | "image"
+            | "ins"
+            | "kbd"
             | "li"
+            | "main"
+            | "mark"
+            | "nav"
             | "ol"
             | "p"
             | "pre"
+            | "q"
             | "rp"
             | "rt"
             | "ruby"
             | "s"
+            | "samp"
             | "section"
+            | "small"
             | "span"
+            | "strike"
             | "strong"
             | "sub"
+            | "summary"
             | "sup"
             | "svg"
             | "table"
@@ -2371,14 +3402,18 @@ fn is_allowed_html_tag(tag: &str) -> bool {
             | "tfoot"
             | "th"
             | "thead"
+            | "time"
             | "tr"
+            | "tt"
             | "u"
             | "ul"
+            | "var"
+            | "wbr"
     )
 }
 
 fn is_void_html_tag(tag: &str) -> bool {
-    matches!(tag, "br" | "hr" | "img" | "image")
+    matches!(tag, "br" | "hr" | "img" | "image" | "wbr")
 }
 
 fn should_skip_tag(tag: &str) -> bool {
@@ -2462,7 +3497,7 @@ fn has_visible_text(fragment: &str) -> bool {
 fn leading_title_candidates(html: &str) -> Vec<(usize, String)> {
     static TITLE_TAG_RE: OnceLock<Regex> = OnceLock::new();
     let re = TITLE_TAG_RE.get_or_init(|| {
-        Regex::new(r#"(?i)<h[1-6]\b[^>]*>|<p\b[^>]*\bclass\s*=\s*(?:"[^"]*"|'[^']*')[^>]*>"#)
+        Regex::new(r#"(?i)<h[1-6]\b[^>]*>|<p\b[^>]*>"#)
             .expect("title tag regex")
     });
 
@@ -2476,33 +3511,10 @@ fn leading_title_candidates(html: &str) -> Vec<(usize, String)> {
             if tag.is_empty() {
                 return None;
             }
-            // `<p>` 只有 class 里带 title 才算标题候选。这里按空白切词比对,
-            // 不能用 `(?:^|\s)title` 那种正则: `^` 在字符类消费之后永远不成立,
-            // `class="title"`(整个值就是 title)会被漏掉。
-            if tag == "p" && !class_has_title_token(tag_html) {
-                return None;
-            }
             Some((m.start(), tag))
         })
         .take(4)
         .collect()
-}
-
-fn class_has_title_token(tag_html: &str) -> bool {
-    static CLASS_RE: OnceLock<Regex> = OnceLock::new();
-    let re = CLASS_RE.get_or_init(|| {
-        Regex::new(r#"(?i)\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("class attr regex")
-    });
-    let Some(class) = re
-        .captures(tag_html)
-        .and_then(|captures| captures.get(1).or_else(|| captures.get(2)))
-        .map(|m| m.as_str())
-    else {
-        return false;
-    };
-    class
-        .split_whitespace()
-        .any(|token| token.eq_ignore_ascii_case("title") || token.eq_ignore_ascii_case("chapter-title"))
 }
 
 /// 取不超过 `limit` 的最大字符边界，避免在多字节字符中间切片。
@@ -2642,6 +3654,14 @@ mod tests {
         let html = "\n  <p class=\"chapter-title\"> 第一章   起点 </p><p>正文</p>";
         let result = strip_leading_duplicate_title(html, "第一章 起点");
         assert_eq!(result, "\n  <p>正文</p>");
+    }
+
+    #[test]
+    fn removes_calibre_bold_paragraph_title() {
+        let html = r#"<div><p class="calibre_"><span class="bold">第一章 童年</span></p><p>正文</p></div>"#;
+        let result = strip_leading_duplicate_title(html, "第一章 童年");
+        assert!(!result.contains("第一章 童年"));
+        assert!(result.contains("<p>正文</p>"));
     }
 
     /// 多看/杜坎排版: 标题前有 logo 容器, 标题本身被 `<br/>` 拆成两段。

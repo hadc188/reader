@@ -84,6 +84,12 @@ export interface BookChapter {
    * 阅读页应渲染成居中的大标题页，而不是报「正文解析为空」(issue #33)。
    */
   isVolume?: boolean
+  /** EPUB 等层级目录的嵌套深度，0 为顶层。 */
+  tocLevel?: number
+  /** 连续翻页会经过，但逻辑目录中不单独展示的 EPUB spine 页。 */
+  hiddenFromToc?: boolean
+  /** 与首个子章节共享 XHTML 的纯结构卷节点，没有独立正文。 */
+  isStructuralVolume?: boolean
 }
 
 // ─── 缓存清单 ───

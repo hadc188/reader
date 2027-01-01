@@ -5,13 +5,18 @@ import { getBookContent, getBookInfo, getChapterList, saveBookProgress } from '.
 import { useAppStore } from './app'
 import { useReaderStore } from './reader'
 
-vi.mock('../api/bookshelf', async (importOriginal) => ({
-  ...await importOriginal<typeof import('../api/bookshelf')>(),
+vi.mock('../api/bookshelf', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../api/bookshelf')>()
+  const getChapterList = vi.fn()
+  return {
+    ...actual,
   getBookContent: vi.fn(),
   getBookInfo: vi.fn(),
-  getChapterList: vi.fn(),
   saveBookProgress: vi.fn(),
-}))
+    getChapterList,
+    getChapterListWithMeta: vi.fn(async (params: unknown) => ({ chapters: await getChapterList(params as never) })),
+  }
+})
 
 const originalContent = '广告\n正文汉字<img src="comment.png"/>'
 

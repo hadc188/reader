@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { isAudioBook, isImageBook } from './bookType'
+import { BOOK_TYPE_AUDIO, BOOK_TYPE_IMAGE, isAudioBook, isImageBook, mergeDetectedBookType } from './bookType'
 
 describe('isImageBook', () => {
   it('优先识别 Legado Book.type 的图片位', () => {
@@ -34,5 +34,37 @@ describe('isAudioBook', () => {
     expect(isAudioBook(undefined, 1)).toBe(true)
     expect(isAudioBook({ type: 64 }, 1)).toBe(false)
     expect(isAudioBook({ type: 0 }, 0)).toBe(false)
+  })
+
+  it('treats the legacy numeric type 1 as an audio book', () => {
+    expect(isAudioBook({ type: 1 })).toBe(true)
+    // 旧式音频标记下不会被书源类型否掉
+    expect(isAudioBook({ type: 1 }, 0)).toBe(true)
+  })
+})
+
+describe('mergeDetectedBookType', () => {
+  it('adopts audio detected by a toc script for a book previously stored as text', () => {
+    expect(mergeDetectedBookType(8, 32)).toBe(BOOK_TYPE_AUDIO)
+    expect(mergeDetectedBookType(0, 32)).toBe(BOOK_TYPE_AUDIO)
+    expect(mergeDetectedBookType(8, 1)).toBe(BOOK_TYPE_AUDIO)
+  })
+
+  it('keeps unrelated flag bits while replacing the media bits', () => {
+    expect(mergeDetectedBookType(8 | 256, 32)).toBe(BOOK_TYPE_AUDIO | 256)
+  })
+
+  it('returns null when nothing changes or the detected value carries no media type', () => {
+    expect(mergeDetectedBookType(32, 32)).toBeNull()
+    expect(mergeDetectedBookType(32, 1)).toBeNull()
+    expect(mergeDetectedBookType(8, 0)).toBeNull()
+    expect(mergeDetectedBookType(8, null)).toBeNull()
+    expect(mergeDetectedBookType(8, undefined)).toBeNull()
+    expect(mergeDetectedBookType(8, 8)).toBeNull()
+  })
+
+  it('recognizes image detection as well', () => {
+    expect(mergeDetectedBookType(8, 64)).toBe(BOOK_TYPE_IMAGE)
+    expect(mergeDetectedBookType(8, 2)).toBe(BOOK_TYPE_IMAGE)
   })
 })

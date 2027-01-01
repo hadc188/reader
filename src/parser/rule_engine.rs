@@ -1957,7 +1957,8 @@ fn toc_next_urls(body: &str, base_url: &str, rule: &TocRule) -> Vec<String> {
         return Vec::new();
     }
     let engine = RuleEngine;
-    let values = match engine.detect_mode(rule_str, body) {
+    let mode = engine.detect_mode(rule_str, body);
+    let values = match mode {
         // 脚本分页规则按 legado 语义取全部结果
         ParseMode::Js | ParseMode::Regex | ParseMode::JsonPath => {
             RuleEngine::eval_rule_on(rule_str, body, base_url, true)
@@ -1978,6 +1979,24 @@ fn toc_next_urls(body: &str, base_url: &str, rule: &TocRule) -> Vec<String> {
             let doc = html::parse_document(body);
             html::select_text_list(&doc, engine.strip_mode_prefix(rule_str))
         }
+    };
+    // legado 的 JS 分页规则可以直接返回数组（喜马拉雅类书源的
+    // `nextTocUrl: @js: ... list`）。QuickJS 侧交回的是 JSON 文本
+    // `["url1","url2"]`，只按行拆分会被当成一条畸形地址（或整条丢弃），
+    // 分页目录就只拿到第一页。这里把 JSON 字符串数组展开成多条地址。
+    let values: Vec<String> = if matches!(mode, ParseMode::Js) {
+        values
+            .into_iter()
+            .flat_map(|value| match serde_json::from_str::<Vec<Value>>(value.trim()) {
+                Ok(items) if !items.is_empty() && items.iter().all(Value::is_string) => items
+                    .into_iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect(),
+                _ => vec![value],
+            })
+            .collect()
+    } else {
+        values
     };
     values
         .into_iter()
@@ -2308,16 +2327,33 @@ fn parse_chapter_list_json(
 
     let out = chapters_from_raw(raw_chapters, base_url);
 
-    let next_urls: Vec<String> = rule
+    // 分页规则也要按「规则模式」求值：`nextTocUrl` 是脚本的（`@js:` / `<js>`，
+    // 喜马拉雅类有声书源普遍用脚本拼后续页地址）时必须走 JS 求值，
+    // 硬当 JSONPath 查恒为空 → 目录永远只有第一页。
+    let next_rule = rule
         .next_toc_url
-        .as_ref()
-        .map(|r| jsonpath::jsonpath_query(&scope, r))
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-        .filter(|u| !u.is_empty())
-        .map(|u| resolve_url(base_url, &u))
-        .collect();
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let next_urls: Vec<String> = match next_rule {
+        Some(next_rule)
+            if matches!(RuleEngine.detect_mode(next_rule, body), ParseMode::Js) =>
+        {
+            let mut urls = toc_next_urls(body, base_url, rule);
+            // 脚本返回「相对路径 / 绝对地址」混排时与 JSONPath 分支保持一致。
+            for url in &mut urls {
+                *url = resolve_url(base_url, url);
+            }
+            urls
+        }
+        Some(next_rule) => jsonpath::jsonpath_query(&scope, next_rule)
+            .into_iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .filter(|u| !u.is_empty())
+            .map(|u| resolve_url(base_url, &u))
+            .collect(),
+        None => Vec::new(),
+    };
 
     (out, next_urls)
 }

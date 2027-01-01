@@ -14,13 +14,19 @@ import { syncLegadoBookProgress, uploadLegadoBookProgress } from '../api/webdav'
 import { getBookmarks, saveBookmark } from '../api/bookmark'
 import { requestOpenAISpeechAudio } from '../utils/openaiSpeech'
 
-vi.mock('../api/bookshelf', () => ({
-  getChapterList: vi.fn(),
+vi.mock('../api/bookshelf', () => {
+  const getChapterList = vi.fn()
+  return {
+    getChapterList,
+    // 阅读 store 通过 WithMeta 版本拿到 bookType（有声书检测）；沿用 getChapterList 的 stub。
+    getChapterListWithMeta: vi.fn(async (params: unknown) => ({ chapters: await getChapterList(params as never) })),
   getBookInfo: vi.fn(),
   getBookContent: vi.fn(),
   saveBookProgress: vi.fn(),
   setBookSource: vi.fn(),
-}))
+    saveBook: vi.fn(),
+  }
+})
 
 vi.mock('../api/bookmark', () => ({
   getBookmarks: vi.fn(),

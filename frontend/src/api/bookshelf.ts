@@ -125,13 +125,49 @@ export function getBookInfo(url: string, origin?: string) {
   return post<Book>('/getBookInfo', { url, bookSourceUrl: origin }).then((r) => r.data)
 }
 
-export function getChapterList(params: {
+export interface ChapterListParams {
   bookUrl?: string
   tocUrl?: string
   bookSourceUrl?: string
   refresh?: number
-}) {
-  return post<BookChapter[]>('/getChapterList', params).then((r) => r.data)
+}
+
+export interface ChapterListResult {
+  chapters: BookChapter[]
+  /** 后端检测或书架记录里的书籍媒体类型（Legado `Book.type` 位域，如 32 = 有声书）。 */
+  bookType?: number
+}
+
+/**
+ * `/getChapterList` 返回形态归一。
+ *
+ * 书源类型为 0、靠目录脚本 `book.type = 32` 标出有声书的源需要把检测结果
+ * 带回前端，因此远端书籍返回 `{ chapters, bookType }`；本地书等旧路径仍是
+ * 裸数组，这里两种都接受。
+ */
+function normalizeChapterListPayload(payload: unknown): ChapterListResult {
+  if (Array.isArray(payload)) {
+    return { chapters: payload as BookChapter[] }
+  }
+  if (payload && typeof payload === 'object') {
+    const record = payload as { chapters?: unknown; bookType?: unknown }
+    return {
+      chapters: Array.isArray(record.chapters) ? record.chapters as BookChapter[] : [],
+      ...(typeof record.bookType === 'number' && Number.isFinite(record.bookType)
+        ? { bookType: record.bookType }
+        : {}),
+    }
+  }
+  return { chapters: [] }
+}
+
+export function getChapterListWithMeta(params: ChapterListParams): Promise<ChapterListResult> {
+  return post<BookChapter[] | ChapterListResult>('/getChapterList', params)
+    .then((r) => normalizeChapterListPayload(r.data))
+}
+
+export function getChapterList(params: ChapterListParams) {
+  return getChapterListWithMeta(params).then((result) => result.chapters)
 }
 
 /** 章节加载阶段（与后端 `ContentLoadStage` 一致）。 */

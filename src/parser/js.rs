@@ -183,6 +183,18 @@ thread_local! {
     /// 发现页脚本通过 `java.open` / `java.searchBook` / `java.openBook` 登记的
     /// 意图（`"kind\u{1}payloadJson"`），由宿主回传前端执行。
     static EXPLORE_INTENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// 书源脚本对 `book.type` 的写入（legado 里 `Book.type` 是可写字段）。
+    /// 有声/漫画书源常在目录脚本里写 `book.type = 32` 来声明类型 —— 书源自身的
+    /// `bookSourceType` 可能仍是 0（普通书），只靠它识别会把这些源当成文本阅读。
+    static BOOK_TYPE_UPDATE: RefCell<Option<i32>> = const { RefCell::new(None) };
+}
+
+/// 取出并清空当前线程记录的 `book.type` 写入值。
+///
+/// 一次目录/正文章节解析结束后由宿主调用；开始前也调用一次丢弃残留，
+/// 避免复用线程上来自其他求值(搜索、详情)的旧值。
+pub fn take_book_type_update() -> Option<i32> {
+    BOOK_TYPE_UPDATE.with(|cell| cell.borrow_mut().take())
 }
 
 /// 取出并清空当前线程登记的发现页意图。
@@ -3317,6 +3329,22 @@ const JS_PRELUDE: &str = r#"(function (g) {
       var enabled = config().useReplaceRule;
       return enabled == null ? true : !!enabled;
     };
+    // legado 的 `book.type` 是可写字段：有声/漫画书源常在目录脚本里直接写
+    // `book.type = 32`（或 `book.setType(32)`）来声明类型，而书源自身的
+    // `bookSourceType` 可能还是 0。这里接管读写并通知宿主，解析结果才能
+    // 回写到书籍记录，阅读入口据此切到听书播放器。
+    var typeValue = Number(book.type) || 0;
+    try {
+      Object.defineProperty(book, 'type', {
+        get: function () { return typeValue; },
+        set: function (value) {
+          typeValue = Number(value) || 0;
+          if (g.__book_type_set) g.__book_type_set(typeValue);
+        },
+        configurable: true,
+        enumerable: true
+      });
+    } catch (_e) {}
     function bookTypes(args) {
       var value = 0;
       for (var i = 0; i < args.length; i++) value |= Number(args[i]) || 0;
@@ -4086,6 +4114,15 @@ fn eval_js_inner_with_source(
         globals.set(
             "__book_ctx",
             Func::new(move || -> String { book_json.clone() }),
+        )?;
+        // 脚本写 `book.type` 时由 prelude 的 setter 转到这里；宿主在解析结束后
+        // 通过 `take_book_type_update()` 取走。
+        globals.set(
+            "__book_type_set",
+            Func::new(|value: f64| {
+                let normalized = if value.is_finite() { value as i32 } else { 0 };
+                BOOK_TYPE_UPDATE.with(|cell| *cell.borrow_mut() = Some(normalized));
+            }),
         )?;
         // 标记脚本是否无书籍上下文。
         globals.set(
@@ -7113,6 +7150,45 @@ mod tests {
             eval_js("book.getKey() + '|' + chapter.getKey()", "", "").unwrap()
         });
         assert_eq!(out, "https://b.example/1|https://b.example/1/2");
+    }
+
+    /// 目录脚本里 `book.type = 32`（有声书源的常见写法）必须被捕获并交给宿主，
+    /// 否则 `bookSourceType` 仍为 0 的音频源会被当成文本阅读，正文只显示音频链接。
+    #[test]
+    fn book_type_assignment_is_captured_for_host() {
+        let ctx = || JsBookContext {
+            book: json!({ "name": "有声书", "bookUrl": "https://a.example/album", "type": 8 }),
+            chapter: json!({}),
+        };
+        let _ = take_book_type_update();
+
+        // 直接赋值
+        let out = with_book_context(Some(ctx()), || {
+            eval_js("book.type = 32; String(book.type)", "", "").unwrap()
+        });
+        assert_eq!(out, "32");
+        assert_eq!(take_book_type_update(), Some(32));
+        assert_eq!(take_book_type_update(), None, "取走后不应残留");
+
+        // helper 方法也走同一属性写入
+        let _ = take_book_type_update();
+        with_book_context(Some(ctx()), || {
+            eval_js("book.setType(32)", "", "").unwrap()
+        });
+        assert_eq!(take_book_type_update(), Some(32));
+
+        let _ = take_book_type_update();
+        with_book_context(Some(ctx()), || {
+            eval_js("book.addType(32)", "", "").unwrap()
+        });
+        assert_eq!(take_book_type_update(), Some(40), "8|32 应保留原类型位");
+
+        // 未改写 type 时不得凭空产生更新
+        let _ = take_book_type_update();
+        with_book_context(Some(ctx()), || {
+            eval_js("String(book.type)", "", "").unwrap()
+        });
+        assert_eq!(take_book_type_update(), None);
     }
 
     /// legado `AnalyzeRule.getString` / `getStringList`: 用规则解析当前页面内容。

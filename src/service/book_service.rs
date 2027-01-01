@@ -1307,6 +1307,11 @@ impl BookService {
         self.run_source_task(user_ns, source, move |source| crate::parser::js::with_search_context(&key, page, || analyze_url(&rule, &key, page, &base, source))).await?
     }
 
+    /// 解析一页目录，并带回目录脚本写入的 `book.type`（若有）。
+    ///
+    /// 有声/漫画书源常在 `chapterList` 脚本里写 `book.type = 32` 标类型，
+    /// legado 里这直接改在共享的 Book 对象上并落库；我们这里是 JS 副本，
+    /// 必须靠 prelude 的 setter 通知宿主，再由宿主写回书架。
     async fn parse_toc_page(
         &self,
         user_ns: &str,
@@ -1314,18 +1319,22 @@ impl BookService {
         res: &FetchResponse,
         book_url: &str,
         browser: Option<crate::service::source_browser::BrowserHandler>,
-    ) -> Result<(Vec<BookChapter>, Vec<String>), AppError> {
+    ) -> Result<(Vec<BookChapter>, Vec<String>, Option<i32>), AppError> {
         let mut book_ctx = self.js_book_context(user_ns, book_url, "").await.unwrap_or_default();
         book_ctx.book["tocUrl"] = json!(book_url);
         let source_key = book_ctx.book["bookUrl"].as_str().unwrap_or(book_url).to_string();
         // 分页脚本依赖当前页地址，不能沿用首目录地址。
         let (body, url) = (res.body.clone(), if res.url.trim().is_empty() { book_url.to_string() } else { res.url.clone() });
         self.run_source_task_with_browser(user_ns, source, browser, move |source| {
-            with_book_context(Some(book_ctx), || {
+            // 先丢弃线程上可能残留的旧值，只认本次目录求值的写入。
+            let _ = crate::parser::js::take_book_type_update();
+            let (chapters, next_urls) = with_book_context(Some(book_ctx), || {
                 RuleEngine::new()
                     .unwrap()
                     .chapter_list_page(source, &body, &url, Some(&source_key))
-            })
+            });
+            let detected_type = crate::parser::js::take_book_type_update();
+            (chapters, next_urls, detected_type)
         }).await
     }
 
@@ -2944,7 +2953,7 @@ impl BookService {
                 let res = self
                     .fetch_source_url(user_ns, source, toc_url, &source.book_source_url, "")
                     .await?;
-                let (mut chapters, _next_urls) =
+                let (mut chapters, _next_urls, _detected_type) =
                     self.parse_toc_page(user_ns, source, &res, toc_url, None).await?;
                 self.source_scope(user_ns, source, || {
                     self.parser
@@ -3071,22 +3080,46 @@ impl BookService {
         force_refresh: bool,
         browser: Option<crate::service::source_browser::BrowserHandler>,
     ) -> Result<Vec<BookChapter>, AppError> {
+        let (chapters, _detected_type) = self
+            .get_chapter_list_with_cache_and_type_and_browser(
+                user_ns,
+                source,
+                toc_url,
+                force_refresh,
+                browser,
+            )
+            .await?;
+        Ok(chapters)
+    }
+
+    /// 同 [`get_chapter_list_with_cache_and_browser`]，额外返回目录脚本写入的
+    /// `book.type` 原始值（如 `book.type = 32` 标出的有声书）。
+    ///
+    /// 缓存命中时不会执行脚本，返回 `None` —— 类型由调用方从书架记录或正文检测补。
+    pub async fn get_chapter_list_with_cache_and_type_and_browser(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        toc_url: &str,
+        force_refresh: bool,
+        browser: Option<crate::service::source_browser::BrowserHandler>,
+    ) -> Result<(Vec<BookChapter>, Option<i32>), AppError> {
         // Check cache first (unless force refresh)
         if !force_refresh {
             if let Ok(Some(cached)) = self.load_chapter_list_cache(user_ns, toc_url).await {
                 if !cached.is_empty() {
-                    return Ok(cached);
+                    return Ok((cached, None));
                 }
             }
         }
-        let (chapters, _) = self
+        let (chapters, _visited, detected_type) = self
             .get_chapter_list_with_pagination(user_ns, source, toc_url, browser)
             .await?;
         // Save to cache
         let _ = self
             .save_chapter_list_cache(user_ns, toc_url, &chapters)
             .await;
-        Ok(chapters)
+        Ok((chapters, detected_type))
     }
 
     /// Get first page of chapters and pagination info for background fetching
@@ -3108,7 +3141,7 @@ impl BookService {
         browser: Option<crate::service::source_browser::BrowserHandler>,
     ) -> Result<(Vec<BookChapter>, ChapterPagination), AppError> {
         if toc_requires_full_finalization(source) {
-            let (chapters, visited_urls) = self
+            let (chapters, visited_urls, _detected_type) = self
                 .get_chapter_list_with_pagination(user_ns, source, toc_url, browser)
                 .await?;
             let seen_chapter_urls = chapters.iter().map(|chapter| chapter.url.clone()).collect();
@@ -3134,7 +3167,7 @@ impl BookService {
                 browser.clone(),
             )
             .await?;
-        let (chapters, next_urls) =
+        let (chapters, next_urls, _detected_type) =
             self.parse_toc_page(user_ns, source, &res, toc_url, browser)
                 .await?;
         tracing::info!(
@@ -3239,7 +3272,7 @@ impl BookService {
                         browser.clone(),
                     )
                     .await?;
-                let (chapters, _) = self
+                let (chapters, _next, _detected_type) = self
                     .parse_toc_page(
                         &pagination.user_ns,
                         &pagination.source,
@@ -3289,7 +3322,7 @@ impl BookService {
                         browser.clone(),
                     )
                     .await?;
-                let (chapters, next_urls) = self
+                let (chapters, next_urls, _detected_type) = self
                     .parse_toc_page(
                         &pagination.user_ns,
                         &pagination.source,
@@ -3339,7 +3372,7 @@ impl BookService {
         source: &BookSource,
         toc_url: &str,
         browser: Option<crate::service::source_browser::BrowserHandler>,
-    ) -> Result<(Vec<BookChapter>, Vec<String>), AppError> {
+    ) -> Result<(Vec<BookChapter>, Vec<String>, Option<i32>), AppError> {
         self.run_toc_pre_update_js(user_ns, source, toc_url).await?;
         let mut all_chapters = Vec::new();
         let mut visited_page_urls = std::collections::HashSet::new();
@@ -3357,7 +3390,7 @@ impl BookService {
                 browser.clone(),
             )
             .await?;
-        let (chapters, next_urls) =
+        let (chapters, next_urls, mut detected_type) =
             self.parse_toc_page(user_ns, source, &res, toc_url, browser)
                 .await?;
 
@@ -3391,15 +3424,18 @@ impl BookService {
                 let res = self
                     .fetch_source_url(user_ns, source, &url, &source.book_source_url, "")
                     .await?;
-                let (chapters, _) =
+                let (chapters, _, page_detected_type) =
                     self.parse_toc_page(user_ns, source, &res, toc_url, None).await?;
-                Ok::<_, AppError>((url, chapters))
+                Ok::<_, AppError>((url, chapters, page_detected_type))
             })
             .buffered(8)
             .collect::<Vec<_>>()
             .await;
             for page_result in page_results {
-                let (url, chapters) = page_result?;
+                let (url, chapters, page_detected_type) = page_result?;
+                if detected_type.is_none() {
+                    detected_type = page_detected_type;
+                }
                 visited_page_urls.insert(url);
                 for mut ch in chapters {
                     if seen_chapter_urls.contains(&ch.url) {
@@ -3423,8 +3459,11 @@ impl BookService {
                 let res = self
                     .fetch_source_url(user_ns, source, &current_url, &source.book_source_url, "")
                     .await?;
-                let (chapters, next_urls) =
+                let (chapters, next_urls, page_detected_type) =
                     self.parse_toc_page(user_ns, source, &res, toc_url, None).await?;
+                if detected_type.is_none() {
+                    detected_type = page_detected_type;
+                }
 
                 for mut ch in chapters {
                     if seen_chapter_urls.contains(&ch.url) {
@@ -3451,7 +3490,11 @@ impl BookService {
             self.parser
                 .finalize_chapter_list(source, &mut all_chapters, toc_url)
         })?;
-        Ok((all_chapters, visited_page_urls.into_iter().collect()))
+        Ok((
+            all_chapters,
+            visited_page_urls.into_iter().collect(),
+            detected_type,
+        ))
     }
 
     /// 正文 JS 的 `book` / `chapter` 上下文: 取书架书籍与缓存目录中的对应章节。
@@ -4397,6 +4440,40 @@ impl BookService {
     ) -> Result<Option<Book>, AppError> {
         let list = self.read_bookshelf(user_ns).await?;
         Ok(list.into_iter().find(|b| b.book_url == book_url))
+    }
+
+    /// 把书源脚本检测到的媒体类型（目录脚本里 `book.type = 32` 等）回写到书架记录。
+    ///
+    /// 只在书已在书架时更新，不会顺手把书加入书架。`book_keys` 用于定位记录：
+    /// 依次匹配 `book_url` 与 `toc_url`。返回更新后的书架记录；书不在书架时为 `None`。
+    pub async fn update_shelf_book_media_type(
+        &self,
+        user_ns: &str,
+        book_keys: &[&str],
+        detected_type: i32,
+    ) -> Result<Option<Book>, AppError> {
+        let media = crate::model::book::normalize_detected_media_type(detected_type);
+        let _write_guard = self.bookshelf_write_lock.lock().await;
+        let mut list = self.read_bookshelf(user_ns).await?;
+        let Some(index) = list.iter().position(|book| {
+            book_keys.iter().any(|key| {
+                let key = key.trim();
+                !key.is_empty()
+                    && (book.book_url == key || book.toc_url.as_deref() == Some(key))
+            })
+        }) else {
+            return Ok(None);
+        };
+        let current_media =
+            list[index].r#type.unwrap_or(0) & crate::model::book::MEDIA_TYPE_MASK;
+        if current_media == media {
+            return Ok(Some(list[index].clone()));
+        }
+        let flags = list[index].r#type.unwrap_or(0) & !crate::model::book::MEDIA_TYPE_MASK;
+        list[index].r#type = Some(flags | media);
+        let updated = list[index].clone();
+        self.write_bookshelf(user_ns, &list).await?;
+        Ok(Some(updated))
     }
 
     /// Find book by chapter URL (chapter URL typically shares domain with book URL)

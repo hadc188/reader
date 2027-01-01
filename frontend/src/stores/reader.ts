@@ -5,12 +5,16 @@ import { useBookshelfStore } from './bookshelf'
 import { isTauriRuntime } from '../api/transport'
 import {
   getChapterList,
+  getChapterListWithMeta,
   getBookInfo,
   getBookContent,
+  saveBook as apiSaveBook,
   saveBookProgress,
   setBookSource as apiSetBookSource,
   type ContentLoadStage,
 } from '../api/bookshelf'
+import { BOOK_TYPE_AUDIO, isAudioBook, mergeDetectedBookType } from '../utils/bookType'
+import { isPureAudioContent } from '../utils/audioPlayback'
 import { invokeRaw } from '../api/invoke'
 import {
   getBookmarks,
@@ -3710,6 +3714,36 @@ export const useReaderStore = defineStore('reader', () => {
     playPreviewSegment(0, plan, session, controller)
   }
 
+  /**
+   * 把检测到的书籍媒体类型（目录脚本 `book.type = 32`、后端 `bookType`、
+   * 或正文本身就是音频直链）合并进当前书与书架副本。
+   *
+   * `persist` 为 true 时把新类型写回书架记录（仅当书已在书架；不会自动加书架）。
+   * 返回是否发生了类型变化 —— 阅读入口据此在文本/听书模式间切换。
+   */
+  async function adoptDetectedBookType(
+    detected: number | null | undefined,
+    persist = false,
+  ): Promise<boolean> {
+    const current = book.value
+    if (!current || detected == null) return false
+    const next = mergeDetectedBookType(current.type, detected)
+    if (next == null) return false
+    current.type = next
+    const shelfBook = shelfStore.books.find((item) => item.bookUrl === current.bookUrl)
+    if (shelfBook) shelfBook.type = next
+    if (persist && shelfBook) {
+      // 书不在书架时只改当前会话类型：用户在听书页点「加入书架」时会带着这个
+      // type 一起保存，不在阅读过程中擅自往书架里加书。
+      void apiSaveBook({ ...shelfBook, type: next })
+        .then((saved) => {
+          if (saved) shelfStore.applySavedBook(saved)
+        })
+        .catch(() => undefined)
+    }
+    return true
+  }
+
   /* ─── Book / chapter ops ─── */
   /**
    * 打开/重载一本书：取详情（缺 tocUrl 时）、取目录、再加载初始章正文。
@@ -3818,13 +3852,20 @@ export const useReaderStore = defineStore('reader', () => {
       }
       // 先取初始章正文并恢复手机端进度，再设置当前章节，
       // 避免 setActiveChapterState 更新阅读时间后遮蔽手机端进度。
-      const chapterList = await getChapterList({
+      const chapterResult = await getChapterListWithMeta({
         bookUrl: b.bookUrl,
         bookSourceUrl: b.origin,
         tocUrl,
       })
       if (requestId !== bookLoadRequestId || book.value?.bookUrl !== b.bookUrl) return
+      const chapterList = chapterResult.chapters
       chapters.value = chapterList
+      // 目录脚本写的 `book.type = 32`（有声书源）会由后端带回 bookType：
+      // 同步到当前书后，阅读入口（ReaderEntryView）会切到听书播放器。
+      if (chapterResult.bookType != null) {
+        await adoptDetectedBookType(chapterResult.bookType)
+        if (requestId !== bookLoadRequestId || book.value?.bookUrl !== b.bookUrl) return
+      }
 
       let initialIndex = chapters.value.length
         ? Math.max(0, Math.min(chapters.value.length - 1, currentIndex.value))
@@ -4079,6 +4120,16 @@ export const useReaderStore = defineStore('reader', () => {
       // 远端书源未标 isVolume 的空正文仍然按解析失败上报。
       if (!chapterContent.trim() && !chapter.isVolume && !localBook) {
         throw new Error('书源正文解析为空，请检查正文规则')
+      }
+      // 有声书源被当成文本打开时的兜底：这类源的正文规则直接返回音频直链
+      // （如喜马拉雅书源返回带签名的 m4a 地址），而书源自身没有声明
+      // `bookSourceType: 1`、目录脚本也没标 `book.type`。整章正文就是一个音频
+      // 地址时把当前书标成有声书，阅读入口随即切到听书播放器并复用这份内容。
+      if (!localBook && !isAudioBook(book.value) && isPureAudioContent(chapterContent)) {
+        const switched = await adoptDetectedBookType(BOOK_TYPE_AUDIO, true)
+        if (switched) {
+          appStore.showToast('已识别为有声书，切换到听书播放', 'success')
+        }
       }
       // 任何拿到正文的路径都入缓存, 而不是只由 loadChapter 回写。
       // 连续阅读的正文是经 buildContinuousChapter 走这条路径取的, 只在 loadChapter
@@ -4487,14 +4538,17 @@ export const useReaderStore = defineStore('reader', () => {
       bookSourceUrl: b.origin,
       ...(normalizeOptionalUrl(b.tocUrl) ? { tocUrl: b.tocUrl } : {}),
     }
-    let list = await getChapterList({ ...base, refresh: 1 })
+    let result = await getChapterListWithMeta({ ...base, refresh: 1 })
+    if (result.bookType != null) void adoptDetectedBookType(result.bookType)
+    let list = result.chapters
     const pollDelays = [300, 900, 1500]
     for (const delay of pollDelays) {
       if (!list.length) break
       await new Promise((resolve) => setTimeout(resolve, delay))
-      const cached = await getChapterList({ ...base })
-      if (cached.length <= list.length) break
-      list = cached
+      const cached = await getChapterListWithMeta({ ...base })
+      if (cached.bookType != null) void adoptDetectedBookType(cached.bookType)
+      if (cached.chapters.length <= list.length) break
+      list = cached.chapters
     }
     return list
   }

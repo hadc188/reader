@@ -66,6 +66,22 @@
     <ConfirmDialog />
     <UpdateProgressDialog />
     <ContextMenu />
+    <!-- 有声书播放引擎常驻于应用根，切换页面/退出播放界面后音频在后台继续播放 -->
+    <audio
+      ref="backgroundAudioElement"
+      class="background-audio-engine"
+      preload="metadata"
+      @loadedmetadata="audioPlayer.onLoadedMetadata"
+      @timeupdate="audioPlayer.onTimeUpdate"
+      @durationchange="audioPlayer.onDurationChange"
+      @playing="audioPlayer.onPlaying"
+      @pause="audioPlayer.onPause"
+      @waiting="audioPlayer.onWaiting"
+      @canplay="audioPlayer.onCanPlay"
+      @ended="audioPlayer.onEnded"
+      @error="audioPlayer.onAudioError"
+    />
+    <AudioMiniPlayer v-if="showAudioMiniPlayer" />
 
     <!-- Toast notifications -->
     <div class="toast-container">
@@ -87,11 +103,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, onBeforeUnmount, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useAppStore } from './stores/app'
+import { useAudioPlayerStore } from './stores/audioPlayer'
 import { useBookshelfStore } from './stores/bookshelf'
 import { useReaderStore } from './stores/reader'
 import { useSourceStore } from './stores/source'
@@ -102,6 +119,7 @@ import UpdateProgressDialog from './components/UpdateProgressDialog.vue'
 import ContextMenu from './components/ContextMenu.vue'
 import TitleBar from './components/TitleBar.vue'
 import AppRouterView from './components/AppRouterView.vue'
+import AudioMiniPlayer from './components/AudioMiniPlayer.vue'
 import { resolveWindowClose } from './utils/windowClose'
 import { resolveShellBackgroundImage } from './utils/readerColor'
 import { hexColorToRgba } from './utils/readerBackground'
@@ -120,9 +138,16 @@ const SettingsReplaceRuleManager = defineAsyncComponent(() => import('./componen
 
 const route = useRoute()
 const appStore = useAppStore()
+const audioPlayer = useAudioPlayerStore()
 const shelfStore = useBookshelfStore()
 const readerStore = useReaderStore()
 const sourceStore = useSourceStore()
+const backgroundAudioElement = ref<HTMLAudioElement | null>(null)
+
+// 离开播放页时若后台仍有音频在播/已就绪，显示迷你控制条，方便暂停或回到播放页。
+const showAudioMiniPlayer = computed(
+  () => route.name !== 'reader' && Boolean(audioPlayer.audioUrl),
+)
 
 const settingsDrawerMounted = useDelayedMount(() => appStore.showSettingsDrawer)
 const sourceManagerMounted = useDelayedMount(() => appStore.showSourceManager)
@@ -265,6 +290,8 @@ const stopTitlebarHeightSync = watch(
 )
 
 onMounted(() => {
+  audioPlayer.bindElement(backgroundAudioElement.value)
+  audioPlayer.startWatching()
   void appStore.runStartupVersionCheck()
   void appStore.applyBossKey().catch(() => undefined)
   void appStore.detectBorderlessKind()
@@ -471,6 +498,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  audioPlayer.stopWatching()
+  audioPlayer.bindElement(null)
   closeUnlisten?.()
   legadoUnlisten?.()
   windowShownUnlisten?.()
@@ -515,6 +544,10 @@ html.reader-transparent-window body #app {
   flex-direction: column;
   position: relative;
   transition: background var(--duration-normal);
+}
+
+.background-audio-engine {
+  display: none;
 }
 
 .app-shell.titlebar-hidden {

@@ -8,7 +8,7 @@ pub const BOOK_TYPE_AUDIO: i32 = 1 << 5;
 pub const BOOK_TYPE_IMAGE: i32 = 1 << 6;
 pub const BOOK_TYPE_WEB_FILE: i32 = 1 << 7;
 
-const MEDIA_TYPE_MASK: i32 =
+pub const MEDIA_TYPE_MASK: i32 =
     BOOK_TYPE_VIDEO | BOOK_TYPE_TEXT | BOOK_TYPE_AUDIO | BOOK_TYPE_IMAGE | BOOK_TYPE_WEB_FILE;
 
 /// 替换书籍类型中的媒体位，保留其他标志位。
@@ -21,6 +21,58 @@ pub fn apply_book_source_type(book: &mut Book, book_source_type: Option<i32>) {
         _ => BOOK_TYPE_TEXT,
     };
     book.r#type = Some((book.r#type.unwrap_or(0) & !MEDIA_TYPE_MASK) | media_type);
+}
+
+/// 保存书籍时的媒体类型处理：书源未声明类型（`bookSourceType` 为 0/缺省）时，
+/// 不覆盖书籍已明确标出的非文本媒体类型。
+///
+/// 有声/漫画书源的目录脚本常用 `book.type = 32`（或 `book.type = 1`）来声明类型，
+/// 而书源自身的 `bookSourceType` 仍是默认 0。若保存时一律按 0 覆盖成 TEXT，
+/// 检测到的有声类型会被下一次保存抹掉，阅读入口又退回文本模式。
+///
+/// `existing` 是保存前书架里同一本书的记录（新书传 `None`）。
+pub fn apply_book_source_type_preserving_detected(
+    book: &mut Book,
+    book_source_type: Option<i32>,
+    existing: Option<&Book>,
+) {
+    if book_source_type.unwrap_or(0) != 0 {
+        apply_book_source_type(book, book_source_type);
+        return;
+    }
+    let incoming = book.r#type.unwrap_or(0) & MEDIA_TYPE_MASK;
+    let existing_media = existing
+        .map(|item| item.r#type.unwrap_or(0) & MEDIA_TYPE_MASK)
+        .unwrap_or(0);
+    let media_type = if incoming != 0 && incoming != BOOK_TYPE_TEXT {
+        incoming
+    } else if existing_media != 0 && existing_media != BOOK_TYPE_TEXT {
+        existing_media
+    } else {
+        BOOK_TYPE_TEXT
+    };
+    book.r#type = Some((book.r#type.unwrap_or(0) & !MEDIA_TYPE_MASK) | media_type);
+}
+
+/// 把书源脚本写入的 `book.type` 归一成媒体位。
+///
+/// 新式书源用 Legado `BookType` 位域（video=4 / text=8 / audio=32 / image=64 /
+/// webFile=128）；旧式数据与脚本仍可能写 1 音频 / 2 图片 / 3 文件 这组小数字
+/// （对应 JS 侧 `book.upType()` 的映射）。
+pub fn normalize_detected_media_type(raw: i32) -> i32 {
+    if raw <= 0 {
+        return BOOK_TYPE_TEXT;
+    }
+    let bits = raw & MEDIA_TYPE_MASK;
+    if bits != 0 {
+        return bits;
+    }
+    match raw {
+        1 => BOOK_TYPE_AUDIO,
+        2 => BOOK_TYPE_IMAGE,
+        3 => BOOK_TYPE_WEB_FILE,
+        _ => BOOK_TYPE_TEXT,
+    }
 }
 
 pub fn is_image_book(book: &Book) -> bool {
@@ -108,5 +160,43 @@ mod tests {
         apply_book_source_type(&mut book, Some(0));
         assert_eq!(book.r#type, Some(BOOK_TYPE_TEXT | (1 << 8)));
         assert!(!is_image_book(&book));
+    }
+
+    #[test]
+    fn detected_media_type_normalizes_legacy_and_bitfield_values() {
+        assert_eq!(normalize_detected_media_type(32), BOOK_TYPE_AUDIO);
+        assert_eq!(normalize_detected_media_type(1), BOOK_TYPE_AUDIO);
+        assert_eq!(normalize_detected_media_type(2), BOOK_TYPE_IMAGE);
+        assert_eq!(normalize_detected_media_type(3), BOOK_TYPE_WEB_FILE);
+        assert_eq!(normalize_detected_media_type(8), BOOK_TYPE_TEXT);
+        assert_eq!(normalize_detected_media_type(0), BOOK_TYPE_TEXT);
+        assert_eq!(normalize_detected_media_type(-3), BOOK_TYPE_TEXT);
+        assert!(normalize_detected_media_type(32) & BOOK_TYPE_AUDIO != 0);
+        assert!(normalize_detected_media_type(1) & BOOK_TYPE_AUDIO != 0);
+        assert_eq!(normalize_detected_media_type(8) & BOOK_TYPE_AUDIO, 0);
+    }
+
+    #[test]
+    fn saving_keeps_detected_audio_type_when_source_declares_no_type() {
+        // 有声书源 bookSourceType=0，目录脚本写了 book.type = 32：保存时不能被 0 覆盖回 TEXT。
+        let mut incoming = Book { r#type: Some(BOOK_TYPE_AUDIO | (1 << 8)), ..Book::default() };
+        apply_book_source_type_preserving_detected(&mut incoming, Some(0), None);
+        assert_eq!(incoming.r#type, Some(BOOK_TYPE_AUDIO | (1 << 8)));
+
+        // 请求里没带类型（如详情合并后 type 丢失），但书架里已是音频：保留书架的音频位。
+        let existing = Book { r#type: Some(BOOK_TYPE_AUDIO), ..Book::default() };
+        let mut incoming = Book { r#type: None, ..Book::default() };
+        apply_book_source_type_preserving_detected(&mut incoming, Some(0), Some(&existing));
+        assert_eq!(incoming.r#type, Some(BOOK_TYPE_AUDIO));
+
+        // 普通新书仍然按 0 落成文本。
+        let mut plain = Book { r#type: None, ..Book::default() };
+        apply_book_source_type_preserving_detected(&mut plain, Some(0), None);
+        assert_eq!(plain.r#type, Some(BOOK_TYPE_TEXT));
+
+        // 书源显式声明了类型时仍以书源为准（比如换到漫画源）。
+        let mut declared = Book { r#type: Some(BOOK_TYPE_TEXT), ..Book::default() };
+        apply_book_source_type_preserving_detected(&mut declared, Some(2), None);
+        assert_eq!(declared.r#type, Some(BOOK_TYPE_IMAGE));
     }
 }

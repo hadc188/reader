@@ -43,11 +43,8 @@ fn evaluate(source: &BookSource, code: &str, values: &Map<String, Value>) -> any
     })
 }
 
-/// Gson LENIENT 风格的宽容 JSON 预处理：给不带引号的对象 key 补引号。
-/// legado 端用 Gson（默认 LENIENT）解析 loginUi，接受 `name: "xxx"` 这类
-/// 裸 key（部分源这么写）；serde_json 是严格 JSON，需要先修复。
-/// 逐字符扫描并跟踪字符串/转义状态，只在「{ 或 , 之后、冒号之前」的位置补引号。
-fn quote_bare_keys(raw: &str) -> String {
+/// 兼容 Gson LENIENT：补裸 key、转义字符串内原始控制字符。
+fn normalize_lenient_json(raw: &str) -> String {
     let chars: Vec<char> = raw.chars().collect();
     let mut out = String::with_capacity(raw.len() + 32);
     let mut i = 0;
@@ -67,6 +64,19 @@ fn quote_bare_keys(raw: &str) -> String {
                 if chars[i] == '"' {
                     i += 1;
                     break;
+                }
+                if chars[i] == '\n' {
+                    out.pop();
+                    out.push_str("\\n");
+                } else if chars[i] == '\r' {
+                    out.pop();
+                    out.push_str("\\r");
+                } else if chars[i] == '\t' {
+                    out.pop();
+                    out.push_str("\\t");
+                } else if (chars[i] as u32) < 0x20 {
+                    out.pop();
+                    out.push_str(&format!("\\u{:04x}", chars[i] as u32));
                 }
                 i += 1;
             }
@@ -108,7 +118,7 @@ fn quote_bare_keys(raw: &str) -> String {
 fn parse_lenient_rows(json: &str) -> anyhow::Result<Vec<LoginField>> {
     match serde_json::from_str(json) {
         Ok(rows) => Ok(rows),
-        Err(strict_err) => match serde_json::from_str(&quote_bare_keys(json)) {
+        Err(strict_err) => match serde_json::from_str(&normalize_lenient_json(json)) {
             Ok(rows) => Ok(rows),
             Err(_) => Err(anyhow::anyhow!("登录表单格式错误: {strict_err}")),
         },

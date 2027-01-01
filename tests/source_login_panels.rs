@@ -10,7 +10,11 @@ use reader_rust::{
     storage::cache::file_cache::FileCache,
 };
 use serde_json::{json, Value};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 fn service() -> (Arc<BookService>, PathBuf) {
     let root = std::env::temp_dir().join(format!("reader-browser-{}", uuid::Uuid::new_v4()));
@@ -166,6 +170,131 @@ async fn label_controls_do_not_break_the_login_form() {
     let view = service.run_source_login(&source, Some("button:0".into()), None).await.unwrap();
     assert_eq!(view["messages"][0], "ok");
     assert_eq!(view["actionCompleted"], true);
+}
+
+#[tokio::test]
+async fn lenient_login_ui_accepts_bare_keys_and_multiline_actions() {
+    let (service, _) = service();
+    let source = book_source_from_value(json!({
+        "bookSourceUrl": format!("https://example.test/{}", uuid::Uuid::new_v4()),
+        "bookSourceName": "宽容表单",
+        "loginUi": r#"[{
+            name: "说明",
+            type: "button",
+            action: "java.longToast(`第一行
+第二行`)",
+            style: {"layout_flexGrow": 1}
+        }]"#
+    }))
+    .unwrap();
+
+    let view = service.login_book_source(&source).await.unwrap();
+    assert_eq!(view["fields"][0]["name"], "说明");
+    assert_eq!(view["fields"][0]["type"], "button");
+
+    let view = service
+        .run_source_login(&source, Some("button:0".into()), None)
+        .await
+        .unwrap();
+    assert_eq!(view["actionCompleted"], true);
+    assert!(
+        view["messages"][0]
+            .as_str()
+            .is_some_and(|message| message.contains("第一行\n第二行"))
+    );
+}
+
+#[tokio::test]
+async fn login_button_in_js_lib_can_read_current_source() {
+    let (service, _) = service();
+    let source = book_source_from_value(json!({
+        "bookSourceUrl": format!("https://example.test/{}", uuid::Uuid::new_v4()),
+        "bookSourceName": "登录脚本库",
+        "jsLib": r#"
+            function loginRows() {
+                return JSON.stringify([{
+                    name: "读取书源",
+                    type: "button",
+                    action: "(function(){return loginSource(java);})()"
+                }]);
+            }
+            function loginSource(java) {
+                var src = java.getSource();
+                src.put('login-source', src.getKey());
+                return 'ok';
+            }
+        "#,
+        "loginUi": "@js:loginRows()"
+    }))
+    .unwrap();
+
+    let view = service.login_book_source(&source).await.unwrap();
+    assert_eq!(view["fields"][0]["name"], "读取书源");
+    let view = service
+        .run_source_login(&source, Some("button:0".into()), None)
+        .await
+        .unwrap();
+    assert_eq!(view["actionCompleted"], true);
+    assert_eq!(
+        read(&service, &source, "source.get('login-source')"),
+        source.book_source_url
+    );
+}
+
+#[tokio::test]
+async fn verification_code_uses_browser_panel_input_value() {
+    let (service, _) = service();
+    let source = book_source_from_value(json!({
+        "bookSourceUrl": format!("https://example.test/{}", uuid::Uuid::new_v4()),
+        "bookSourceName": "验证码登录",
+        "loginUi": [{"name": "输入验证码", "type": "button", "action": "readCaptcha()"}],
+        "loginUrl": r#"
+            function readCaptcha() {
+                source.setVariable(java.getVerificationCode('https://example.test/captcha.png'));
+            }
+        "#
+    }))
+    .unwrap();
+    let observed = Arc::new(Mutex::new(None));
+    let observed_by_handler = Arc::clone(&observed);
+    let panel_html = Arc::new(Mutex::new(None));
+    let panel_html_by_handler = Arc::clone(&panel_html);
+    let handler: BrowserHandler = BrowserHandler::interactive(move |request| {
+        let panel_id = request.panel_id.clone().expect("验证码面板应已注册");
+        *panel_html_by_handler.lock().unwrap() =
+            get_source_panel(&panel_id).map(|panel| panel.html);
+        *observed_by_handler.lock().unwrap() = Some(request);
+        complete_browser(
+            &panel_id,
+            BrowserPage {
+                url: "https://example.test/captcha".to_string(),
+                body: r#"<input id="reader-verification-code" value="AB12">"#.to_string(),
+            },
+        )
+    });
+
+    service
+        .run_source_login_with_browser(
+            &source,
+            Some("button:0".into()),
+            None,
+            Some(handler),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(read(&service, &source, "source.getVariable()"), "AB12");
+    let request = observed.lock().unwrap().clone().expect("应打开验证码面板");
+    assert!(request.await_result);
+    assert!(!request.external_window);
+    assert_eq!(request.title.as_deref(), Some("请输入验证码"));
+    assert!(
+        panel_html
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|html| html.contains("https://example.test/captcha.png"))
+    );
 }
 
 /// 不认识的控件类型既不能整页失败，也不该混进取值 map。

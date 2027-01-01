@@ -3132,6 +3132,28 @@ const JS_PRELUDE: &str = r#"(function (g) {
   src.loginUi = si.loginUi;
   src.getLoginUrl = function () { return S(si.loginUrl); };
   src.getLoginUi = function () { return S(si.loginUi); };
+  J.getSource = function () { return src; };
+  J.getVerificationCode = function (imageUrl) {
+    var escapeAttr = function (value) {
+      return S(value).replace(/&/g, '&amp;').replace(/"/g, '&quot;')
+        .replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    };
+    var src = S(imageUrl);
+    var html = '<!DOCTYPE html><html><head><meta charset="utf-8"><title>输入验证码</title>'
+      + '<style>body{font-family:sans-serif;padding:20px;text-align:center}'
+      + 'img{max-width:100%;height:auto}input{box-sizing:border-box;width:100%;'
+      + 'max-width:320px;padding:10px;margin-top:16px;font-size:18px}</style></head><body>'
+      + '<img src="' + escapeAttr(src) + '" alt="验证码"><br>'
+      + '<input id="reader-verification-code" type="text" autocomplete="off" placeholder="请输入图片验证码">'
+      + '</body></html>';
+    var r = JSON.parse(g.__await_browser(src, '请输入验证码', html));
+    if (!r.ok) throw new Error(r.error || '验证码输入已取消');
+    var body = S(r.page && r.page.body);
+    var tag = body.match(/<input[^>]*id=["']reader-verification-code["'][^>]*>/i);
+    var value = tag && tag[0].match(/\bvalue=["']([^"']*)["']/i);
+    return value ? value[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+      .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').trim() : '';
+  };
   // legado 的 `getVariable()` 在**无值**时返回空串，不是 `undefined`/`null`。
   //
   // 书源普遍写 `var v = source.getVariable(); if (v == "") { set(0); }` 做首次

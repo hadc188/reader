@@ -471,9 +471,9 @@ fn build_builder_base(timeout_secs: u64, proxy: Option<&str>) -> anyhow::Result<
         // Cookie，而那一层本来也是明文 HTTP 也照发。
         .danger_accept_invalid_certs(true)
         .danger_accept_invalid_hostnames(true)
-        // 收敛空闲连接池。
-        .pool_max_idle_per_host(4)
-        .pool_idle_timeout(Duration::from_secs(30))
+        // 收敛空闲连接池，减少多源搜索后大量书源客户端各自保留空闲 socket 与 TLS 会话。
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(20))
         // 连接阶段：沿用可配置的 `request_timeout_secs`。
         .connect_timeout(Duration::from_secs(timeout_secs.max(1)))
         // 读取阶段：按 legado 的 60s。`timeout` 是 reqwest 的**总**超时，

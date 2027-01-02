@@ -62,7 +62,7 @@ async fn route(
         "/chapterImage" => chapter_image_route(state, query).await,
         "/audio" => audio_route(state, query, request.method(), request.headers()).await,
         "/epub" => epub_route(state, query).await,
-        "/pdf" => pdf_route(state, query).await,
+        "/pdf" => pdf_route(state, query, request.method(), request.headers()).await,
         "/files" => files_route(state, query).await,
         // 其余路径一律 404。
         //
@@ -1648,9 +1648,26 @@ async fn local_pdf_cover_route(
 
 /// 本地 PDF 原始文件: `/pdf?bookUrl=local-pdf:<hash>`。
 ///
-/// 前端 pdf.js 整本取走自己渲染 (与 Legado 的 PdfRenderer 同一分工: 后端只
-/// 管文件, 页面光栅化在前端)。bookUrl 在 service 侧校验 32 位 hex, 无路径穿越面。
-pub async fn pdf_route(state: &AppState, query: &str) -> tauri::http::Response<Vec<u8>> {
+/// 支持单区间 HTTP `Range`（206 Partial Content）：前端 pdf.js 只拉取交叉引用表与当前页
+/// 所需的 64 KiB 区间，不再把整本 PDF 读进 Rust `Vec<u8>` 和 JS `Uint8Array`。
+/// bookUrl 在 service 侧校验 32 位 hex, 无路径穿越面。
+pub async fn pdf_route(
+    state: &AppState,
+    query: &str,
+    method: &http::Method,
+    request_headers: &http::HeaderMap,
+) -> tauri::http::Response<Vec<u8>> {
+    if method == http::Method::OPTIONS {
+        return pdf_options_response();
+    }
+    if method != http::Method::GET && method != http::Method::HEAD {
+        return http::Response::builder()
+            .status(405)
+            .header(http::header::ALLOW, "GET, HEAD, OPTIONS")
+            .header("access-control-allow-origin", "*")
+            .body(Vec::new())
+            .unwrap_or_default();
+    }
     let params: HashMap<String, String> =
         serde_urlencoded::from_str(query).unwrap_or_default();
     let book_url = params.get("bookUrl").map(String::as_str).unwrap_or_default();
@@ -1660,17 +1677,85 @@ pub async fn pdf_route(state: &AppState, query: &str) -> tauri::http::Response<V
             .body(Vec::new())
             .unwrap_or_default();
     }
+    let range_header = request_headers
+        .get(http::header::RANGE)
+        .and_then(|value| value.to_str().ok());
     match state
         .local_pdf_book_service
-        .read_pdf_file("default", book_url)
+        .read_pdf_range("default", book_url, range_header)
         .await
     {
-        Ok(bytes) => bytes_response(bytes, "application/pdf", Some("private, max-age=3600")),
+        Ok(result) => build_pdf_range_response(result, method == http::Method::HEAD),
         Err(_) => http::Response::builder()
             .status(404)
+            .header("access-control-allow-origin", "*")
             .body(Vec::new())
             .unwrap_or_default(),
     }
+}
+
+/// 跨源时向脚本暴露 `Content-Range`，否则 pdf.js 判定不支持 Range 而退回整本下载。
+const PDF_CORS_EXPOSE_HEADERS: &str = "Content-Range, Accept-Ranges, Content-Length";
+
+fn pdf_options_response() -> tauri::http::Response<Vec<u8>> {
+    http::Response::builder()
+        .status(204)
+        .header("access-control-allow-origin", "*")
+        .header("access-control-allow-methods", "GET, HEAD, OPTIONS")
+        .header("access-control-allow-headers", "Range")
+        .header("access-control-expose-headers", PDF_CORS_EXPOSE_HEADERS)
+        .header("access-control-max-age", "86400")
+        .body(Vec::new())
+        .unwrap_or_default()
+}
+
+fn build_pdf_range_response(
+    result: crate::service::local_pdf_book::LocalPdfRangeResult,
+    head_only: bool,
+) -> tauri::http::Response<Vec<u8>> {
+    use crate::service::local_pdf_book::{LocalPdfRangeResult, LocalPdfSlice};
+
+    let slice = match result {
+        LocalPdfRangeResult::Unsatisfiable { total_len } => {
+            return http::Response::builder()
+                .status(416)
+                .header(http::header::CONTENT_TYPE, "application/pdf")
+                .header(http::header::ACCEPT_RANGES, "bytes")
+                .header(
+                    http::header::CONTENT_RANGE,
+                    format!("bytes */{total_len}"),
+                )
+                .header("access-control-allow-origin", "*")
+                .header("access-control-expose-headers", PDF_CORS_EXPOSE_HEADERS)
+                .body(Vec::new())
+                .unwrap_or_default();
+        }
+        LocalPdfRangeResult::Slice(slice) => slice,
+    };
+    let LocalPdfSlice {
+        bytes,
+        start,
+        total_len,
+        is_partial,
+    } = slice;
+    let body_len = bytes.len();
+    let end = start.saturating_add(body_len.saturating_sub(1) as u64);
+    let mut builder = http::Response::builder()
+        .status(if is_partial { 206 } else { 200 })
+        .header(http::header::CONTENT_TYPE, "application/pdf")
+        .header(http::header::ACCEPT_RANGES, "bytes")
+        .header(http::header::CONTENT_LENGTH, body_len.to_string())
+        .header(http::header::CACHE_CONTROL, "private, max-age=3600")
+        .header("access-control-allow-origin", "*")
+        .header("cross-origin-resource-policy", "cross-origin")
+        .header("access-control-expose-headers", PDF_CORS_EXPOSE_HEADERS);
+    if is_partial && body_len > 0 {
+        builder = builder.header(
+            http::header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{total_len}"),
+        );
+    }
+    builder.body(if head_only { Vec::new() } else { bytes }).unwrap_or_default()
 }
 
 pub async fn epub_route(state: &AppState, query: &str) -> tauri::http::Response<Vec<u8>> {
@@ -3095,6 +3180,57 @@ mod tests {
         } else {
             assert_eq!(origin, "reader://localhost");
         }
+    }
+
+    #[test]
+    fn pdf_range_response_sets_206_and_exposes_content_range() {
+        use crate::service::local_pdf_book::{LocalPdfRangeResult, LocalPdfSlice};
+        let response = build_pdf_range_response(
+            LocalPdfRangeResult::Slice(LocalPdfSlice {
+                bytes: vec![1u8, 2, 3, 4],
+                start: 1024,
+                total_len: 100_000,
+                is_partial: true,
+            }),
+            false,
+        );
+        assert_eq!(response.status(), 206);
+        assert_eq!(response.headers()[http::header::CONTENT_RANGE], "bytes 1024-1027/100000");
+        assert_eq!(response.headers()[http::header::CONTENT_LENGTH], "4");
+        assert_eq!(response.headers()[http::header::ACCEPT_RANGES], "bytes");
+        assert!(response.headers()["access-control-expose-headers"]
+            .to_str()
+            .unwrap()
+            .contains("Content-Range"));
+        assert_eq!(response.body().as_slice(), &[1u8, 2, 3, 4]);
+    }
+
+    #[test]
+    fn pdf_unsatisfiable_and_head_responses_are_well_formed() {
+        use crate::service::local_pdf_book::{LocalPdfRangeResult, LocalPdfSlice};
+        let unsatisfiable = build_pdf_range_response(
+            LocalPdfRangeResult::Unsatisfiable { total_len: 4096 },
+            false,
+        );
+        assert_eq!(unsatisfiable.status(), 416);
+        assert_eq!(unsatisfiable.headers()[http::header::CONTENT_RANGE], "bytes */4096");
+
+        let head = build_pdf_range_response(
+            LocalPdfRangeResult::Slice(LocalPdfSlice {
+                bytes: vec![9u8; 64],
+                start: 0,
+                total_len: 64,
+                is_partial: false,
+            }),
+            true,
+        );
+        assert_eq!(head.status(), 200);
+        assert_eq!(head.headers()[http::header::CONTENT_LENGTH], "64");
+        assert!(head.body().is_empty());
+
+        let options = pdf_options_response();
+        assert_eq!(options.status(), 204);
+        assert_eq!(options.headers()["access-control-allow-headers"], "Range");
     }
 
     #[test]

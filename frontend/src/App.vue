@@ -136,6 +136,18 @@ function warmReaderChunks() {
   ]).catch(() => undefined)
 }
 
+// 空闲预热弹窗代码模块（不挂载实例），避免首次打开在入场动画里同步加载 chunk。
+function warmSettingsChunks() {
+  void Promise.all([
+    import('./components/SettingsDrawer.vue'),
+    import('./components/SourceManager.vue'),
+    import('./components/BookmarkManager.vue'),
+    import('./components/WebdavManager.vue'),
+    import('./components/TxtTocRuleManager.vue'),
+    import('./components/SettingsReplaceRuleManager.vue'),
+  ]).catch(() => undefined)
+}
+
 // 管理弹窗按需异步加载，关闭后延迟卸载释放实例。
 const SettingsDrawer = defineAsyncComponent(() => import('./components/SettingsDrawer.vue'))
 const SourceManager = defineAsyncComponent(() => import('./components/SourceManager.vue'))
@@ -159,7 +171,21 @@ const showAudioFloatingPlayer = computed(() =>
     || readerStore.book?.bookUrl !== audioPlayer.book?.bookUrl
   ),
 )
-const settingsDrawerMounted = useDelayedMount(() => appStore.showSettingsDrawer)
+const hasNativeAudioActivity = computed(() =>
+  audioPlayer.isPlaying || readerStore.isSpeaking || readerStore.isSpeechLoading,
+)
+
+async function syncWebviewAudioState() {
+  if (!('__TAURI_INTERNALS__' in window)) return
+  const { invoke } = await import('@tauri-apps/api/core')
+  await invoke('set_webview_audio_active', { active: hasNativeAudioActivity.value })
+}
+
+watch(hasNativeAudioActivity, () => {
+  void syncWebviewAudioState().catch(() => undefined)
+}, { immediate: true })
+// 滑出动画为 400ms，延迟卸载须排在动画完成后。
+const settingsDrawerMounted = useDelayedMount(() => appStore.showSettingsDrawer, 450)
 const sourceManagerMounted = useDelayedMount(() => appStore.showSourceManager)
 const webdavManagerMounted = useDelayedMount(() => appStore.showWebdavManager)
 const bookmarkManagerMounted = useDelayedMount(() => appStore.showBookmarkManager)
@@ -310,6 +336,14 @@ onMounted(() => {
     } else {
       window.setTimeout(warmReaderChunks, 120)
     }
+    // 稍后排第二次空闲，避免和阅读模块预热抢同一批主线程时间片。
+    window.setTimeout(() => {
+      if (typeof requestIdleCallback === 'function') {
+        requestIdleCallback(warmSettingsChunks, { timeout: 3000 })
+      } else {
+        warmSettingsChunks()
+      }
+    }, 1500)
   }
   void appStore.runStartupVersionCheck()
   void appStore.applyBossKey().catch(() => undefined)
@@ -542,6 +576,7 @@ onBeforeUnmount(() => {
 function persistAudioWhenHidden() {
   if (document.visibilityState !== 'hidden') return
   audioPlayer.persistProgress()
+  if (!audioPlayer.isPlaying) audioPlayer.releaseIdleAudioSource()
 }
 
 function persistAudioProgress() {

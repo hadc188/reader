@@ -5,7 +5,6 @@
 )]
 
 mod portable;
-mod webview_memory;
 mod win;
 
 use reader_rust::api::commands::window::CLOSE_REQUEST_HANDLED;
@@ -101,9 +100,8 @@ fn reveal(window: &tauri::WebviewWindow, state: &RevealState) {
     reader_rust::api::commands::window::force_full_redraw(window);
 }
 
-/// 显示主窗口前先恢复 WebView2 的正常内存级别。
+/// 显示主窗口（恢复 WebView2 可见性、解除挂起与 Normal 内存级别）。
 fn show_main_window(window: &tauri::WebviewWindow) {
-    webview_memory::apply(window, webview_memory::MemoryLevel::Normal);
     reader_rust::api::commands::window::show_main_window(window);
 }
 
@@ -315,15 +313,18 @@ fn start(app: &mut App, paths: &portable::Paths) -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     let window = window
         .data_directory(paths.webview_data.clone())
-        // 关闭非必要 Edge 后台子系统，收敛缓存与 V8 堆体积。
         .additional_browser_args(
-            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,AutofillServerCommunication,HeavyAdIntervention \
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,AutofillServerCommunication,HeavyAdIntervention,AudioServiceOutOfProcess,BackForwardCache,Prerender2 \
              --disable-background-networking \
              --disable-component-update \
              --disable-sync \
              --disable-domain-reliability \
              --disable-default-apps \
              --disk-cache-size=16777216 \
+             --renderer-process-limit=3 \
+             --process-per-site \
+             --ui-disable-partial-swap \
+             --disable-partial-raster \
              --js-flags=--optimize-for-size",
         );
     let window = window
@@ -517,27 +518,30 @@ fn start(app: &mut App, paths: &portable::Paths) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 最小化/隐藏后延迟进入低内存模式，恢复可见时回到正常级别。
+/// 最小化后延迟进入低内存模式，恢复可见时回到正常级别（状态机在 `window` 模块）。
 #[cfg(target_os = "windows")]
 fn setup_webview_memory_events(window: tauri::WebviewWindow, page_ready: Arc<RevealState>) {
+    use reader_rust::api::commands::window as window_cmds;
     let event_window = window.clone();
-    window.on_window_event(move |event| match event {
-        WindowEvent::Focused(true) => {
-            webview_memory::apply(&event_window, webview_memory::MemoryLevel::Normal);
+    window.on_window_event(move |event| {
+        if !page_ready.revealed.load(Ordering::SeqCst) {
+            return;
         }
-        WindowEvent::Resized(_) if event_window.is_minimized().unwrap_or(false) => {
-            let target = event_window.clone();
-            let page_ready = Arc::clone(&page_ready);
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                if page_ready.revealed.load(Ordering::SeqCst)
-                    && target.is_minimized().unwrap_or(false)
-                {
-                    webview_memory::apply(&target, webview_memory::MemoryLevel::Low);
+        match event {
+            WindowEvent::Focused(true) => {
+                if !window_cmds::is_window_in_background(&event_window) {
+                    window_cmds::restore_webview_foreground(&event_window);
                 }
-            });
+            }
+            WindowEvent::Resized(_) => {
+                if event_window.is_minimized().unwrap_or(false) {
+                    window_cmds::schedule_hidden_low_memory(event_window.clone());
+                } else if !window_cmds::is_window_in_background(&event_window) {
+                    window_cmds::restore_webview_foreground(&event_window);
+                }
+            }
+            _ => {}
         }
-        _ => {}
     });
 }
 

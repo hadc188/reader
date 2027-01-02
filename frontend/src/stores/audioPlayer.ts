@@ -360,6 +360,18 @@ export const useAudioPlayerStore = defineStore('audioPlayer', () => {
     resetState()
   }
 
+  // 后台暂停时释放音频源，保留播放位置。
+  function releaseIdleAudioSource() {
+    if (!book.value || isPlaying.value || !audioUrl.value) return
+    generation += 1
+    autoplayWhenReady = false
+    loadingSource.value = false
+    buffering.value = false
+    detachAudioSource()
+    resolvedUrls.clear()
+    audioUrl.value = ''
+  }
+
   return {
     book,
     chapters,
@@ -395,5 +407,6 @@ export const useAudioPlayerStore = defineStore('audioPlayer', () => {
     reloadPlayback,
     setPlaybackRate,
     stop,
+    releaseIdleAudioSource,
   }
 })

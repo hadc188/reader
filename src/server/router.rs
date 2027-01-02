@@ -593,8 +593,11 @@ async fn audio(State(state): State<AppState>, request: axum::extract::Request) -
     )
 }
 
-async fn pdf(State(state): State<AppState>, uri: Uri) -> Response {
-    from_tauri_response(crate::api::protocol::pdf_route(&state, &query_string(&uri)).await)
+async fn pdf(State(state): State<AppState>, request: axum::extract::Request) -> Response {
+    let query = query_string(request.uri());
+    let method = request.method().clone();
+    let headers = request.headers().clone();
+    from_tauri_response(crate::api::protocol::pdf_route(&state, &query, &method, &headers).await)
 }
 
 async fn epub(State(state): State<AppState>, uri: Uri) -> Response {

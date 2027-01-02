@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use serde::Serialize;
@@ -35,6 +35,15 @@ pub fn normalize_window_opacity(value: f64) -> f64 {
 /// 当前窗口上是否留着本进程写入的非 255 alpha。
 /// 100% 且未改过 alpha 时跳过分层窗口 API，避免透明 WebView2 窗口合成丢首帧。
 static LAYERED_ALPHA_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// 是否仍有后台音频在运行（有则不挂起脚本）。
+static WEBVIEW_AUDIO_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 是否希望保持后台低内存状态，恢复前台时立即清掉以作废延迟任务和挂起回调。
+static WEBVIEW_LOW_MEMORY_DESIRED: AtomicBool = AtomicBool::new(false);
+/// 低内存调度代次，作废过期的延迟任务。
+static LOW_MEMORY_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// 当前是否已应用低内存配置，避免重复焦点事件反复下发 COM 调用。
+static WEBVIEW_LOW_MEMORY_APPLIED: AtomicBool = AtomicBool::new(false);
 
 /// 把不透明度写到窗口上（不记录状态）。
 ///
@@ -134,18 +143,15 @@ pub fn force_full_redraw(window: &tauri::WebviewWindow) {
 #[cfg(not(target_os = "windows"))]
 pub fn force_full_redraw(_window: &tauri::WebviewWindow) {}
 
-/// WebView2 内存使用目标级别。
-///
-/// `Low` 请求 Chromium 主动回收 V8 堆、离屏图片解码缓存并换出空闲页，不暂停脚本；
-/// 窗口回到前台可见时必须恢复 `Normal`。
+/// WebView2 内存级别（`Low` 回收缓存但不暂停脚本，回前台须恢复 `Normal`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WebviewMemoryLevel {
+enum WebviewMemoryLevel {
     Normal,
     Low,
 }
 
-/// 调整主窗口 WebView2 内存级别（非 Windows 为空操作）。
-pub fn apply_webview_memory_level(window: &tauri::WebviewWindow, level: WebviewMemoryLevel) {
+/// 调整 WebView2 内存级别（非 Windows 为空操作）。
+fn apply_webview_memory_level(window: &tauri::WebviewWindow, level: WebviewMemoryLevel) {
     #[cfg(target_os = "windows")]
     {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -171,6 +177,116 @@ pub fn apply_webview_memory_level(window: &tauri::WebviewWindow, level: WebviewM
     {
         let _ = (window, level);
     }
+}
+
+/// 窗口是否处于隐藏到托盘或最小化状态（两者都不应继续占用前台渲染资源）。
+pub fn is_window_in_background(window: &tauri::WebviewWindow) -> bool {
+    !window.is_visible().unwrap_or(true) || window.is_minimized().unwrap_or(false)
+}
+
+/// 显式设置 WebView2 `IsVisible`（仅 Win32 hide/最小化不会置 false，无法释放合成表面）。
+#[cfg(target_os = "windows")]
+fn set_webview_visibility(window: &tauri::WebviewWindow, visible: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller;
+    use windows::core::Interface;
+
+    let _ = window.with_webview(move |platform| {
+        let Ok(controller) = platform.controller().cast::<ICoreWebView2Controller>() else {
+            return;
+        };
+        // SAFETY: controller 为当前主窗口的活实例，with_webview 在所属线程执行。
+        let _ = unsafe { controller.SetIsVisible(visible) };
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_webview_visibility(_window: &tauri::WebviewWindow, _visible: bool) {}
+
+/// 挂起/恢复 WebView。`TrySuspend` 异步完成前若已恢复前台或播放音频，回调里补 `Resume`。
+#[cfg(target_os = "windows")]
+fn set_webview_suspended(window: &tauri::WebviewWindow, suspended: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Controller, ICoreWebView2_3,
+    };
+    use webview2_com::TrySuspendCompletedHandler;
+    use windows::core::Interface;
+
+    let _ = window.with_webview(move |platform| {
+        let Ok(controller) = platform.controller().cast::<ICoreWebView2Controller>() else {
+            return;
+        };
+        let Ok(webview) = (unsafe { controller.CoreWebView2() }) else {
+            return;
+        };
+        let Ok(webview) = webview.cast::<ICoreWebView2_3>() else {
+            return;
+        };
+        if suspended {
+            // 回调已在 WebView2 UI 线程，直接调句柄 Resume，不可再 with_webview 阻塞切线程（自死锁）。
+            let resume_webview = webview.clone();
+            let handler = TrySuspendCompletedHandler::create(Box::new(move |_result, suspended| {
+                if suspended
+                    && (!WEBVIEW_LOW_MEMORY_DESIRED.load(Ordering::SeqCst)
+                        || WEBVIEW_AUDIO_ACTIVE.load(Ordering::SeqCst))
+                {
+                    // SAFETY: resume_webview 为该回调所属的同一个 ICoreWebView2_3 实例。
+                    let _ = unsafe { resume_webview.Resume() };
+                }
+                Ok(())
+            }));
+            // SAFETY: webview 来自当前主窗口。
+            if let Err(error) = unsafe { webview.TrySuspend(&handler) } {
+                tracing::debug!("WebView2 TrySuspend 未受理: {error}");
+            }
+        } else {
+            // SAFETY: Resume 对未挂起的 WebView 是幂等的（失败仅忽略返回结果）。
+            let _ = unsafe { webview.Resume() };
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_webview_suspended(_window: &tauri::WebviewWindow, _suspended: bool) {}
+
+/// 恢复前台正常内存状态：取消挂起、恢复控制器可见性并拉回 Normal。
+pub fn restore_webview_foreground(window: &tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        WEBVIEW_LOW_MEMORY_DESIRED.store(false, Ordering::SeqCst);
+        LOW_MEMORY_GENERATION.fetch_add(1, Ordering::SeqCst);
+        if !WEBVIEW_LOW_MEMORY_APPLIED.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        // 先 Resume 再标可见，减少恢复首帧残影。
+        set_webview_suspended(window, false);
+        set_webview_visibility(window, true);
+        apply_webview_memory_level(window, WebviewMemoryLevel::Normal);
+        // 后台 Low 丢弃的瓦片可能未补齐，立即整窗重绘并在异步 Resume 后再补一次。
+        force_full_redraw(window);
+        let window_for_delayed_redraw = window.clone();
+        let app_handle = window.app_handle().clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let _ = app_handle.run_on_main_thread(move || {
+                force_full_redraw(&window_for_delayed_redraw);
+            });
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = window;
+}
+
+/// 后台音频播放时恢复脚本（保留 `IsVisible=false` 与 Low 内存级别，不占前台合成资源）。
+fn resume_webview_for_background_audio(window: &tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        WEBVIEW_LOW_MEMORY_APPLIED.store(true, Ordering::SeqCst);
+        set_webview_suspended(window, false);
+        set_webview_visibility(window, false);
+        apply_webview_memory_level(window, WebviewMemoryLevel::Low);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = window;
 }
 
 /// 压缩 Rust 进程堆并归还非活跃物理工作集页（仅 Windows 生效）。
@@ -200,26 +316,38 @@ pub fn trim_process_heap() {
     }
 }
 
-/// 窗口隐藏后延迟切入低内存模式并回收后端缓存。
+/// 隐藏/最小化后延迟 2s 切入后台低内存并回收缓存；代次令牌作废过期任务。
 pub fn schedule_hidden_low_memory(window: tauri::WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
+        WEBVIEW_LOW_MEMORY_DESIRED.store(true, Ordering::SeqCst);
+        let generation = LOW_MEMORY_GENERATION
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
         let app_handle = window.app_handle().clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(2));
-            let hidden = !window.is_visible().unwrap_or(true)
-                || window.is_minimized().unwrap_or(false);
-            if hidden {
-                apply_webview_memory_level(&window, WebviewMemoryLevel::Low);
-                if let Some(state) = app_handle.try_state::<crate::api::AppState>() {
-                    let state = state.inner().clone();
-                    tauri::async_runtime::spawn(async move {
-                        trim_backend_caches(&state).await;
-                        trim_process_heap();
-                    });
-                } else {
+            if !WEBVIEW_LOW_MEMORY_DESIRED.load(Ordering::SeqCst)
+                || LOW_MEMORY_GENERATION.load(Ordering::SeqCst) != generation
+                || !is_window_in_background(&window)
+            {
+                return;
+            }
+            WEBVIEW_LOW_MEMORY_APPLIED.store(true, Ordering::SeqCst);
+            apply_webview_memory_level(&window, WebviewMemoryLevel::Low);
+            set_webview_visibility(&window, false);
+            // 有后台朗读/音频时只隐藏合成输出并降内存级别，不冻结脚本。
+            if !WEBVIEW_AUDIO_ACTIVE.load(Ordering::SeqCst) {
+                set_webview_suspended(&window, true);
+            }
+            if let Some(state) = app_handle.try_state::<crate::api::AppState>() {
+                let state = state.inner().clone();
+                tauri::async_runtime::spawn(async move {
+                    trim_backend_caches(&state).await;
                     trim_process_heap();
-                }
+                });
+            } else {
+                trim_process_heap();
             }
         });
     }
@@ -230,7 +358,7 @@ pub fn schedule_hidden_low_memory(window: tauri::WebviewWindow) {
 }
 
 /// 裁剪全部后端内存缓存并收缩 SQLite 页缓存。
-pub async fn trim_backend_caches(state: &crate::api::AppState) {
+async fn trim_backend_caches(state: &crate::api::AppState) {
     state.book_service.trim_idle_caches().await;
     state.local_epub_book_service.trim_caches().await;
     state.local_txt_book_service.trim_caches().await;
@@ -250,21 +378,31 @@ pub async fn trim_app_memory(
 
     #[cfg(target_os = "windows")]
     if let Some(window) = app.get_webview_window("main") {
-        // 短脉冲 Low → Normal 触发 Chromium 回收离屏缓存后恢复前台级别。
-        apply_webview_memory_level(&window, WebviewMemoryLevel::Low);
-        let restore_window = window.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-            let visible = restore_window.is_visible().unwrap_or(false)
-                && !restore_window.is_minimized().unwrap_or(false);
-            if visible {
-                apply_webview_memory_level(&restore_window, WebviewMemoryLevel::Normal);
-            }
-        });
+        // 仅后台切 Low；前台 Low→Normal 脉冲会触发 V8 GC 导致弹窗收尾卡顿。
+        if is_window_in_background(&window) {
+            apply_webview_memory_level(&window, WebviewMemoryLevel::Low);
+        }
     }
     #[cfg(not(target_os = "windows"))]
     let _ = app;
 
+    Ok(())
+}
+
+/// 同步后台音频状态。
+#[tauri::command]
+pub fn set_webview_audio_active(app: tauri::AppHandle, active: bool) -> Result<(), String> {
+    WEBVIEW_AUDIO_ACTIVE.store(active, Ordering::SeqCst);
+    if let Some(window) = app.get_webview_window("main") {
+        if is_window_in_background(&window) {
+            if active {
+                // 若 WebView 正处于后台挂起态，必须立刻恢复脚本，否则音频流静默中断。
+                resume_webview_for_background_audio(&window);
+            } else {
+                schedule_hidden_low_memory(window);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -273,6 +411,12 @@ pub async fn trim_app_memory(
 /// 老板键、托盘和单实例唤起都走这里，确保每次都重放整窗透明度并取消最小化；
 /// 只调用 `show()` 会让部分显示路径看起来正常、老板键恢复时却丢失透明度。
 pub fn show_main_window(window: &tauri::WebviewWindow) {
+    // 托盘/老板键恢复无条件 Resume + 恢复可见（对未挂起实例幂等）。
+    WEBVIEW_LOW_MEMORY_DESIRED.store(false, Ordering::SeqCst);
+    LOW_MEMORY_GENERATION.fetch_add(1, Ordering::SeqCst);
+    WEBVIEW_LOW_MEMORY_APPLIED.store(false, Ordering::SeqCst);
+    set_webview_suspended(window, false);
+    set_webview_visibility(window, true);
     apply_webview_memory_level(window, WebviewMemoryLevel::Normal);
     reapply_window_opacity(window);
     let _ = window.show();

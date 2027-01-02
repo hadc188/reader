@@ -206,6 +206,7 @@ pub fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + '
         commands::window::set_borderless_mode,
         commands::window::acknowledge_close_request,
         commands::window::trim_app_memory,
+        commands::window::set_webview_audio_active,
         // Web 阅读模式的开关与状态。放在库侧注册, 因为桌面壳无法往
         // `generate_handler!` 的闭包里追加命令。
         crate::server::control::get_web_status,

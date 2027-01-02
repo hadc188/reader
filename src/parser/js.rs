@@ -88,6 +88,8 @@ const JS_LIB_RETRY_AFTER: Duration = Duration::from_secs(60);
 const JS_MAX_STACK_SIZE: usize = 1024 * 1024;
 /// QuickJS GC 触发阈值（2 MiB），避免缓存上下文在高频解析后堆持续膨胀。
 const JS_GC_THRESHOLD_BYTES: usize = 2 * 1024 * 1024;
+/// JS 沙盒堆上限（192 MiB），拦截失控分配避免拖垮主进程。
+const JS_RUNTIME_MEMORY_LIMIT: usize = 192 * 1024 * 1024;
 const DEFAULT_JS_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 /// WebView UA，与请求 UA 保持区分。
 const WEBVIEW_JS_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0";
@@ -3496,6 +3498,7 @@ fn with_reusable_context<T>(
     if nested {
         let runtime = Runtime::new()?;
         runtime.set_max_stack_size(JS_MAX_STACK_SIZE);
+        runtime.set_memory_limit(JS_RUNTIME_MEMORY_LIMIT);
         runtime.set_gc_threshold(JS_GC_THRESHOLD_BYTES);
         let context = Context::full(&runtime)?;
         return context.with(|ctx| f(ctx, true));
@@ -3518,6 +3521,7 @@ fn with_reusable_context<T>(
             });
             let runtime = Runtime::new()?;
             runtime.set_max_stack_size(JS_MAX_STACK_SIZE);
+            runtime.set_memory_limit(JS_RUNTIME_MEMORY_LIMIT);
             runtime.set_gc_threshold(JS_GC_THRESHOLD_BYTES);
             let context = Context::full(&runtime)?;
             JS_CONTEXT.with(|cell| {
@@ -4626,6 +4630,7 @@ fn eval_js_inner_with_source(
         for transient in [
             "input",
             "result",
+            "src",
             "__inputSnapshot",
             "__result",
             "java",
@@ -4645,6 +4650,12 @@ fn eval_js_inner_with_source(
             "chapters",
         ] {
             let _ = globals.set(transient, undef.clone());
+        }
+        // 自定义 bindings 可能含整页 HTML，一并解除全局引用让 GC 回收。
+        if let Some(bindings) = bindings {
+            for key in bindings.keys() {
+                let _ = globals.set(key.as_str(), undef.clone());
+            }
         }
         Ok(result)
     }).map_err(|err| { push_js_log(format!("[脚本] {err}")); err })

@@ -48,6 +48,17 @@ describe('source store availability version', () => {
     await store.fetchSources(true)
     expect(store.availabilityVersion).toBe(2)
   })
+  it('commitSources syncs list and version without a second IPC fetch', () => {
+    const store = useSourceStore()
+    store.commitSources([source('https://a.example')])
+    expect(store.sources).toHaveLength(1)
+    expect(store.availabilityVersion).toBe(0)
+    expect(getBookSourcesMock).not.toHaveBeenCalled()
+
+    store.commitSources([{ ...source('https://a.example'), enabled: false }])
+    expect(store.sources[0]?.enabled).toBe(false)
+    expect(store.availabilityVersion).toBe(1)
+  })
 })
 
 function source(url: string): BookSource {

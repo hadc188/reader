@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tokio::fs;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 pub const LOCAL_PDF_ORIGIN: &str = "local-pdf";
 pub const LOCAL_PDF_ORIGIN_NAME: &str = "本地 PDF";
@@ -1086,12 +1087,62 @@ impl LocalPdfBookService {
         Ok(render_page_placeholders(start, end))
     }
 
-    /// 读取整本 PDF 原始字节, 供前端 pdf.js 解析渲染
-    pub async fn read_pdf_file(&self, user_ns: &str, book_url: &str) -> Result<Vec<u8>, AppError> {
+    /// 按 `Range` 请求读取 PDF 文件区间：常规翻页只读取几十 KiB 而非整本。
+    ///
+    /// `book_dir` 内部已校验 `local-pdf:<32 hex>` 格式，路径无穿越面。
+    pub async fn read_pdf_range(
+        &self,
+        user_ns: &str,
+        book_url: &str,
+        range_header: Option<&str>,
+    ) -> Result<LocalPdfRangeResult, AppError> {
         let book_dir = self.book_dir(user_ns, book_url)?;
-        fs::read(book_dir.join("book.pdf"))
+        let mut file = fs::File::open(book_dir.join("book.pdf"))
             .await
-            .map_err(map_local_pdf_read_error)
+            .map_err(map_local_pdf_read_error)?;
+        let total_len = file
+            .metadata()
+            .await
+            .map_err(map_local_pdf_read_error)?
+            .len();
+
+        match parse_pdf_byte_range(range_header, total_len, PDF_MAX_RANGE_BYTES) {
+            PdfByteRangeSpec::Full => {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)
+                    .await
+                    .map_err(map_local_pdf_read_error)?;
+                Ok(LocalPdfRangeResult::Slice(LocalPdfSlice {
+                    bytes,
+                    start: 0,
+                    total_len,
+                    is_partial: false,
+                }))
+            }
+            PdfByteRangeSpec::Partial { start, end } => {
+                file.seek(std::io::SeekFrom::Start(start))
+                    .await
+                    .map_err(map_local_pdf_read_error)?;
+                let want = end - start + 1;
+                // 用 take 读至 EOF 而不是 read_exact：并发删书/截断时宁可少给字节，
+                // 由调用方按实际 bytes.len() 回填 Content-Range，也不能 panic。
+                let mut limited = file.take(want);
+                let mut bytes = Vec::with_capacity(want as usize);
+                limited
+                    .read_to_end(&mut bytes)
+                    .await
+                    .map_err(map_local_pdf_read_error)?;
+                Ok(LocalPdfRangeResult::Slice(LocalPdfSlice {
+                    bytes,
+                    start,
+                    total_len,
+                    is_partial: true,
+                }))
+            }
+            PdfByteRangeSpec::Unsatisfiable => {
+                Ok(LocalPdfRangeResult::Unsatisfiable { total_len })
+            }
+        }
     }
 
     /// 读取已落盘的封面文件 (protocol.rs 的 /local-pdf/ 路由调用)
@@ -1164,6 +1215,87 @@ fn parse_chapter_url(chapter_url: &str) -> Result<(String, i32), AppError> {
         .parse::<i32>()
         .map_err(|_| AppError::BadRequest("章节序号无效".to_string()))?;
     Ok((book_url.to_string(), index))
+}
+
+/// 单次 `/pdf` 响应最大字节数（4 MiB），开放上界按此截断避免读入整本。
+const PDF_MAX_RANGE_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PdfByteRangeSpec {
+    Full,
+    Partial { start: u64, end: u64 },
+    Unsatisfiable,
+}
+
+#[derive(Debug)]
+pub struct LocalPdfSlice {
+    pub bytes: Vec<u8>,
+    pub start: u64,
+    pub total_len: u64,
+    pub is_partial: bool,
+}
+
+#[derive(Debug)]
+pub enum LocalPdfRangeResult {
+    Slice(LocalPdfSlice),
+    Unsatisfiable { total_len: u64 },
+}
+
+/// 解析 RFC 9110 单字节区间；多区间回退整本（200），越界/倒置返回不可满足（416）。
+pub fn parse_pdf_byte_range(raw: Option<&str>, total_len: u64, max_chunk: u64) -> PdfByteRangeSpec {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return PdfByteRangeSpec::Full;
+    };
+    let unit_valid = raw
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bytes="));
+    if !unit_valid {
+        return PdfByteRangeSpec::Full;
+    }
+    let spec = raw[6..].trim();
+    if spec.contains(',') {
+        return PdfByteRangeSpec::Full;
+    }
+    let Some((start_raw, end_raw)) = spec.split_once('-') else {
+        return PdfByteRangeSpec::Unsatisfiable;
+    };
+    let start_raw = start_raw.trim();
+    let end_raw = end_raw.trim();
+    let max_chunk = max_chunk.max(1);
+
+    if start_raw.is_empty() {
+        let Ok(suffix_len) = end_raw.parse::<u64>() else {
+            return PdfByteRangeSpec::Unsatisfiable;
+        };
+        if suffix_len == 0 || total_len == 0 {
+            return PdfByteRangeSpec::Unsatisfiable;
+        }
+        let start = total_len.saturating_sub(suffix_len);
+        let end = (total_len - 1).min(start.saturating_add(max_chunk - 1));
+        return PdfByteRangeSpec::Partial { start, end };
+    }
+
+    let Ok(start) = start_raw.parse::<u64>() else {
+        return PdfByteRangeSpec::Unsatisfiable;
+    };
+    if start >= total_len {
+        return PdfByteRangeSpec::Unsatisfiable;
+    }
+    let requested_end = if end_raw.is_empty() {
+        u64::MAX
+    } else {
+        match end_raw.parse::<u64>() {
+            Ok(value) => value,
+            Err(_) => return PdfByteRangeSpec::Unsatisfiable,
+        }
+    };
+    if requested_end < start {
+        return PdfByteRangeSpec::Unsatisfiable;
+    }
+    let end = requested_end
+        .min(total_len - 1)
+        .min(start.saturating_add(max_chunk - 1));
+    PdfByteRangeSpec::Partial { start, end }
 }
 
 fn local_pdf_hash_from_url(book_url: &str) -> Result<&str, AppError> {
@@ -1248,6 +1380,86 @@ fn display_page_count(index: &StoredPdfIndex) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pdf_range_parser_handles_explicit_open_suffix_and_caps() {
+        assert_eq!(parse_pdf_byte_range(None, 1000, 100), PdfByteRangeSpec::Full);
+        assert_eq!(
+            parse_pdf_byte_range(Some("bytes=0-99"), 1000, 100),
+            PdfByteRangeSpec::Partial { start: 0, end: 99 }
+        );
+        // 开放上界截到 max_chunk，不把整本读进内存
+        assert_eq!(
+            parse_pdf_byte_range(Some("bytes=200-"), 1000, 100),
+            PdfByteRangeSpec::Partial { start: 200, end: 299 }
+        );
+        // 请求 end 超过文件尾按文件尾收敛
+        assert_eq!(
+            parse_pdf_byte_range(Some("bytes=950-2000"), 1000, 100),
+            PdfByteRangeSpec::Partial { start: 950, end: 999 }
+        );
+        // 后缀区间与超大后缀区间
+        assert_eq!(
+            parse_pdf_byte_range(Some("bytes=-50"), 1000, 100),
+            PdfByteRangeSpec::Partial { start: 950, end: 999 }
+        );
+        assert_eq!(
+            parse_pdf_byte_range(Some("bytes=-5000"), 1000, 3000),
+            PdfByteRangeSpec::Partial { start: 0, end: 999 }
+        );
+        // 多区间回退整本（合法 200）
+        assert_eq!(
+            parse_pdf_byte_range(Some("bytes=0-10,20-30"), 1000, 100),
+            PdfByteRangeSpec::Full
+        );
+        // 越界与倒置区间不可满足（416）
+        assert_eq!(
+            parse_pdf_byte_range(Some("bytes=1000-"), 1000, 100),
+            PdfByteRangeSpec::Unsatisfiable
+        );
+        assert_eq!(
+            parse_pdf_byte_range(Some("bytes=50-40"), 1000, 100),
+            PdfByteRangeSpec::Unsatisfiable
+        );
+        assert_eq!(
+            parse_pdf_byte_range(Some("bytes=-0"), 1000, 100),
+            PdfByteRangeSpec::Unsatisfiable
+        );
+        assert_eq!(
+            parse_pdf_byte_range(Some("bytes=0-10"), 0, 100),
+            PdfByteRangeSpec::Unsatisfiable
+        );
+    }
+
+    #[tokio::test]
+    async fn read_pdf_range_reads_only_requested_slice() {
+        let temp = std::env::temp_dir().join(format!("reader-pdf-range-{}", uuid::Uuid::new_v4()));
+        let service = LocalPdfBookService::new(&temp);
+        let hash = "0123456789abcdef0123456789abcdef";
+        let book_dir = service
+            .local_root("default")
+            .join(hash);
+        std::fs::create_dir_all(&book_dir).unwrap();
+        let data: Vec<u8> = (0..=255u8).cycle().take(10_000).collect();
+        std::fs::write(book_dir.join("book.pdf"), &data).unwrap();
+        let book_url = format!("local-pdf:{hash}");
+
+        let result = service
+            .read_pdf_range("default", &book_url, Some("bytes=1024-1279"))
+            .await
+            .unwrap();
+        match result {
+            LocalPdfRangeResult::Slice(slice) => {
+                assert!(slice.is_partial);
+                assert_eq!(slice.start, 1024);
+                assert_eq!(slice.total_len, 10_000);
+                assert_eq!(slice.bytes.as_slice(), &data[1024..1280]);
+            }
+            other => panic!("expected slice, got {other:?}"),
+        }
+
+        std::fs::remove_dir_all(&temp).ok();
+    }
 
     /// 并行按页切块提取必须与串行逐页结果**逐页一致**(顺序与内容都不能变),
     /// 否则章节页号会错位。

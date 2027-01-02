@@ -124,7 +124,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onBeforeUnmount, watch } from 'vue'
+import { ref, shallowRef, computed, onBeforeUnmount, watch } from 'vue'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import {
   getBookSources,
@@ -184,7 +184,8 @@ const emit = defineEmits<{
 const appStore = useAppStore()
 const sourceStore = useSourceStore()
 
-const sources = ref<BookSource[]>([])
+// 列表元素不直接改属性（变更均整体替换数组），用 shallowRef 避免全部书源字段生成响应式代理
+const sources = shallowRef<BookSource[]>([])
 const loading = ref(false)
 const testingSources = ref(false)
 const sourceTestProgress = ref({ completed: 0, total: 0 })
@@ -307,16 +308,16 @@ function persistSubscriptions() {
 async function loadSources() {
   loading.value = true
   try {
-    sources.value = await getBookSources()
+    const list = await getBookSources()
+    sources.value = list
+    // 直接复用刚取到的列表同步共享 store，不再 fetchSources(true) 二次拉全量。
+    sourceStore.commitSources(list)
     pruneSelection()
     syncEditingSource()
   } catch (e: unknown) {
     appStore.showToast((e as Error).message, 'error')
   } finally {
     loading.value = false
-    // Keep the shared source store in sync so the search page's group/source
-    // dropdowns reflect add/delete/edit done here.
-    sourceStore.fetchSources(true).catch(() => undefined)
   }
 }
 
@@ -372,14 +373,14 @@ async function toggleSource(source: BookSource) {
   const next = { ...source, enabled: source.enabled === false ? true : false }
   try {
     await saveBookSource(next)
-    Object.assign(source, next)
-    await sourceStore.fetchSources(true)
-    // 就地改的是 sources 里的同一个对象, 不会经过 loadSources, 得在这里同步
-    // 编辑面板: 否则编辑器文本还带着旧的 enabled, 用户随后点「保存」会把这次
-    // 停用/启用静默回退。
-    if (editingSource.value?.bookSourceUrl === source.bookSourceUrl) {
+    sources.value = sources.value.map((item) => (
+      item.bookSourceUrl === source.bookSourceUrl ? next : item
+    ))
+    sourceStore.commitSources(sources.value)
+    // 同步编辑器：只改开关且编辑器未改动时更新 editorText，否则提醒旧快照。
+    if (editingSource.value?.bookSourceUrl === next.bookSourceUrl) {
       if (isEditorUnchanged()) {
-        editorText.value = JSON.stringify(source, null, 2)
+        editorText.value = JSON.stringify(next, null, 2)
         editorBaseline.value = editorText.value
       } else {
         // 编辑器有未保存修改: 不能覆盖用户内容, 但也不能让这次菜单操作被

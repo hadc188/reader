@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
+import { getBookContent } from '../api/bookshelf'
 import type { Book, BookChapter } from '../types'
 import { useAudioPlayerStore } from './audioPlayer'
 
@@ -85,6 +86,25 @@ describe('audio player session', () => {
 
     expect(player.book?.bookUrl).toBe('book-a')
     expect(player.audioUrl).not.toBe('')
+  })
+
+  it('releases a paused audio source without losing the resume position', async () => {
+    const player = useAudioPlayerStore()
+    const audio = fakeAudio()
+    audio.currentTime = 42
+    player.bindElement(audio as unknown as HTMLAudioElement)
+    await player.openBook(book('book-a'), [chapter('a-1')], 0, 0, 'https://cdn.test/a.m4a')
+    player.onTimeUpdate()
+
+    player.releaseIdleAudioSource()
+
+    expect(player.audioUrl).toBe('')
+    expect(player.book?.bookUrl).toBe('book-a')
+    expect(player.currentTime).toBe(42)
+
+    vi.mocked(getBookContent).mockResolvedValueOnce('https://cdn.test/a.m4a')
+    await player.togglePlayback()
+    expect(player.audioUrl).toContain(encodeURIComponent('https://cdn.test/a.m4a'))
   })
 
 })

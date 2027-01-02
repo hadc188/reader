@@ -235,19 +235,18 @@ pub async fn get_book_source(
 /// `get_book_sources` 的共享实现 (Tauri command 与 Web HTTP handler 共用)。
 pub async fn get_book_sources_core(
     state: &AppState,
-) -> Result<ApiResponse<serde_json::Value>, AppError> {
+) -> Result<ApiResponse<Vec<BookSource>>, AppError> {
     let user_ns = "default";
     let list = state.book_source_service.list(&user_ns).await?;
-    Ok(ApiResponse::ok(
-        serde_json::to_value(list).unwrap_or_default(),
-    ))
+    // 直接序列化 Vec<BookSource>，避免先构造整棵 serde_json::Value 树再丢弃。
+    Ok(ApiResponse::ok(list))
 }
 
 /// `get_book_sources` 的 Tauri 入口: 只是 core 的薄壳。
 #[tauri::command]
 pub async fn get_book_sources(
     state: tauri::State<'_, AppState>,
-) -> Result<ApiResponse<serde_json::Value>, AppError> {
+) -> Result<ApiResponse<Vec<BookSource>>, AppError> {
     get_book_sources_core(&state).await
 }
 

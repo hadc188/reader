@@ -491,6 +491,7 @@ import { groupMask as groupMaskFromIds } from '../utils/bookGroupBits'
 import { useGroupDragSort } from '../composables/useGroupDragSort'
 import { resolveGroupReorderTarget } from '../utils/groupOrder'
 import { useDelayedMount } from '../utils/delayedMount'
+import { isLocalEpubBook, isLocalTxtBook } from '../utils/localBook'
 import type { Book, BookGroup, SearchBook } from '../types'
 
 // 交互弹窗与搜索视图按需懒加载。
@@ -698,6 +699,13 @@ function refreshShelfInBackground() {
   void shelfStore.fetchGroups({ preserveOnError: true }).catch(() => undefined)
 }
 
+function warmFirstLocalBook() {
+  const candidate = visibleShelfBooks.value.find((book) => (
+    isLocalTxtBook(book) || isLocalEpubBook(book)
+  ))
+  if (candidate) void readerStore.prefetchLocalBook(candidate as Book)
+}
+
 let initialActivationSeen = false
 onActivated(() => {
   if (!initialActivationSeen) {
@@ -732,6 +740,11 @@ onMounted(async () => {
       appStore.showToast('已恢复最近阅读的离线章节', 'success')
       router.replace('/reader')
     }
+  }
+  if (typeof requestIdleCallback === 'function') {
+    requestIdleCallback(warmFirstLocalBook, { timeout: 1200 })
+  } else {
+    window.setTimeout(warmFirstLocalBook, 180)
   }
 })
 

@@ -127,6 +127,15 @@ import { resolveHotkeyAction, type HotkeyActionId } from './utils/readerHotkeys'
 import { matchesShortcut } from './utils/bossKey'
 import { useDelayedMount } from './utils/delayedMount'
 
+// 空闲预热阅读页模块，失败时由正式打开流程重试。
+function warmReaderChunks() {
+  void Promise.all([
+    import('./views/ReaderEntryView.vue'),
+    import('./views/ReaderView.vue'),
+    import('./views/MangaReaderView.vue'),
+  ]).catch(() => undefined)
+}
+
 // 管理弹窗按需异步加载，关闭后延迟卸载释放实例。
 const SettingsDrawer = defineAsyncComponent(() => import('./components/SettingsDrawer.vue'))
 const SourceManager = defineAsyncComponent(() => import('./components/SourceManager.vue'))
@@ -294,6 +303,14 @@ onMounted(() => {
   audioPlayer.bindElement(backgroundAudioElement.value)
   window.addEventListener('pagehide', persistAudioProgress)
   document.addEventListener('visibilitychange', persistAudioWhenHidden)
+  void readerStore.fetchReplaceRules({ force: false })
+  if (route.name !== 'reader') {
+    if (typeof requestIdleCallback === 'function') {
+      requestIdleCallback(warmReaderChunks, { timeout: 800 })
+    } else {
+      window.setTimeout(warmReaderChunks, 120)
+    }
+  }
   void appStore.runStartupVersionCheck()
   void appStore.applyBossKey().catch(() => undefined)
   void appStore.detectBorderlessKind()

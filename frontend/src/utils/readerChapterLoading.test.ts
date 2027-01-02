@@ -11,7 +11,6 @@ const base = {
   refreshing: false,
   deferrable: false,
   localIndicatorVisible: false,
-  hasRenderedChapter: true,
 }
 
 describe('reader chapter loading visibility', () => {
@@ -29,11 +28,11 @@ describe('reader chapter loading visibility', () => {
     expect(shouldShowChapterLoading({ ...local, localIndicatorVisible: true })).toBe(true)
   })
 
-  it('still shows the indicator on the very first open of a local book', () => {
-    // 首次开书时屏上还没有正文, 压住动画会让用户对着空白页以为卡死
-    const firstOpen = { ...base, deferrable: true, hasRenderedChapter: false }
-    expect(shouldShowChapterLoading(firstOpen)).toBe(true)
-    expect(shouldDeferChapterLoading(firstOpen)).toBe(false)
+  it('never shows the indicator before a local book has rendered content', () => {
+    // 首开的可见计时器由 ReaderView 在 hasRenderedChapter=false 时不启动。
+    const firstOpen = { ...base, deferrable: true }
+    expect(shouldShowChapterLoading(firstOpen)).toBe(false)
+    expect(shouldDeferChapterLoading(firstOpen)).toBe(true)
   })
 
   it('hides the indicator once loading finishes even for a local book', () => {

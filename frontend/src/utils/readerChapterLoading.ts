@@ -8,7 +8,8 @@
  * 又被新正文顶掉 —— 这就是「本地书翻页闪一下加载动画」。
  *
  * 所以本地书的圈延后 `LOCAL_CHAPTER_LOADING_DELAY_MS` 再显示: 毫秒级读完就完全
- * 不出现, 真的慢（大 EPUB 解压、机械盘、网络盘）才给反馈。
+ * 不出现, 已经展示正文后的慢换章才给反馈。首次打开本地书的正文尚未出现在屏幕上时
+ * 也不显示加载圈，避免路由刚切换就闪一个并不代表真实等待的动画。
  *
  * 注意只影响**可见动画**, 不改 `store.loading` 本身: 分页落位
  * （readerLandingPageIndexAfterPrevChapter）、进度保存都拿它判断"正文是否还在路上"。
@@ -32,13 +33,10 @@ export function shouldDeferChapterLoading(options: {
   /** 这套延迟是否适用于当前书(本地 TXT/EPUB 是, 书源与本地 PDF 不是)。 */
   deferrable: boolean
   localIndicatorVisible: boolean
-  /** 页面上是否已经挂着上一章的正文。首次打开书时没有, 那时该立刻显示加载态。 */
-  hasRenderedChapter: boolean
 }): boolean {
   return options.loading
     && options.deferrable
     && !options.localIndicatorVisible
-    && options.hasRenderedChapter
 }
 
 /** 最终是否画全屏加载圈。 */
@@ -48,7 +46,6 @@ export function shouldShowChapterLoading(options: {
   refreshing: boolean
   deferrable: boolean
   localIndicatorVisible: boolean
-  hasRenderedChapter: boolean
 }): boolean {
   if (!isChapterLoadingActive(options)) return false
   return !shouldDeferChapterLoading(options)

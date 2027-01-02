@@ -4,6 +4,7 @@
     :class="{
       'disable-system-callout': disableSystemCallout,
       'reading-epub': isLocalEpubBook(store.book),
+      'initial-landing-pending': !initialLandingSettled,
     }"
     :style="{
       color: effectiveFontColor,
@@ -906,6 +907,11 @@ const readerProgressExitSaver = createReaderProgressExitSaver({
   },
 })
 const isPdfBookMode = computed(() => isPdfBook(store.book))
+// 分页和进度恢复完成前隐藏正文，避免先闪出第一页。
+const initialLandingSettled = ref(isPdfBookMode.value)
+function settleInitialLanding() {
+  initialLandingSettled.value = true
+}
 /**
  * 本地 PDF 走「逐页 canvas」渲染, 既不参与按字号重排的左右翻页 (那会把一张
  * 整页图切成几块), 也不进连续阅读: 那里的正文分散在多章块里, 而页渲染与
@@ -944,8 +950,8 @@ const rawChapterLoading = computed(() => isChapterLoadingActive({
  * 本地书的加载动画延迟显示(见 utils/readerChapterLoading 的说明)。
  *
  * 只影响可见动画, 不动 `store.loading`: 分页落位、进度保存都要拿它判断
- * "正文是否还在路上"。首次打开书时屏上还没有正文, 那时仍要立刻显示加载态,
- * 否则用户会对着空白页面以为卡住了 —— 所以只有已渲染过正文时才延迟。
+ * "正文是否还在路上"。首次打开本地书时同样保持中性背景，不挂加载圈；只有正文
+ * 已经展示过、后续换章可能真的等较久时，才在延迟窗口结束后显示动画。
  */
 const hasRenderedChapter = computed(() => Boolean(store.content))
 /**
@@ -966,9 +972,16 @@ watch(
       loading: loadingNow,
       deferrable,
       localIndicatorVisible: localChapterLoadingVisible.value,
-      hasRenderedChapter: hasRenderedChapter.value,
     })
     if (!defer) {
+      if (localChapterLoadingTimer !== null) {
+        clearTimeout(localChapterLoadingTimer)
+        localChapterLoadingTimer = null
+      }
+      localChapterLoadingVisible.value = false
+      return
+    }
+    if (!hasRenderedChapter.value) {
       if (localChapterLoadingTimer !== null) {
         clearTimeout(localChapterLoadingTimer)
         localChapterLoadingTimer = null
@@ -991,7 +1004,6 @@ const showChapterLoading = computed(() => shouldShowChapterLoading({
   refreshing: store.refreshing,
   deferrable: deferChapterLoading.value,
   localIndicatorVisible: localChapterLoadingVisible.value,
-  hasRenderedChapter: hasRenderedChapter.value,
 }))
 const touchState = ref({
   startX: 0,
@@ -2706,7 +2718,22 @@ function scheduleSaveReadingPosition() {
 }
 
 function restoreReadingPosition() {
-  return restoreReadingPositionInternal(pendingRestorePosition.value, true)
+  const restored = restoreReadingPositionInternal(pendingRestorePosition.value, true)
+  if (restored) settleInitialLanding()
+  return restored
+}
+
+// 布局完成后立即恢复位置并显示正文。
+function restoreInitialLandingAfterLayout() {
+  if (pendingLegadoPageRestore.value || store.restoringLegadoProgress) {
+    scheduleRestoreReadingPosition()
+    return
+  }
+  if (!pendingRestorePosition.value) {
+    settleInitialLanding()
+    return
+  }
+  if (!restoreReadingPosition()) scheduleRestoreReadingPosition()
 }
 
 async function restoreLegadoReadingPosition() {
@@ -2797,6 +2824,7 @@ async function restoreLegadoReadingPosition() {
     suppressPositionSaveUntil = Date.now() + 700
     store.setChapterScrollProgress(saved.progress)
     store.clearLegadoPositionRestore(saved.token)
+    settleInitialLanding()
     debugPositionLog('restored Legado horizontal position', { saved, pageIndex })
     return true
   }
@@ -2885,6 +2913,7 @@ async function restoreLegadoReadingPosition() {
         clearRestoreStabilizers()
         store.clearLegadoPositionRestore(saved.token)
         saveReadingPosition({ force: true })
+        settleInitialLanding()
       }, 80)
     })
   })
@@ -2897,7 +2926,14 @@ function scheduleLegadoPositionRestore() {
   if (legadoPositionRestoreTimer) return
   void nextTick().then(async () => {
     if (await restoreLegadoReadingPosition()) return
-    if (!pendingLegadoPageRestore.value || legadoPositionRestoreAttempts >= 100) return
+    if (!pendingLegadoPageRestore.value) {
+      settleInitialLanding()
+      return
+    }
+    if (legadoPositionRestoreAttempts >= 100 && !store.loading) {
+      settleInitialLanding()
+      return
+    }
     legadoPositionRestoreAttempts += 1
     legadoPositionRestoreTimer = window.setTimeout(() => {
       legadoPositionRestoreTimer = null
@@ -3118,22 +3154,26 @@ function scheduleRestoreReadingPosition() {
   restorePositionTimer = window.setTimeout(() => {
     void nextTick(() => {
       const restored = restoreReadingPosition()
-      if (!restored && pendingRestorePosition.value && pendingRestoreAttempts < 12) {
-        pendingRestoreAttempts += 1
+      if (!restored && pendingRestorePosition.value
+        && (pendingRestoreAttempts < 12 || store.loading)) {
+        if (pendingRestoreAttempts < 12) pendingRestoreAttempts += 1
         debugPositionLog('restore retry', {
           attempts: pendingRestoreAttempts,
           pending: pendingRestorePosition.value,
           currentIndex: store.currentIndex,
         })
         scheduleRestoreReadingPosition()
-      } else if (!restored) {
-        debugPositionLog('restore gave up', {
-          attempts: pendingRestoreAttempts,
-          pending: pendingRestorePosition.value,
-          currentIndex: store.currentIndex,
-        })
-        pendingRestorePosition.value = null
-        pendingRestoreAttempts = 0
+      } else {
+        if (!restored) {
+          debugPositionLog('restore gave up', {
+            attempts: pendingRestoreAttempts,
+            pending: pendingRestorePosition.value,
+            currentIndex: store.currentIndex,
+          })
+          pendingRestorePosition.value = null
+          pendingRestoreAttempts = 0
+        }
+        settleInitialLanding()
       }
     })
   }, pendingRestoreAttempts === 0 ? 0 : 80)
@@ -4521,6 +4561,8 @@ function handleReaderWheel(event: WheelEvent) {
 }
 
 onMounted(async () => {
+  // 替换规则与初始化并行，书签在后台加载。
+  const replaceRulesReady = store.fetchReplaceRules({ force: false })
   // 快捷键不能等目录与网盘进度同步：慢网盘时 Esc / 返回键会一起失效。
   window.addEventListener('keydown', handleKeydown)
   // 侧键/中键也能绑「返回」，同样提前注册；捕获阶段抢先于 WebView2 的默认行为。
@@ -4539,6 +4581,7 @@ onMounted(async () => {
     appStore.showToast('已恢复最近阅读的离线章节', 'success')
   }
   appStore.startReadingSession(store.book?.bookUrl, store.book?.name, store.book?.author)
+  void store.fetchBookmarks()
   void store.ensureChineseConverterLoaded()
   void store.fetchCustomFonts().catch(() => undefined)
   // 「加入书架」入口要判断这本书在不在书架。直接开书进来时书架可能还没拉过，
@@ -4598,10 +4641,7 @@ onMounted(async () => {
   speechTimerTicker = window.setInterval(() => {
     speechTimerNow.value = Date.now()
   }, 15000)
-  await Promise.all([
-    store.fetchBookmarks(),
-    store.fetchReplaceRules(),
-  ])
+  await replaceRulesReady
   scheduleRefreshOfflineCacheState()
   updateHorizontalMetrics()
   updateReaderLineInset()
@@ -4619,7 +4659,7 @@ onMounted(async () => {
   if (isContinuousMode.value && !continuousChapters.value.length) {
     await initializeContinuousChapters(store.currentIndex, false)
   }
-  scheduleRestoreReadingPosition()
+  restoreInitialLandingAfterLayout()
 })
 
 onUnmounted(() => {
@@ -5001,6 +5041,18 @@ watch(
   transition: background 0.3s, color 0.3s;
   padding-top: var(--safe-area-top);
   box-sizing: border-box;
+}
+
+.reader-view.initial-landing-pending .chapter-content,
+.reader-view.initial-landing-pending .continuous-reading {
+  visibility: hidden;
+  opacity: 0;
+}
+
+.reader-view .chapter-content,
+.reader-view .continuous-reading {
+  opacity: 1;
+  transition: opacity 160ms var(--ease-out);
 }
 
 .reader-view.disable-system-callout .chapter-text,

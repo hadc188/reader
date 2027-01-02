@@ -5,12 +5,14 @@ import { useBookshelfStore } from './bookshelf'
 import { isTauriRuntime } from '../api/transport'
 import {
   getChapterList,
+  getChapterListWithMeta,
   getBookInfo,
   getBookContent,
   saveBookProgress,
   setBookSource as apiSetBookSource,
   type ContentLoadStage,
 } from '../api/bookshelf'
+import { mergeDetectedBookType } from '../utils/bookType'
 import { invokeRaw } from '../api/invoke'
 import {
   getBookmarks,
@@ -21,7 +23,7 @@ import {
 import { applyReplaceRulesInSandbox, getReplaceRules, type SandboxReplaceRuleStep } from '../api/replaceRule'
 import type { Book, BookChapter, Bookmark, ReplaceRule } from '../types'
 import { readHistoryStorageKey } from '../utils/readHistory'
-import { isLocalBook, isLocalTxtBook } from '../utils/localBook'
+import { isLocalBook, isLocalEpubBook, isLocalTxtBook } from '../utils/localBook'
 import { rebuildLocalTxtTocs } from '../api/txtTocRule'
 const PDF_PAGE_ATTR = 'data-pdf-page'
 import { saveRecentReadBook } from '../utils/recentBooks'
@@ -829,6 +831,8 @@ export const useReaderStore = defineStore('reader', () => {
   const bookLoadError = ref('')
   const bookmarks = ref<Bookmark[]>([])
   const replaceRules = ref<ReplaceRule[]>([])
+  let replaceRulesLoadedAt = 0
+  let replaceRulesFetchTask: Promise<boolean> | null = null
   /**
    * 执行失败的净化规则: 规则名 → 错误信息。
    *
@@ -838,6 +842,14 @@ export const useReaderStore = defineStore('reader', () => {
   const failedReplaceRules = ref<Record<string, string>>({})
   const preloadedContent = ref<Map<number, string>>(new Map()) // index -> content
   const preloadingContent = new Map<number, Promise<string | null>>()
+  interface LocalBookWarmCache {
+    chapters: BookChapter[]
+    contentIndex: number
+    content: string
+  }
+  const localBookWarmCache = new Map<string, LocalBookWarmCache>()
+  const localBookWarmTasks = new Map<string, Promise<void>>()
+  const LOCAL_BOOK_WARM_CACHE_LIMIT = 4
   let chapterPreloadGeneration = 0
   const isAutoScrolling = ref(false)
   /** 阅读页上/下工具栏是否呼出。由 ReaderView 维护, 标题栏据此决定是否实色
@@ -3710,6 +3722,84 @@ export const useReaderStore = defineStore('reader', () => {
     playPreviewSegment(0, plan, session, controller)
   }
 
+  // 合并目录检测到的媒体类型。
+  function adoptDetectedBookType(detected: number | null | undefined): boolean {
+    const current = book.value
+    if (!current || detected == null) return false
+    const next = mergeDetectedBookType(current.type, detected)
+    if (next == null) return false
+    current.type = next
+    const shelfBook = shelfStore.books.find((item) => item.bookUrl === current.bookUrl)
+    if (shelfBook) shelfBook.type = next
+    return true
+  }
+
+  function isWarmableLocalBook(target: Book | null | undefined): target is Book {
+    return Boolean(target && (isLocalTxtBook(target) || isLocalEpubBook(target)))
+  }
+
+  function rememberLocalBookSession(
+    target: Book | null | undefined,
+    targetChapters: BookChapter[],
+    contentIndex: number,
+    chapterContent: string,
+  ) {
+    if (!isWarmableLocalBook(target) || !targetChapters.length) return
+    const key = target.bookUrl
+    localBookWarmCache.delete(key)
+    localBookWarmCache.set(key, {
+      chapters: targetChapters,
+      contentIndex,
+      content: chapterContent,
+    })
+    while (localBookWarmCache.size > LOCAL_BOOK_WARM_CACHE_LIMIT) {
+      const oldest = localBookWarmCache.keys().next().value
+      if (oldest == null) break
+      localBookWarmCache.delete(oldest)
+    }
+  }
+
+  // 空闲预取本地书目录和当前章。
+  function prefetchLocalBook(target: Book): Promise<void> {
+    if (!isWarmableLocalBook(target)) return Promise.resolve()
+    const targetIndex = target.durChapterIndex || 0
+    const cached = localBookWarmCache.get(target.bookUrl)
+    if (cached?.chapters.length && cached.contentIndex === targetIndex) {
+      return Promise.resolve()
+    }
+    const existing = localBookWarmTasks.get(target.bookUrl)
+    if (existing) return existing
+    const task = (async () => {
+      try {
+        const chapterResult = await getChapterListWithMeta({
+          bookUrl: target.bookUrl,
+          bookSourceUrl: target.origin,
+          ...(normalizeOptionalUrl(target.tocUrl) ? { tocUrl: target.tocUrl } : {}),
+        })
+        const chapters = chapterResult.chapters
+        if (!chapters.length) return
+        const index = Math.max(0, Math.min(chapters.length - 1, targetIndex))
+        const chapter = chapters[index]
+        if (!chapter) return
+        const content = await getBookContent({
+          bookUrl: target.bookUrl,
+          chapterUrl: chapter.url,
+          bookSourceUrl: target.origin,
+          chapterTitle: chapter.title,
+          isVolume: chapter.isVolume,
+          index,
+          refresh: 0,
+        })
+        rememberLocalBookSession(target, chapters, index, content)
+      } catch {
+      } finally {
+        localBookWarmTasks.delete(target.bookUrl)
+      }
+    })()
+    localBookWarmTasks.set(target.bookUrl, task)
+    return task
+  }
+
   /* ─── Book / chapter ops ─── */
   /**
    * 打开/重载一本书：取详情（缺 tocUrl 时）、取目录、再加载初始章正文。
@@ -3746,6 +3836,16 @@ export const useReaderStore = defineStore('reader', () => {
     pendingLegadoProgress.value = null
     legadoPositionRestore.value = null
     legadoPositionRestoreCompleted.value = null
+    if (book.value && content.value && chapters.value.length) {
+      rememberLocalBookSession(book.value, chapters.value, currentIndex.value, content.value)
+    }
+    const canReuseLocalSession = book.value?.bookUrl === b.bookUrl
+      && (isLocalTxtBook(b) || isLocalEpubBook(b))
+      && chapters.value.length > 0
+    const warmLocalBook = isWarmableLocalBook(b)
+      ? localBookWarmCache.get(b.bookUrl)
+      : undefined
+    const canReuseLocalCatalog = canReuseLocalSession || Boolean(warmLocalBook?.chapters.length)
     // 返回主页再打开同一本书时，当前会话的正文预载仍然有效。此前无条件
     // clear() 会让已缓存的章节也重新走一遍 loadChapter 加载态。
     if (book.value?.bookUrl !== b.bookUrl) {
@@ -3756,7 +3856,9 @@ export const useReaderStore = defineStore('reader', () => {
     book.value = b
     snapshotOpenPosition(b)
     appStore.setReadingSessionBook(b.bookUrl, b.name)
-    chapters.value = []
+    if (!canReuseLocalSession) {
+      chapters.value = warmLocalBook?.chapters || []
+    }
     content.value = ''
     appStore.markBookOpened(b.bookUrl)
     currentIndex.value = b.durChapterIndex || 0
@@ -3789,6 +3891,13 @@ export const useReaderStore = defineStore('reader', () => {
     } else {
       chapterScrollProgress.value = 0
     }
+    if (
+      warmLocalBook
+      && !canReuseLocalSession
+      && currentIndex.value === warmLocalBook.contentIndex
+    ) {
+      preloadedContent.value.set(warmLocalBook.contentIndex, warmLocalBook.content)
+    }
     loadReadChapterHistory(b)
     progressDirty.value = false
     lastServerProgressKey.value = ''
@@ -3818,13 +3927,18 @@ export const useReaderStore = defineStore('reader', () => {
       }
       // 先取初始章正文并恢复手机端进度，再设置当前章节，
       // 避免 setActiveChapterState 更新阅读时间后遮蔽手机端进度。
-      const chapterList = await getChapterList({
-        bookUrl: b.bookUrl,
-        bookSourceUrl: b.origin,
-        tocUrl,
-      })
-      if (requestId !== bookLoadRequestId || book.value?.bookUrl !== b.bookUrl) return
-      chapters.value = chapterList
+      if (!canReuseLocalCatalog) {
+        const chapterResult = await getChapterListWithMeta({
+          bookUrl: b.bookUrl,
+          bookSourceUrl: b.origin,
+          tocUrl,
+        })
+        if (requestId !== bookLoadRequestId || book.value?.bookUrl !== b.bookUrl) return
+        chapters.value = chapterResult.chapters
+        if (chapterResult.bookType != null) {
+          adoptDetectedBookType(chapterResult.bookType)
+        }
+      }
 
       let initialIndex = chapters.value.length
         ? Math.max(0, Math.min(chapters.value.length - 1, currentIndex.value))
@@ -3853,6 +3967,7 @@ export const useReaderStore = defineStore('reader', () => {
           })
       }
       if (requestId !== bookLoadRequestId || book.value?.bookUrl !== b.bookUrl) return
+      rememberLocalBookSession(book.value, chapters.value, currentIndex.value, content.value)
       saveReaderSession()
       // 打开书后台静默检查目录更新(按书 30 分钟节流), 不阻塞首屏渲染
       void refreshTocFromSource()
@@ -4487,14 +4602,17 @@ export const useReaderStore = defineStore('reader', () => {
       bookSourceUrl: b.origin,
       ...(normalizeOptionalUrl(b.tocUrl) ? { tocUrl: b.tocUrl } : {}),
     }
-    let list = await getChapterList({ ...base, refresh: 1 })
+    let result = await getChapterListWithMeta({ ...base, refresh: 1 })
+    if (result.bookType != null) adoptDetectedBookType(result.bookType)
+    let list = result.chapters
     const pollDelays = [300, 900, 1500]
     for (const delay of pollDelays) {
       if (!list.length) break
       await new Promise((resolve) => setTimeout(resolve, delay))
-      const cached = await getChapterList({ ...base })
-      if (cached.length <= list.length) break
-      list = cached
+      const cached = await getChapterListWithMeta({ ...base })
+      if (cached.bookType != null) adoptDetectedBookType(cached.bookType)
+      if (cached.chapters.length <= list.length) break
+      list = cached.chapters
     }
     return list
   }
@@ -4624,13 +4742,23 @@ export const useReaderStore = defineStore('reader', () => {
   /* ─── Replace Rules ─── */
   /** 拉取替换规则。返回是否成功 —— 失败时调用方需要知道"本地状态不可信",
    *  例如开关失败后要靠这次拉取恢复真实值, 静默吞错会让 UI 停在错误状态。 */
-  async function fetchReplaceRules(): Promise<boolean> {
-    try {
-      replaceRules.value = await getReplaceRules()
-      return true
-    } catch {
-      return false
-    }
+  async function fetchReplaceRules(options: { force?: boolean } = {}): Promise<boolean> {
+    const force = options.force !== false
+    if (!force && replaceRulesLoadedAt > 0) return true
+    if (replaceRulesFetchTask) return replaceRulesFetchTask
+    const task = (async () => {
+      try {
+        replaceRules.value = await getReplaceRules()
+        replaceRulesLoadedAt = Date.now()
+        return true
+      } catch {
+        return false
+      } finally {
+        replaceRulesFetchTask = null
+      }
+    })()
+    replaceRulesFetchTask = task
+    return task
   }
 
   /* ─── Bookmarks ─── */
@@ -4724,9 +4852,16 @@ export const useReaderStore = defineStore('reader', () => {
    * 同时保留 `book` / `currentIndex` / `chapterScrollProgress`，不影响关窗时的进度兜底落盘。
    */
   function releaseTransientContent() {
+    const cachedBook = book.value
+    const cachedIndex = currentIndex.value
+    const cachedContent = content.value
     preloadedContent.value.clear()
     preloadingContent.clear()
     chapterPreloadGeneration += 1
+    if (cachedBook && isWarmableLocalBook(cachedBook) && chapters.value.length) {
+      preloadedContent.value.set(cachedIndex, cachedContent)
+      rememberLocalBookSession(cachedBook, chapters.value, cachedIndex, cachedContent)
+    }
     content.value = ''
     releaseChineseConverterMemory()
   }
@@ -4769,7 +4904,7 @@ export const useReaderStore = defineStore('reader', () => {
     legadoPositionRestore,
     legadoPositionRestoreCompleted,
     currentChapter, displayChapterTitle, displayTitleOf, hasNext, hasPrev, readingProgress,
-      loadBook, loadChapter, fetchChapterContent, setActiveChapterState, refreshContent, nextChapter, prevChapter, clear,
+      loadBook, prefetchLocalBook, loadChapter, fetchChapterContent, setActiveChapterState, refreshContent, nextChapter, prevChapter, clear,
       chapterScrollProgress, setChapterScrollProgress,
       getPersistedReaderSession, restorePersistedSession, syncCurrentBookProgressToLegado,
       saveReaderProgress, readReaderProgress,

@@ -1957,7 +1957,8 @@ fn toc_next_urls(body: &str, base_url: &str, rule: &TocRule) -> Vec<String> {
         return Vec::new();
     }
     let engine = RuleEngine;
-    let values = match engine.detect_mode(rule_str, body) {
+    let mode = engine.detect_mode(rule_str, body);
+    let values = match mode {
         // 脚本分页规则按 legado 语义取全部结果
         ParseMode::Js | ParseMode::Regex | ParseMode::JsonPath => {
             RuleEngine::eval_rule_on(rule_str, body, base_url, true)
@@ -1978,6 +1979,21 @@ fn toc_next_urls(body: &str, base_url: &str, rule: &TocRule) -> Vec<String> {
             let doc = html::parse_document(body);
             html::select_text_list(&doc, engine.strip_mode_prefix(rule_str))
         }
+    };
+    // JS 数组会被序列化成 JSON 文本，需要逐项展开。
+    let values: Vec<String> = if matches!(mode, ParseMode::Js) {
+        values
+            .into_iter()
+            .flat_map(|value| match serde_json::from_str::<Vec<Value>>(value.trim()) {
+                Ok(items) if !items.is_empty() && items.iter().all(Value::is_string) => items
+                    .into_iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect(),
+                _ => vec![value],
+            })
+            .collect()
+    } else {
+        values
     };
     values
         .into_iter()
@@ -2308,16 +2324,25 @@ fn parse_chapter_list_json(
 
     let out = chapters_from_raw(raw_chapters, base_url);
 
-    let next_urls: Vec<String> = rule
+    let next_rule = rule
         .next_toc_url
-        .as_ref()
-        .map(|r| jsonpath::jsonpath_query(&scope, r))
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-        .filter(|u| !u.is_empty())
-        .map(|u| resolve_url(base_url, &u))
-        .collect();
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let next_urls: Vec<String> = match next_rule {
+        Some(next_rule)
+            if matches!(RuleEngine.detect_mode(next_rule, body), ParseMode::Js) =>
+        {
+            toc_next_urls(body, base_url, rule)
+        }
+        Some(next_rule) => jsonpath::jsonpath_query(&scope, next_rule)
+            .into_iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .filter(|u| !u.is_empty())
+            .map(|u| resolve_url(base_url, &u))
+            .collect(),
+        None => Vec::new(),
+    };
 
     (out, next_urls)
 }

@@ -3,13 +3,19 @@ import { createPinia, setActivePinia } from 'pinia'
 import { useReaderStore } from './reader'
 import { deleteCustomFont, listCustomFonts } from '../api/fonts'
 
-vi.mock('../api/bookshelf', () => ({
-  getChapterList: vi.fn(),
-  getBookInfo: vi.fn(),
-  getBookContent: vi.fn(),
-  saveBookProgress: vi.fn(),
-  setBookSource: vi.fn(),
-}))
+vi.mock('../api/bookshelf', () => {
+  const getChapterList = vi.fn()
+  return {
+    getChapterList,
+    getChapterListWithMeta: vi.fn(async (params: unknown) => ({
+      chapters: await getChapterList(params as never),
+    })),
+    getBookInfo: vi.fn(),
+    getBookContent: vi.fn(),
+    saveBookProgress: vi.fn(),
+    setBookSource: vi.fn(),
+  }
+})
 
 vi.mock('../api/bookmark', () => ({
   getBookmarks: vi.fn(),

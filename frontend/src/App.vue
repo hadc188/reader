@@ -66,6 +66,21 @@
     <ConfirmDialog />
     <UpdateProgressDialog />
     <ContextMenu />
+    <audio
+      ref="backgroundAudioElement"
+      class="background-audio-engine"
+      preload="metadata"
+      @loadedmetadata="audioPlayer.onLoadedMetadata"
+      @timeupdate="audioPlayer.onTimeUpdate"
+      @durationchange="audioPlayer.onDurationChange"
+      @playing="audioPlayer.onPlaying"
+      @pause="audioPlayer.onPause"
+      @waiting="audioPlayer.onWaiting"
+      @canplay="audioPlayer.onCanPlay"
+      @ended="audioPlayer.onEnded"
+      @error="audioPlayer.onAudioError"
+    />
+    <AudioFloatingPlayer v-if="showAudioFloatingPlayer" />
 
     <!-- Toast notifications -->
     <div class="toast-container">
@@ -87,11 +102,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, onBeforeUnmount, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useAppStore } from './stores/app'
+import { useAudioPlayerStore } from './stores/audioPlayer'
 import { useBookshelfStore } from './stores/bookshelf'
 import { useReaderStore } from './stores/reader'
 import { useSourceStore } from './stores/source'
@@ -102,6 +118,7 @@ import UpdateProgressDialog from './components/UpdateProgressDialog.vue'
 import ContextMenu from './components/ContextMenu.vue'
 import TitleBar from './components/TitleBar.vue'
 import AppRouterView from './components/AppRouterView.vue'
+import AudioFloatingPlayer from './components/AudioFloatingPlayer.vue'
 import { resolveWindowClose } from './utils/windowClose'
 import { resolveShellBackgroundImage } from './utils/readerColor'
 import { hexColorToRgba } from './utils/readerBackground'
@@ -120,10 +137,19 @@ const SettingsReplaceRuleManager = defineAsyncComponent(() => import('./componen
 
 const route = useRoute()
 const appStore = useAppStore()
+const audioPlayer = useAudioPlayerStore()
 const shelfStore = useBookshelfStore()
 const readerStore = useReaderStore()
 const sourceStore = useSourceStore()
+const backgroundAudioElement = ref<HTMLAudioElement | null>(null)
 
+const showAudioFloatingPlayer = computed(() =>
+  Boolean(audioPlayer.book)
+  && (
+    route.name !== 'reader'
+    || readerStore.book?.bookUrl !== audioPlayer.book?.bookUrl
+  ),
+)
 const settingsDrawerMounted = useDelayedMount(() => appStore.showSettingsDrawer)
 const sourceManagerMounted = useDelayedMount(() => appStore.showSourceManager)
 const webdavManagerMounted = useDelayedMount(() => appStore.showWebdavManager)
@@ -265,6 +291,9 @@ const stopTitlebarHeightSync = watch(
 )
 
 onMounted(() => {
+  audioPlayer.bindElement(backgroundAudioElement.value)
+  window.addEventListener('pagehide', persistAudioProgress)
+  document.addEventListener('visibilitychange', persistAudioWhenHidden)
   void appStore.runStartupVersionCheck()
   void appStore.applyBossKey().catch(() => undefined)
   void appStore.detectBorderlessKind()
@@ -471,6 +500,10 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('pagehide', persistAudioProgress)
+  document.removeEventListener('visibilitychange', persistAudioWhenHidden)
+  audioPlayer.persistProgress()
+  audioPlayer.bindElement(null)
   closeUnlisten?.()
   legadoUnlisten?.()
   windowShownUnlisten?.()
@@ -488,6 +521,15 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleBorderlessShortcut, true)
   document.body.classList.remove('custom-background-active')
 })
+
+function persistAudioWhenHidden() {
+  if (document.visibilityState !== 'hidden') return
+  audioPlayer.persistProgress()
+}
+
+function persistAudioProgress() {
+  audioPlayer.persistProgress()
+}
 </script>
 
 <style>
@@ -519,6 +561,10 @@ html.reader-transparent-window body #app {
 
 .app-shell.titlebar-hidden {
   --titlebar-height: 0px;
+}
+
+.background-audio-engine {
+  display: none;
 }
 
 .hidden-titlebar-drag {

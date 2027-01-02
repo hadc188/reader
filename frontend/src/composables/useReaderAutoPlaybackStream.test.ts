@@ -11,13 +11,19 @@ import { synthesizeHttpTts } from '../api/httpTts'
 import { synthesizeEdgeTts } from '../api/edgeTts'
 import { synthesizeMsTts } from '../api/msTts'
 
-vi.mock('../api/bookshelf', () => ({
-  getChapterList: vi.fn(),
-  getBookInfo: vi.fn(),
-  getBookContent: vi.fn(),
-  saveBookProgress: vi.fn(),
-  setBookSource: vi.fn(),
-}))
+vi.mock('../api/bookshelf', () => {
+  const getChapterList = vi.fn()
+  return {
+    getChapterList,
+    getChapterListWithMeta: vi.fn(async (params: unknown) => ({
+      chapters: await getChapterList(params as never),
+    })),
+    getBookInfo: vi.fn(),
+    getBookContent: vi.fn(),
+    saveBookProgress: vi.fn(),
+    setBookSource: vi.fn(),
+  }
+})
 
 vi.mock('../api/bookmark', () => ({
   getBookmarks: vi.fn(),

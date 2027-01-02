@@ -5,13 +5,19 @@ import { applyReplaceRulesInSandbox } from '../api/replaceRule'
 import { useAppStore } from './app'
 import { useReaderStore } from './reader'
 
-vi.mock('../api/bookshelf', async (importOriginal) => ({
-  ...await importOriginal<typeof import('../api/bookshelf')>(),
-  getBookContent: vi.fn(),
-  getBookInfo: vi.fn(),
-  getChapterList: vi.fn(),
-  saveBookProgress: vi.fn(),
-}))
+vi.mock('../api/bookshelf', async (importOriginal) => {
+  const getChapterList = vi.fn()
+  return {
+    ...await importOriginal<typeof import('../api/bookshelf')>(),
+    getChapterList,
+    getChapterListWithMeta: vi.fn(async (params: unknown) => ({
+      chapters: await getChapterList(params as never),
+    })),
+    getBookContent: vi.fn(),
+    getBookInfo: vi.fn(),
+    saveBookProgress: vi.fn(),
+  }
+})
 
 vi.mock('../api/replaceRule', async (importOriginal) => ({
   ...await importOriginal<typeof import('../api/replaceRule')>(),

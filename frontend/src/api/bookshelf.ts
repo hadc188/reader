@@ -125,13 +125,41 @@ export function getBookInfo(url: string, origin?: string) {
   return post<Book>('/getBookInfo', { url, bookSourceUrl: origin }).then((r) => r.data)
 }
 
-export function getChapterList(params: {
+export interface ChapterListParams {
   bookUrl?: string
   tocUrl?: string
   bookSourceUrl?: string
   refresh?: number
-}) {
-  return post<BookChapter[]>('/getChapterList', params).then((r) => r.data)
+}
+
+export interface ChapterListResult {
+  chapters: BookChapter[]
+  bookType?: number
+}
+
+function normalizeChapterListPayload(payload: unknown): ChapterListResult {
+  if (Array.isArray(payload)) {
+    return { chapters: payload as BookChapter[] }
+  }
+  if (payload && typeof payload === 'object') {
+    const record = payload as { chapters?: unknown; bookType?: unknown }
+    return {
+      chapters: Array.isArray(record.chapters) ? record.chapters as BookChapter[] : [],
+      ...(typeof record.bookType === 'number' && Number.isFinite(record.bookType)
+        ? { bookType: record.bookType }
+        : {}),
+    }
+  }
+  return { chapters: [] }
+}
+
+export function getChapterListWithMeta(params: ChapterListParams): Promise<ChapterListResult> {
+  return post<BookChapter[] | ChapterListResult>('/getChapterList', params)
+    .then((r) => normalizeChapterListPayload(r.data))
+}
+
+export function getChapterList(params: ChapterListParams) {
+  return getChapterListWithMeta(params).then((result) => result.chapters)
 }
 
 /** 章节加载阶段（与后端 `ContentLoadStage` 一致）。 */

@@ -6,12 +6,18 @@ import { useAppStore } from '../stores/app'
 import { getBookContent, saveBookProgress } from '../api/bookshelf'
 import { useContinuousReading } from './useContinuousReading'
 
-vi.mock('../api/bookshelf', () => ({
-  getChapterList: vi.fn(),
-  getBookContent: vi.fn(),
-  saveBookProgress: vi.fn(),
-  setBookSource: vi.fn(),
-}))
+vi.mock('../api/bookshelf', () => {
+  const getChapterList = vi.fn()
+  return {
+    getChapterList,
+    getChapterListWithMeta: vi.fn(async (params: unknown) => ({
+      chapters: await getChapterList(params as never),
+    })),
+    getBookContent: vi.fn(),
+    saveBookProgress: vi.fn(),
+    setBookSource: vi.fn(),
+  }
+})
 
 vi.mock('../api/bookmark', () => ({
   getBookmarks: vi.fn(),

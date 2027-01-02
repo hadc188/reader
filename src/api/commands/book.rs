@@ -2,7 +2,10 @@ use crate::api::commands::{decode_header_file_name, decode_upload_body};
 use crate::api::AppState;
 use crate::error::error::{ApiResponse, AppError};
 use crate::model::{
-    book::{apply_book_source_type, Book},
+    book::{
+        apply_book_source_type, apply_book_source_type_preserving_detected,
+        normalize_detected_media_type, Book,
+    },
     book_chapter::BookChapter,
     book_source::BookSource,
     cache_manifest::{CacheFailedEntry, CacheManifest},
@@ -24,7 +27,7 @@ use crate::util::text::{normalize_source_url, repair_encoded_url};
 use futures::stream::{self, FuturesUnordered, StreamExt};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -1067,9 +1070,9 @@ pub async fn get_chapter_list_core_with_browser(
         req_book_url.as_deref().or(req_toc_url.as_deref()),
     )
     .await?;
-    let toc_url = if let Some(u) = req_toc_url {
+    let toc_url = if let Some(u) = req_toc_url.clone() {
         u
-    } else if let Some(book_url) = req_book_url {
+    } else if let Some(book_url) = req_book_url.clone() {
         let book = state
             .book_service
             .get_book_info_with_browser(&user_ns, &source, &book_url, browser.clone())
@@ -1084,34 +1087,69 @@ pub async fn get_chapter_list_core_with_browser(
     // 刷新时只跳过缓存读取, 不先删缓存: 前端会自动后台刷新目录,
     // 失败的刷新(网络抖动/离线)必须保住旧缓存供下次离线打开; 成功时下方
     // save_chapter_list_cache 自然覆盖。
-    if !do_refresh {
-        if let Ok(Some(cached)) = state
+    let cached = if !do_refresh {
+        state
             .book_service
             .load_chapter_list_cache(&user_ns, &toc_url)
             .await
+            .ok()
+            .flatten()
+            .filter(|chapters| !chapters.is_empty())
+    } else {
+        None
+    };
+
+    let (chapters, detected_type) = if let Some(cached) = cached {
+        (cached, None)
+    } else {
+        state
+            .book_service
+            .get_chapter_list_with_cache_and_type_and_browser(
+                &user_ns,
+                &source,
+                &toc_url,
+                do_refresh,
+                browser,
+            )
+            .await?
+    };
+
+    let book_keys: Vec<&str> = [
+        req_book_url.as_deref(),
+        req_toc_url.as_deref(),
+        Some(toc_url.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let book_type = if let Some(detected) = detected_type {
+        match state
+            .book_service
+            .update_shelf_book_media_type(&user_ns, &book_keys, detected)
+            .await
         {
-            if !cached.is_empty() {
-                return Ok(ApiResponse::ok(
-                    serde_json::to_value(cached).unwrap_or_default(),
-                ));
-            }
+            Ok(Some(updated)) => updated.r#type,
+            _ => Some(normalize_detected_media_type(detected)),
         }
-    }
+    } else if let Ok(books) = state.book_service.get_bookshelf(&user_ns).await {
+        books
+            .into_iter()
+            .find(|book| {
+                book_keys.iter().any(|key| {
+                    let key = key.trim();
+                    !key.is_empty()
+                        && (book.book_url == key || book.toc_url.as_deref() == Some(key))
+                })
+            })
+            .and_then(|book| book.r#type)
+    } else {
+        None
+    };
 
-    let chapters = state
-        .book_service
-        .get_chapter_list_with_cache_and_browser(
-            &user_ns,
-            &source,
-            &toc_url,
-            do_refresh,
-            browser,
-        )
-        .await?;
-
-    Ok(ApiResponse::ok(
-        serde_json::to_value(chapters).unwrap_or_default(),
-    ))
+    Ok(ApiResponse::ok(json!({
+        "chapters": chapters,
+        "bookType": book_type,
+    })))
 }
 
 /// `get_chapter_list` 的 Tauri 入口: 只是 core 的薄壳。
@@ -1857,7 +1895,17 @@ pub async fn save_book_core(
         .get(&user_ns, &req.origin)
         .await?;
     if let Some(source) = source_for_book.as_ref() {
-        apply_book_source_type(&mut req, source.book_source_type);
+        let existing = state
+            .book_service
+            .get_shelf_book(&user_ns, &req.book_url)
+            .await
+            .ok()
+            .flatten();
+        apply_book_source_type_preserving_detected(
+            &mut req,
+            source.book_source_type,
+            existing.as_ref(),
+        );
     }
 
     let previous_local_identity = state
@@ -2005,7 +2053,17 @@ pub async fn save_books_core(
             .get(&user_ns, &book.origin)
             .await?
         {
-            apply_book_source_type(book, source.book_source_type);
+            let existing = state
+                .book_service
+                .get_shelf_book(&user_ns, &book.book_url)
+                .await
+                .ok()
+                .flatten();
+            apply_book_source_type_preserving_detected(
+                book,
+                source.book_source_type,
+                existing.as_ref(),
+            );
         }
     }
 

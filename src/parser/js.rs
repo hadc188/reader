@@ -183,6 +183,13 @@ thread_local! {
     /// 发现页脚本通过 `java.open` / `java.searchBook` / `java.openBook` 登记的
     /// 意图（`"kind\u{1}payloadJson"`），由宿主回传前端执行。
     static EXPLORE_INTENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// 目录脚本写入的 `book.type`。
+    static BOOK_TYPE_UPDATE: RefCell<Option<i32>> = const { RefCell::new(None) };
+}
+
+/// 取出并清空 `book.type` 写入值。
+pub fn take_book_type_update() -> Option<i32> {
+    BOOK_TYPE_UPDATE.with(|cell| cell.borrow_mut().take())
 }
 
 /// 取出并清空当前线程登记的发现页意图。
@@ -3339,6 +3346,18 @@ const JS_PRELUDE: &str = r#"(function (g) {
       var enabled = config().useReplaceRule;
       return enabled == null ? true : !!enabled;
     };
+    var typeValue = Number(book.type) || 0;
+    try {
+      Object.defineProperty(book, 'type', {
+        get: function () { return typeValue; },
+        set: function (value) {
+          typeValue = Number(value) || 0;
+          if (g.__book_type_set) g.__book_type_set(typeValue);
+        },
+        configurable: true,
+        enumerable: true
+      });
+    } catch (_e) {}
     function bookTypes(args) {
       var value = 0;
       for (var i = 0; i < args.length; i++) value |= Number(args[i]) || 0;
@@ -4108,6 +4127,13 @@ fn eval_js_inner_with_source(
         globals.set(
             "__book_ctx",
             Func::new(move || -> String { book_json.clone() }),
+        )?;
+        globals.set(
+            "__book_type_set",
+            Func::new(|value: f64| {
+                let normalized = if value.is_finite() { value as i32 } else { 0 };
+                BOOK_TYPE_UPDATE.with(|cell| *cell.borrow_mut() = Some(normalized));
+            }),
         )?;
         // 标记脚本是否无书籍上下文。
         globals.set(
@@ -8345,5 +8371,31 @@ var decryptedText = c.decrypt("{}");
             .unwrap(),
             "1"
         );
+    }
+
+    #[test]
+    fn book_type_assignment_is_captured_for_host() {
+        let ctx = || JsBookContext {
+            book: json!({
+                "name": "有声书",
+                "bookUrl": "https://example.test/album",
+                "type": 8
+            }),
+            chapter: json!({}),
+        };
+        let _ = take_book_type_update();
+
+        let out = with_book_context(Some(ctx()), || {
+            eval_js("book.type = 32; String(book.type)", "", "").unwrap()
+        });
+        assert_eq!(out, "32");
+        assert_eq!(take_book_type_update(), Some(32));
+        assert_eq!(take_book_type_update(), None);
+
+        let _ = take_book_type_update();
+        with_book_context(Some(ctx()), || {
+            eval_js("book.addType(32)", "", "").unwrap()
+        });
+        assert_eq!(take_book_type_update(), Some(40));
     }
 }

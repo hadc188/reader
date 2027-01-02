@@ -1,20 +1,5 @@
 <template>
   <div class="audio-reader">
-    <audio
-      ref="audioElement"
-      class="audio-engine"
-      preload="metadata"
-      @loadedmetadata="onLoadedMetadata"
-      @timeupdate="onTimeUpdate"
-      @durationchange="onDurationChange"
-      @playing="onPlaying"
-      @pause="onPause"
-      @waiting="onWaiting"
-      @canplay="onCanPlay"
-      @ended="onEnded"
-      @error="onAudioError"
-    />
-
     <header class="audio-toolbar">
       <button type="button" class="toolbar-button" aria-label="返回" title="返回" @click="leaveReader">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6" /></svg>
@@ -91,7 +76,7 @@
             <button
               type="button"
               class="skip-button"
-              :disabled="!store.hasPrev || loadingSource"
+              :disabled="!player.hasPrevious || loadingSource"
               aria-label="上一集"
               title="上一集"
               @click="previousChapter"
@@ -121,7 +106,7 @@
             <button
               type="button"
               class="skip-button"
-              :disabled="!store.hasNext || loadingSource"
+              :disabled="!player.hasNext || loadingSource"
               aria-label="下一集"
               title="下一集"
               @click="nextChapter"
@@ -135,7 +120,7 @@
 
           <div class="player-meta">
             <span>{{ sourceName }}</span>
-            <span v-if="store.chapters.length">第 {{ store.currentIndex + 1 }} / {{ store.chapters.length }} 集</span>
+            <span v-if="store.chapters.length">第 {{ pageIndex + 1 }} / {{ store.chapters.length }} 集</span>
           </div>
 
           <div class="player-actions">
@@ -174,7 +159,7 @@
                 >
               </div>
             </div>
-            <button type="button" class="text-button" :disabled="loadingSource" @click="reloadPlayback">
+            <button type="button" class="text-button" :disabled="loadingSource" @click="player.reloadPlayback()">
               重新获取播放地址
             </button>
           </div>
@@ -194,7 +179,11 @@
       <div class="catalog-header">
         <div>
           <strong>播放目录</strong>
-          <span v-if="store.chapters.length">共 {{ store.chapters.length }} 集</span>
+          <span v-if="store.chapters.length">
+            {{ catalogQuery.trim()
+              ? `${filteredCatalogChapters.length} / ${store.chapters.length} 集`
+              : `共 ${store.chapters.length} 集` }}
+          </span>
         </div>
         <button type="button" aria-label="关闭播放目录" title="关闭" @click="showCatalog = false">
           <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -202,11 +191,37 @@
           </svg>
         </button>
       </div>
+      <div class="catalog-search">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="11" cy="11" r="7" />
+          <path d="m20 20-4-4" />
+        </svg>
+        <input
+          ref="catalogSearchInput"
+          v-model="catalogQuery"
+          type="search"
+          placeholder="搜索集数或标题"
+          aria-label="搜索播放目录"
+          @input="onCatalogQueryInput"
+          @keydown.esc.prevent.stop="onCatalogSearchEscape"
+        >
+        <button
+          v-if="catalogQuery"
+          type="button"
+          aria-label="清空搜索"
+          title="清空"
+          @click="clearCatalogQuery"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="m6 6 12 12M18 6 6 18" />
+          </svg>
+        </button>
+      </div>
       <div ref="catalogScroller" class="catalog-list" @scroll.passive="onCatalogScroll">
         <div
-          v-if="store.chapters.length"
+          v-if="filteredCatalogChapters.length"
           class="catalog-spacer"
-          :style="{ height: `${store.chapters.length * CATALOG_ROW_HEIGHT}px` }"
+          :style="{ height: `${filteredCatalogChapters.length * CATALOG_ROW_HEIGHT}px` }"
         >
           <div
             class="catalog-window"
@@ -217,7 +232,7 @@
               :key="item.index"
               type="button"
               class="catalog-item"
-              :class="{ current: item.index === store.currentIndex, read: store.isChapterRead(item.index) }"
+              :class="{ current: item.index === pageIndex, read: store.isChapterRead(item.index) }"
               @click="selectChapter(item.index)"
             >
               <span class="catalog-index">{{ String(item.index + 1).padStart(2, '0') }}</span>
@@ -225,11 +240,17 @@
                 <strong>{{ item.title }}</strong>
                 <small v-if="item.tag">{{ item.tag }}</small>
               </span>
-              <span v-if="item.index === store.currentIndex && isPlaying" class="playing-bars" aria-label="正在播放">
+              <span v-if="item.index === pageIndex && isPlaying" class="playing-bars" aria-label="正在播放">
                 <i /><i /><i />
               </span>
             </button>
           </div>
+        </div>
+        <div
+          v-else-if="!store.chaptersLoading && catalogQuery.trim()"
+          class="catalog-empty"
+        >
+          没有匹配的剧集
         </div>
         <div v-if="store.chaptersLoading" class="catalog-loading">
           <span class="spinner" aria-hidden="true" />
@@ -243,11 +264,12 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { storeToRefs } from 'pinia'
 import { useRouter } from 'vue-router'
-import { getBookContent, getBookInfo } from '../api/bookshelf'
-import { assetUrl } from '../api/scheme'
+import { getBookInfo } from '../api/bookshelf'
 import BookCover from '../components/BookCover.vue'
 import { useAppStore } from '../stores/app'
+import { useAudioPlayerStore } from '../stores/audioPlayer'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useReaderStore } from '../stores/reader'
 import { useSourceStore } from '../stores/source'
@@ -256,58 +278,52 @@ import {
   AUDIO_MAX_PLAYBACK_RATE,
   AUDIO_MIN_PLAYBACK_RATE,
   AUDIO_PLAYBACK_RATE_STEP,
-  attachAudioSource,
   audioProgress,
   formatAudioTime,
-  normalizeAudioPlaybackRate,
-  resolveAudioPlaybackUrl,
 } from '../utils/audioPlayback'
 import { isLocalBook } from '../utils/localBook'
 import { canAddCurrentBookToShelf, resolveShelfMembership } from '../utils/readerShelf'
 import { resolveReaderReturnPath } from '../utils/readerReturn'
 
-interface SeekTarget {
-  progress?: number
-  seconds?: number
-}
-
 const store = useReaderStore()
+const player = useAudioPlayerStore()
 const sourceStore = useSourceStore()
 const shelfStore = useBookshelfStore()
 const appStore = useAppStore()
 const router = useRouter()
 
-const audioElement = ref<HTMLAudioElement | null>(null)
-const audioUrl = ref('')
-const loadingSource = ref(false)
-const buffering = ref(false)
-const isPlaying = ref(false)
-const currentTime = ref(0)
-const duration = ref(0)
-const playbackError = ref('')
+const {
+  isPlaying,
+  loadingSource,
+  buffering,
+  currentTime,
+  duration,
+  playbackRate,
+  playbackError,
+} = storeToRefs(player)
 const showCatalog = ref(false)
 const showRatePicker = ref(false)
+const catalogQuery = ref('')
 const addingToShelf = ref(false)
-const playbackRate = ref(loadPlaybackRate())
 const catalogScroller = ref<HTMLElement | null>(null)
+const catalogSearchInput = ref<HTMLInputElement | null>(null)
 const catalogScrollTop = ref(0)
 const catalogViewportHeight = ref(640)
 
 const CATALOG_ROW_HEIGHT = 64
 const CATALOG_OVERSCAN = 5
 
-const resolvedUrls = new Map<string, string>()
-let initializedBookUrl = ''
-let loadGeneration = 0
-let pendingSeek: SeekTarget | null = null
-let autoplayWhenReady = false
-let errorRetries = 0
-let lastStoredProgressAt = 0
-let progressFlushTimer: ReturnType<typeof setTimeout> | null = null
-let stopWatcher: (() => void) | null = null
-
 const book = computed(() => store.book)
-const chapter = computed(() => store.currentChapter)
+const chapter = computed(() =>
+  player.book?.bookUrl === book.value?.bookUrl
+    ? player.currentChapter
+    : store.currentChapter,
+)
+const pageIndex = computed(() =>
+  player.book?.bookUrl === book.value?.bookUrl
+    ? player.currentIndex
+    : store.currentIndex,
+)
 const sourceName = computed(() => {
   const currentBook = book.value
   if (!currentBook) return ''
@@ -318,6 +334,14 @@ const sourceName = computed(() => {
 const progressPercent = computed(() => audioProgress(currentTime.value, duration.value) * 100)
 const errorMessage = computed(() => playbackError.value || store.bookLoadError || '')
 const rateLabel = computed(() => playbackRate.value.toFixed(2).replace(/\.?0+$/, ''))
+const filteredCatalogChapters = computed(() => {
+  const query = catalogQuery.value.trim().toLowerCase()
+  if (!query) return store.chapters
+  return store.chapters.filter((item) =>
+    item.title.toLowerCase().includes(query)
+    || String(item.index + 1).includes(query),
+  )
+})
 const catalogStart = computed(() => Math.max(
   0,
   Math.floor(catalogScrollTop.value / CATALOG_ROW_HEIGHT) - CATALOG_OVERSCAN,
@@ -325,7 +349,7 @@ const catalogStart = computed(() => Math.max(
 const visibleCatalogChapters = computed(() => {
   const visibleRows = Math.ceil(catalogViewportHeight.value / CATALOG_ROW_HEIGHT)
     + CATALOG_OVERSCAN * 2
-  return store.chapters.slice(catalogStart.value, catalogStart.value + visibleRows)
+  return filteredCatalogChapters.value.slice(catalogStart.value, catalogStart.value + visibleRows)
 })
 const shelfMembership = computed(() => resolveShelfMembership(book.value, {
   books: shelfStore.books,
@@ -336,334 +360,31 @@ const canAddToShelf = computed(() => canAddCurrentBookToShelf(shelfMembership.va
   readonly: appStore.isWebMode || isLocalBook(book.value),
 }))
 
-function loadPlaybackRate(): number {
-  const saved = localStorage.getItem('audio-playback-rate')
-  return saved == null ? 1 : normalizeAudioPlaybackRate(saved)
-}
-
-function durationFromTag(tag?: string): number {
-  const match = (tag || '').match(/(?:(\d+):)?(\d+):(\d{2})/)
-  if (!match) return 0
-  return Number(match[1] || 0) * 3600 + Number(match[2]) * 60 + Number(match[3])
-}
-
-function resetPlaybackState(resetTime = true) {
-  buffering.value = false
-  isPlaying.value = false
-  if (resetTime) {
-    currentTime.value = 0
-    duration.value = durationFromTag(chapter.value?.tag)
-  }
-}
-
-function detachAudioSource() {
-  const element = audioElement.value
-  if (!element) return
-  element.pause()
-  element.removeAttribute('src')
-  element.load()
-}
-
-function applyRate() {
-  if (audioElement.value) audioElement.value.playbackRate = playbackRate.value
-}
-
-function proxiedAudioUrl(targetUrl: string, sourceUrl: string): string {
-  const query = new URLSearchParams({ url: targetUrl, source: sourceUrl }).toString()
-  return assetUrl(`/audio?${query}`)
-}
-
-function calculateTargetProgress(target: SeekTarget): number {
-  if (target.progress != null) return Math.max(0, Math.min(1, target.progress))
-  if (target.seconds != null && duration.value > 0) {
-    return Math.max(0, Math.min(1, target.seconds / duration.value))
-  }
-  return 0
-}
-
-async function resolveChapter(index: number, forceRefresh: boolean, target: SeekTarget, autoplay: boolean) {
-  const currentBook = book.value
-  const currentChapter = store.chapters[index]
-  if (!currentBook || !currentChapter) return
-  const generation = ++loadGeneration
-  const cachedUrl = forceRefresh ? '' : resolvedUrls.get(currentChapter.url) || ''
-  loadingSource.value = true
-  buffering.value = false
-  playbackError.value = ''
-  autoplayWhenReady = autoplay
-  pendingSeek = target
-  const knownDuration = durationFromTag(currentChapter.tag)
-  duration.value = knownDuration
-  currentTime.value = target.seconds != null
-    ? target.seconds
-    : Math.max(0, Math.min(knownDuration, target.progress != null ? knownDuration * target.progress : 0))
-
-  let playUrl = cachedUrl
-  try {
-    if (!playUrl) {
-      detachAudioSource()
-      audioUrl.value = ''
-      const raw = await getBookContent({
-        bookUrl: currentBook.bookUrl,
-        chapterUrl: currentChapter.url,
-        bookSourceUrl: currentBook.origin,
-        chapterTitle: currentChapter.title,
-        isVolume: currentChapter.isVolume,
-        index,
-        refresh: forceRefresh ? 1 : 0,
-      })
-      playUrl = resolveAudioPlaybackUrl(raw)
-    }
-    if (generation !== loadGeneration) return
-    if (!playUrl) throw new Error('本集没有返回有效音频地址')
-    resolvedUrls.set(currentChapter.url, playUrl)
-    store.setActiveChapterState(index, playUrl, calculateTargetProgress(target))
-    const sourceUrl = proxiedAudioUrl(playUrl, currentBook.origin)
-    audioUrl.value = sourceUrl
-    await nextTick()
-    if (generation !== loadGeneration) return
-    const element = audioElement.value
-    if (!element) return
-    applyRate()
-    attachAudioSource(element, sourceUrl)
-    loadingSource.value = false
-  } catch (error) {
-    if (generation !== loadGeneration) return
-    loadingSource.value = false
-    autoplayWhenReady = false
-    playbackError.value = (error as Error)?.message || '获取播放地址失败'
-    detachAudioSource()
-    audioUrl.value = ''
-  }
-}
-
-async function openCurrentChapter() {
-  const currentBook = book.value
-  const currentChapter = chapter.value
-  if (!currentBook || !currentChapter) return
-  const existingUrl = resolveAudioPlaybackUrl(store.content)
-  if (existingUrl) {
-    resolvedUrls.set(currentChapter.url, existingUrl)
-    const sourceUrl = proxiedAudioUrl(existingUrl, currentBook.origin)
-    audioUrl.value = sourceUrl
-    pendingSeek = { progress: store.chapterScrollProgress }
-    duration.value = durationFromTag(currentChapter.tag)
-    currentTime.value = duration.value * store.chapterScrollProgress
-    autoplayWhenReady = false
-    loadingSource.value = false
-    await nextTick()
-    applyRate()
-    if (audioElement.value) {
-      attachAudioSource(audioElement.value, sourceUrl)
-    }
-    return
-  }
-  await resolveChapter(
-    store.currentIndex,
-    false,
-    { progress: store.chapterScrollProgress },
-    false,
-  )
-}
-
-async function playAudio() {
-  const element = audioElement.value
-  if (!element || !audioUrl.value) return
-  playbackError.value = ''
-  try {
-    await element.play()
-  } catch (error) {
-    const name = (error as DOMException)?.name
-    playbackError.value = name === 'NotAllowedError'
-      ? '浏览器阻止了自动播放，请点击播放按钮'
-      : '音频播放失败，请重新获取播放地址'
-  }
-}
-
 async function togglePlayback() {
-  const element = audioElement.value
-  if (!chapter.value) return
-  if (!element || !audioUrl.value || !element.getAttribute('src')) {
-    await resolveChapter(store.currentIndex, true, { progress: store.chapterScrollProgress }, true)
-    return
-  }
-  if (!element.paused) {
-    element.pause()
-    persistProgress()
-    return
-  }
-  if (playbackError.value || element.error) {
-    errorRetries = 0
-    await resolveChapter(store.currentIndex, true, { seconds: currentTime.value }, true)
-    return
-  }
-  if (element.readyState < HTMLMediaElement.HAVE_METADATA) {
-    autoplayWhenReady = true
-    element.load()
-    return
-  }
-  await playAudio()
-}
-
-async function switchChapter(index: number, autoplay: boolean) {
-  if (index < 0 || index >= store.chapters.length || loadingSource.value) return
-  showCatalog.value = false
-  persistProgress()
-  loadGeneration += 1
-  detachAudioSource()
-  audioUrl.value = ''
-  errorRetries = 0
-  resetPlaybackState()
-  store.setActiveChapterState(index, '', 0)
-  await resolveChapter(index, false, { progress: 0 }, autoplay)
+  await player.togglePlayback()
 }
 
 function previousChapter() {
-  void switchChapter(store.currentIndex - 1, isPlaying.value)
+  showCatalog.value = false
+  player.previousChapter()
 }
 
 function nextChapter() {
-  void switchChapter(store.currentIndex + 1, isPlaying.value)
+  showCatalog.value = false
+  player.nextChapter()
 }
 
 function selectChapter(index: number) {
-  if (index === store.currentIndex) {
-    showCatalog.value = false
-    return
-  }
-  void switchChapter(index, isPlaying.value)
-}
-
-function onLoadedMetadata() {
-  const element = audioElement.value
-  if (!element) return
-  applyRate()
-  duration.value = Number.isFinite(element.duration) && element.duration > 0
-    ? element.duration
-    : durationFromTag(chapter.value?.tag)
-  if (pendingSeek) {
-    const target = pendingSeek
-    const seconds = target.seconds != null
-      ? target.seconds
-      : duration.value * Math.max(0, Math.min(1, target.progress || 0))
-    element.currentTime = Math.max(0, Math.min(seconds, Math.max(0, duration.value - 0.05)))
-    pendingSeek = null
-  }
-  currentTime.value = element.currentTime
-  errorRetries = 0
-  loadingSource.value = false
-  if (autoplayWhenReady) {
-    autoplayWhenReady = false
-    void playAudio()
-  }
-}
-
-function onDurationChange() {
-  const value = audioElement.value?.duration
-  if (value && Number.isFinite(value)) duration.value = value
-}
-
-function onTimeUpdate() {
-  const element = audioElement.value
-  if (!element) return
-  currentTime.value = element.currentTime
-  const progress = audioProgress(element.currentTime, duration.value)
-  const now = Date.now()
-  if (now - lastStoredProgressAt >= 500) {
-    lastStoredProgressAt = now
-    store.setChapterScrollProgress(progress)
-  }
-  if (!store.isChapterRead(store.currentIndex)) {
-    store.markChapterAsRead(store.currentIndex)
-    appStore.markChapterRead(book.value?.bookUrl || '', store.currentIndex, store.chapters.length)
-  }
-  if (!progressFlushTimer) {
-    progressFlushTimer = setTimeout(() => {
-      progressFlushTimer = null
-      void store.flushProgressToServer()
-    }, 4000)
-  }
-}
-
-function onPlaying() {
-  isPlaying.value = true
-  buffering.value = false
-  playbackError.value = ''
-}
-
-function onPause() {
-  isPlaying.value = false
-}
-
-function onWaiting() {
-  if (!loadingSource.value) buffering.value = true
-}
-
-function onCanPlay() {
-  buffering.value = false
-}
-
-function onEnded() {
-  isPlaying.value = false
-  if (duration.value > 0) {
-    currentTime.value = duration.value
-    store.setChapterScrollProgress(1)
-  }
-  persistProgress()
-  if (store.hasNext) {
-    void switchChapter(store.currentIndex + 1, true)
-  }
-}
-
-function onAudioError() {
-  if (loadingSource.value || !audioUrl.value) return
-  isPlaying.value = false
-  buffering.value = false
-  if (errorRetries < 1) {
-    errorRetries += 1
-    playbackError.value = '播放地址可能已失效，正在重新获取…'
-    void resolveChapter(store.currentIndex, true, { seconds: currentTime.value }, true)
-    return
-  }
-  playbackError.value = '音频加载失败，请检查网络或重新获取播放地址'
+  showCatalog.value = false
+  player.selectChapter(index)
 }
 
 function seekFromInput(event: Event) {
-  seekTo(Number((event.target as HTMLInputElement).value))
-}
-
-function seekTo(seconds: number) {
-  const element = audioElement.value
-  if (!element || !Number.isFinite(seconds)) return
-  element.currentTime = Math.max(0, Math.min(seconds, Math.max(0, duration.value)))
-  currentTime.value = element.currentTime
-  store.setChapterScrollProgress(audioProgress(element.currentTime, duration.value))
-}
-
-function persistProgress(keepalive = false) {
-  const element = audioElement.value
-  if (element && duration.value > 0) {
-    store.setChapterScrollProgress(audioProgress(element.currentTime, duration.value))
-  }
-  if (keepalive) void store.flushProgressToServerKeepalive()
-  else void store.flushProgressToServer()
-}
-
-async function reloadPlayback() {
-  const resumeAt = currentTime.value
-  errorRetries = 0
-  playbackError.value = ''
-  await resolveChapter(store.currentIndex, true, { seconds: resumeAt }, true)
-}
-
-function setPlaybackRate(value: unknown) {
-  playbackRate.value = normalizeAudioPlaybackRate(value)
-  localStorage.setItem('audio-playback-rate', String(playbackRate.value))
-  applyRate()
+  player.seekTo(Number((event.target as HTMLInputElement).value))
 }
 
 function setPlaybackRateFromInput(event: Event) {
-  setPlaybackRate((event.target as HTMLInputElement).value)
+  player.setPlaybackRate((event.target as HTMLInputElement).value)
 }
 
 async function addCurrentBookToShelf() {
@@ -675,7 +396,7 @@ async function addCurrentBookToShelf() {
     const merged: Book = latest ? { ...currentBook, ...latest } : { ...currentBook }
     await shelfStore.addBook({
       ...merged,
-      durChapterIndex: store.currentIndex,
+      durChapterIndex: pageIndex.value,
       durChapterTitle: store.currentChapter?.title || merged.durChapterTitle,
       durChapterTime: Date.now(),
     })
@@ -691,10 +412,32 @@ function onCatalogScroll(event: Event) {
   catalogScrollTop.value = (event.target as HTMLElement).scrollTop
 }
 
+function resetCatalogScroll() {
+  const scroller = catalogScroller.value
+  if (scroller) scroller.scrollTop = 0
+  catalogScrollTop.value = 0
+}
+
+function onCatalogQueryInput() {
+  resetCatalogScroll()
+}
+
+function clearCatalogQuery() {
+  catalogQuery.value = ''
+  resetCatalogScroll()
+  void nextTick(() => catalogSearchInput.value?.focus())
+}
+
+function onCatalogSearchEscape() {
+  if (catalogQuery.value) clearCatalogQuery()
+  else showCatalog.value = false
+}
+
 function openCatalog() {
+  catalogQuery.value = ''
   const target = Math.max(
     0,
-    store.currentIndex * CATALOG_ROW_HEIGHT + 10 - catalogViewportHeight.value / 2,
+    pageIndex.value * CATALOG_ROW_HEIGHT + 10 - catalogViewportHeight.value / 2,
   )
   catalogScrollTop.value = target
   showRatePicker.value = false
@@ -714,11 +457,7 @@ function toggleCatalog() {
 }
 
 async function leaveReader() {
-  persistProgress()
-  loadGeneration += 1
-  audioUrl.value = ''
-  detachAudioSource()
-  await store.flushProgressToServer().catch(() => undefined)
+  player.persistProgress()
   router.replace(resolveReaderReturnPath())
 }
 
@@ -740,19 +479,11 @@ function onKeydown(event: KeyboardEvent) {
     previousChapter()
   } else if (event.key === 'ArrowUp') {
     event.preventDefault()
-    seekTo(currentTime.value + 15)
+    player.seekTo(currentTime.value + 15)
   } else if (event.key === 'ArrowDown') {
     event.preventDefault()
-    seekTo(currentTime.value - 15)
+    player.seekTo(currentTime.value - 15)
   }
-}
-
-function onPageHide() {
-  persistProgress(true)
-}
-
-function onVisibilityChange() {
-  if (document.visibilityState === 'hidden') persistProgress(true)
 }
 
 function onDocumentClick(event: MouseEvent) {
@@ -762,36 +493,44 @@ function onDocumentClick(event: MouseEvent) {
   showRatePicker.value = false
 }
 
-stopWatcher = watch(
+watch(
   () => [store.book?.bookUrl || '', store.chapters.length, store.loading] as const,
   ([bookUrl, chapterCount, loading]) => {
-    if (!bookUrl || !chapterCount || loading || initializedBookUrl === bookUrl) return
-    initializedBookUrl = bookUrl
-    resolvedUrls.clear()
-    void openCurrentChapter()
+    const currentBook = store.book
+    if (!currentBook || !bookUrl || !chapterCount || loading) return
+    void player.openBook(
+      currentBook,
+      store.chapters,
+      store.currentIndex,
+      store.chapterScrollProgress,
+      store.content,
+    )
   },
   { immediate: true },
 )
 
+watch(
+  () => player.currentIndex,
+  (index) => {
+    if (player.book?.bookUrl !== store.book?.bookUrl || index === store.currentIndex) return
+    const progress = player.duration > 0
+      ? audioProgress(player.currentTime, player.duration)
+      : 0
+    store.setActiveChapterState(index, store.content, progress)
+  },
+)
+
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
-  window.addEventListener('pagehide', onPageHide)
-  document.addEventListener('visibilitychange', onVisibilityChange)
   document.addEventListener('click', onDocumentClick)
   appStore.startReadingSession(store.book?.bookUrl, store.book?.name, store.book?.author)
   void shelfStore.fetchBooks({ prefetch: false }).catch(() => undefined)
 })
 
 onBeforeUnmount(() => {
-  stopWatcher?.()
   window.removeEventListener('keydown', onKeydown)
-  window.removeEventListener('pagehide', onPageHide)
-  document.removeEventListener('visibilitychange', onVisibilityChange)
   document.removeEventListener('click', onDocumentClick)
-  if (progressFlushTimer) clearTimeout(progressFlushTimer)
-  loadGeneration += 1
-  persistProgress(true)
-  detachAudioSource()
+  player.persistProgress()
   appStore.stopReadingSession()
 })
 </script>
@@ -824,7 +563,6 @@ onBeforeUnmount(() => {
   color: var(--audio-text);
   transition: background-color var(--duration-normal), color var(--duration-normal);
 }
-.audio-engine { display: none; }
 .audio-toolbar {
   position: relative;
   z-index: 20;
@@ -1208,6 +946,69 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .catalog-header button:hover { background: var(--color-bg-hover); }
+.catalog-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  margin: 12px 14px 4px;
+  padding: 0 8px 0 12px;
+  border: 1px solid var(--audio-line);
+  border-radius: 12px;
+  background: var(--audio-panel);
+  color: var(--audio-muted);
+  transition: border-color var(--duration-fast), box-shadow var(--duration-fast);
+}
+.catalog-search:focus-within {
+  border-color: var(--audio-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--audio-accent) 14%, transparent);
+}
+.catalog-search > svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+.catalog-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--audio-text);
+  font: inherit;
+  font-size: 13px;
+}
+.catalog-search input::placeholder { color: var(--color-text-tertiary); }
+.catalog-search input::-webkit-search-cancel-button { display: none; }
+.catalog-search button {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--audio-muted);
+  cursor: pointer;
+}
+.catalog-search button:hover {
+  background: var(--color-bg-hover);
+  color: var(--audio-text);
+}
+.catalog-search button svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
 .catalog-list {
   flex: 1;
   overflow-y: auto;
@@ -1285,6 +1086,14 @@ onBeforeUnmount(() => {
   padding: 28px;
   color: var(--audio-muted);
   font-size: 12px;
+}
+.catalog-empty {
+  display: grid;
+  place-items: center;
+  min-height: 180px;
+  padding: 24px;
+  color: var(--audio-muted);
+  font-size: 13px;
 }
 .drawer-backdrop {
   position: absolute;

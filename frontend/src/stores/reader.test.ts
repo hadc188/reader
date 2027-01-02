@@ -12,15 +12,23 @@ import {
 } from '../api/bookshelf'
 import { syncLegadoBookProgress, uploadLegadoBookProgress } from '../api/webdav'
 import { getBookmarks, saveBookmark } from '../api/bookmark'
+import { getReplaceRules } from '../api/replaceRule'
 import { requestOpenAISpeechAudio } from '../utils/openaiSpeech'
+import type { ReplaceRule } from '../types'
 
-vi.mock('../api/bookshelf', () => ({
-  getChapterList: vi.fn(),
-  getBookInfo: vi.fn(),
-  getBookContent: vi.fn(),
-  saveBookProgress: vi.fn(),
-  setBookSource: vi.fn(),
-}))
+vi.mock('../api/bookshelf', () => {
+  const getChapterList = vi.fn()
+  return {
+    getChapterList,
+    getChapterListWithMeta: vi.fn(async (params: unknown) => ({
+      chapters: await getChapterList(params as never),
+    })),
+    getBookInfo: vi.fn(),
+    getBookContent: vi.fn(),
+    saveBookProgress: vi.fn(),
+    setBookSource: vi.fn(),
+  }
+})
 
 vi.mock('../api/bookmark', () => ({
   getBookmarks: vi.fn(),
@@ -110,6 +118,52 @@ describe('reader local txt chapters', () => {
       isVolume: false,
       refresh: 0,
     })
+  })
+
+  it('reuses local chapters and content when reopening the same book in one session', async () => {
+    const readerStore = useReaderStore()
+    const book = {
+      name: '本地书',
+      author: '本地导入',
+      origin: 'local-txt',
+      bookUrl: 'local-txt:reopen',
+    }
+    const chapters = [
+      { title: '第一章', url: 'local-txt:reopen#0', index: 0 },
+    ]
+    vi.mocked(getChapterList).mockResolvedValue(chapters)
+    vi.mocked(getBookContent).mockResolvedValue('本地正文')
+
+    await readerStore.loadBook(book, false)
+    readerStore.releaseTransientContent()
+    await readerStore.loadBook(book, false)
+
+    expect(getChapterList).toHaveBeenCalledTimes(1)
+    expect(getBookContent).toHaveBeenCalledTimes(1)
+    expect(readerStore.content).toBe('本地正文')
+  })
+
+  it('consumes a background local-book prefetch without repeating requests', async () => {
+    const readerStore = useReaderStore()
+    const book = {
+      name: '本地书',
+      author: '本地导入',
+      origin: 'local-txt',
+      bookUrl: 'local-txt:warmed',
+      durChapterIndex: 0,
+    }
+    const chapters = [
+      { title: '第一章', url: 'local-txt:warmed#0', index: 0 },
+    ]
+    vi.mocked(getChapterList).mockResolvedValue(chapters)
+    vi.mocked(getBookContent).mockResolvedValue('预热正文')
+
+    await readerStore.prefetchLocalBook(book)
+    await readerStore.loadBook(book, false)
+
+    expect(getChapterList).toHaveBeenCalledTimes(1)
+    expect(getBookContent).toHaveBeenCalledTimes(1)
+    expect(readerStore.content).toBe('预热正文')
   })
 
   it('lets an empty volume chapter through instead of reporting a parse error', async () => {
@@ -1503,6 +1557,45 @@ describe('reader content processing order', () => {
     expect(readerStore.processContentForDisplay('乾國')).toBe('乾國')
     expect(readerStore.processContentForDisplay('乾燥')).toBe('乾燥')
     expect(readerStore.processContentForDisplay('这是简体')).toBe('这是简体')
+  })
+})
+
+describe('reader replace rule prefetch', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    const storage = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      getItem: vi.fn((key: string) => storage.get(key) ?? null),
+      setItem: vi.fn((key: string, value: string) => storage.set(key, value)),
+      removeItem: vi.fn((key: string) => storage.delete(key)),
+      clear: vi.fn(() => storage.clear()),
+    })
+    vi.mocked(getReplaceRules).mockReset()
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('deduplicates background prefetch and reuses it until a forced refresh', async () => {
+    let finish: (rules: ReplaceRule[]) => void = () => undefined
+    vi.mocked(getReplaceRules).mockReturnValue(new Promise((resolve) => {
+      finish = resolve
+    }))
+    const reader = useReaderStore()
+
+    const first = reader.fetchReplaceRules({ force: false })
+    const second = reader.fetchReplaceRules({ force: false })
+    expect(getReplaceRules).toHaveBeenCalledTimes(1)
+
+    finish([])
+    await Promise.all([first, second])
+    await reader.fetchReplaceRules({ force: false })
+    expect(getReplaceRules).toHaveBeenCalledTimes(1)
+
+    vi.mocked(getReplaceRules).mockResolvedValueOnce([])
+    await reader.fetchReplaceRules()
+    expect(getReplaceRules).toHaveBeenCalledTimes(2)
   })
 })
 

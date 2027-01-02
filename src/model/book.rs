@@ -8,7 +8,7 @@ pub const BOOK_TYPE_AUDIO: i32 = 1 << 5;
 pub const BOOK_TYPE_IMAGE: i32 = 1 << 6;
 pub const BOOK_TYPE_WEB_FILE: i32 = 1 << 7;
 
-const MEDIA_TYPE_MASK: i32 =
+pub const MEDIA_TYPE_MASK: i32 =
     BOOK_TYPE_VIDEO | BOOK_TYPE_TEXT | BOOK_TYPE_AUDIO | BOOK_TYPE_IMAGE | BOOK_TYPE_WEB_FILE;
 
 /// 替换书籍类型中的媒体位，保留其他标志位。
@@ -21,6 +21,47 @@ pub fn apply_book_source_type(book: &mut Book, book_source_type: Option<i32>) {
         _ => BOOK_TYPE_TEXT,
     };
     book.r#type = Some((book.r#type.unwrap_or(0) & !MEDIA_TYPE_MASK) | media_type);
+}
+
+/// 保存书籍时，书源未声明类型就保留脚本已经检测出的媒体类型。
+pub fn apply_book_source_type_preserving_detected(
+    book: &mut Book,
+    book_source_type: Option<i32>,
+    existing: Option<&Book>,
+) {
+    if book_source_type.unwrap_or(0) != 0 {
+        apply_book_source_type(book, book_source_type);
+        return;
+    }
+    let incoming = book.r#type.unwrap_or(0) & MEDIA_TYPE_MASK;
+    let existing_media = existing
+        .map(|item| item.r#type.unwrap_or(0) & MEDIA_TYPE_MASK)
+        .unwrap_or(0);
+    let media_type = if incoming != 0 && incoming != BOOK_TYPE_TEXT {
+        incoming
+    } else if existing_media != 0 && existing_media != BOOK_TYPE_TEXT {
+        existing_media
+    } else {
+        BOOK_TYPE_TEXT
+    };
+    book.r#type = Some((book.r#type.unwrap_or(0) & !MEDIA_TYPE_MASK) | media_type);
+}
+
+/// 把脚本写入的 `book.type` 归一成书籍媒体位，兼容旧式 1/2/3。
+pub fn normalize_detected_media_type(raw: i32) -> i32 {
+    if raw <= 0 {
+        return BOOK_TYPE_TEXT;
+    }
+    let bits = raw & MEDIA_TYPE_MASK;
+    if bits != 0 {
+        return bits;
+    }
+    match raw {
+        1 => BOOK_TYPE_AUDIO,
+        2 => BOOK_TYPE_IMAGE,
+        3 => BOOK_TYPE_WEB_FILE,
+        _ => BOOK_TYPE_TEXT,
+    }
 }
 
 pub fn is_image_book(book: &Book) -> bool {
@@ -108,5 +149,38 @@ mod tests {
         apply_book_source_type(&mut book, Some(0));
         assert_eq!(book.r#type, Some(BOOK_TYPE_TEXT | (1 << 8)));
         assert!(!is_image_book(&book));
+    }
+
+    #[test]
+    fn detected_media_type_normalizes_legacy_and_bitfield_values() {
+        assert_eq!(normalize_detected_media_type(32), BOOK_TYPE_AUDIO);
+        assert_eq!(normalize_detected_media_type(1), BOOK_TYPE_AUDIO);
+        assert_eq!(normalize_detected_media_type(2), BOOK_TYPE_IMAGE);
+        assert_eq!(normalize_detected_media_type(3), BOOK_TYPE_WEB_FILE);
+        assert_eq!(normalize_detected_media_type(8), BOOK_TYPE_TEXT);
+        assert_eq!(normalize_detected_media_type(0), BOOK_TYPE_TEXT);
+        assert_eq!(normalize_detected_media_type(-3), BOOK_TYPE_TEXT);
+    }
+
+    #[test]
+    fn saving_keeps_detected_audio_type_when_source_declares_no_type() {
+        let mut incoming = Book {
+            r#type: Some(BOOK_TYPE_AUDIO | (1 << 8)),
+            ..Book::default()
+        };
+        apply_book_source_type_preserving_detected(&mut incoming, Some(0), None);
+        assert_eq!(incoming.r#type, Some(BOOK_TYPE_AUDIO | (1 << 8)));
+
+        let existing = Book {
+            r#type: Some(BOOK_TYPE_AUDIO),
+            ..Book::default()
+        };
+        let mut incoming = Book::default();
+        apply_book_source_type_preserving_detected(
+            &mut incoming,
+            Some(0),
+            Some(&existing),
+        );
+        assert_eq!(incoming.r#type, Some(BOOK_TYPE_AUDIO));
     }
 }
